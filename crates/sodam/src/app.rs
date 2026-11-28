@@ -612,6 +612,10 @@ pub struct Root {
     ///
     /// 每秒是不是真的一拍、关掉弹层后停没停，靠这行数说话（#353）。
     pub(crate) login_tick_probe: LoopProbe,
+    /// 上一次「过期自动换码」的时刻：30 秒内连着换就停手。
+    ///
+    /// 服务端连着拒绝新码时，自动换码会变成一路建码，这条用来刹车（#353）。
+    pub(crate) login_refreshed_at: Option<std::time::Instant>,
     /// 系统托盘是否可用：Linux 由 ksni 的 watcher 回调维护，其它平台恒为 true。
     ///
     /// 「关窗收进托盘」只在真的有托盘可收时才成立。
@@ -906,6 +910,7 @@ impl Root {
             login_epoch: 0,
             login_tick_armed: false,
             login_tick_probe: LoopProbe::new("login_tick"),
+            login_refreshed_at: None,
             // Linux 启动时还不知道有没有托盘宿主，先按「没有」算；
             // ksni 注册到 watcher 后会回调 watcher_online 打开它。
             tray_available: Arc::new(AtomicBool::new(!cfg!(target_os = "linux"))),

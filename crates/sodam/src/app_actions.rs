@@ -1210,6 +1210,10 @@ impl Root {
         }
     }
 
+    /// 二维码反复被判过期时，两轮自动换码之间至少隔这么久；比这更密说明不是用户没来得及扫，
+    /// 而是服务端在连续拒绝新码，继续换只是白打网络（#353）。
+    const LOGIN_REFRESH_MIN_GAP: std::time::Duration = std::time::Duration::from_secs(30);
+
     /// 创建二维码并在后台轮询扫码状态；成功后写入 Cookie。
     pub fn start_login(&mut self, cx: &mut Context<Self>) {
         let language = self.language;
@@ -1468,6 +1472,14 @@ impl Root {
                 // （`start_login` 会重新建一份 NotRequested 的状态）。
                 let step = verify_window_step(verify_window, result.need_second_verify);
                 if step == VerifyWindowStep::Open {
+                    // 这张码已经被新一轮登录顶掉就别再拉窗口：轮询在飞时重开登录，
+                    // 旧码不该再有任何副作用（#353）。
+                    let stale = this
+                        .update(cx, |root, _| root.login_epoch != login_epoch)
+                        .unwrap_or(true);
+                    if stale {
+                        return;
+                    }
                     // 自动拉起验证窗口（libresoda 会经签名页桥接官方验证组件）；
                     // 用户在窗口里完成验证后，下一次轮询会拿到登录成功
                     let open_settings = settings.clone();
@@ -1560,6 +1572,20 @@ impl Root {
                         if root.login_epoch != login_epoch || !root.login_modal_visible() {
                             return;
                         }
+                        // 新码刚到又判过期（服务端抖动/风控）就别一路换下去：
+                        // 30 秒内连着换，说明不是用户没来得及扫（#353）。
+                        let now = std::time::Instant::now();
+                        let churning = root.login_refreshed_at.is_some_and(|at| {
+                            now.saturating_duration_since(at) < Self::LOGIN_REFRESH_MIN_GAP
+                        });
+                        if churning {
+                            let message = language.text("二维码反复过期，请稍后重试").to_string();
+                            root.login = LoginState::Failed(message.clone());
+                            root.set_status_text(message);
+                            cx.notify();
+                            return;
+                        }
+                        root.login_refreshed_at = Some(now);
                         root.set_status_text(
                             language.text("二维码已过期，正在自动换新码…").to_string(),
                         );

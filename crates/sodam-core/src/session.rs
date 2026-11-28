@@ -1021,10 +1021,13 @@ impl Session {
             Ok(result) => result,
             // 服务端/local 会话记录没了，是「过期」这个正常结局，不是传输失败。
             // 继续按错误往上抛的话，上层只剩「再报一次错」这一条路，换新码永远走不到（#353）。
+            //
+            // 这里不回填 libresoda 的原文：它会经 `Waiting.status` 直接上屏，英文界面就露中文；
+            // 留空让上层用本地化的状态文案（`status_label`）。
             Err(err) if is_expired_qr_session(&err) => {
                 return Ok(LoginProgress {
                     status: LoginStatus::Expired,
-                    message: err.to_string(),
+                    message: String::new(),
                     cookie: String::new(),
                     need_second_verify: false,
                     rate_limited: false,

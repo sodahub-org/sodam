@@ -684,6 +684,9 @@ impl Language {
             "二维码登录超时，请重新获取二维码" => {
                 "QR sign-in timed out. Get a new QR code."
             }
+            "二维码反复过期，请稍后重试" => {
+                "The QR code keeps expiring. Try again in a moment."
+            }
             "重新获取二维码" => "Get a new QR code",
             "验证窗口已打开；完成后这里会自动更新" => {
                 "Verification window opened; this view updates when it completes."
