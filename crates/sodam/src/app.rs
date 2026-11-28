@@ -597,6 +597,15 @@ pub struct Root {
     pub played_history: Vec<String>,
     /// 设置页里的登录 modal 是否展开。
     pub login_modal_open: bool,
+    /// 登录流程代数：每发起一轮 `start_login` 就 +1。
+    ///
+    /// 旧的轮询任务可能还活着（最长 8 分钟），它带回来的过期/失败结论属于上一张码，
+    /// 写进新一张码的状态行就是串台（#353）。
+    pub(crate) login_epoch: u64,
+    /// 二维码倒计时的 1 秒计时器是否已经挂上。
+    ///
+    /// 渲染路径每帧都会问一遍，靠它保证同一时刻只有一个计时器在跑（#353）。
+    pub(crate) login_tick_armed: bool,
     /// 系统托盘是否可用：Linux 由 ksni 的 watcher 回调维护，其它平台恒为 true。
     ///
     /// 「关窗收进托盘」只在真的有托盘可收时才成立。
@@ -888,6 +897,8 @@ impl Root {
             queue_origin: QueueOrigin::None,
             played_history: Vec::new(),
             login_modal_open: false,
+            login_epoch: 0,
+            login_tick_armed: false,
             // Linux 启动时还不知道有没有托盘宿主，先按「没有」算；
             // ksni 注册到 watcher 后会回调 watcher_online 打开它。
             tray_available: Arc::new(AtomicBool::new(!cfg!(target_os = "linux"))),
@@ -2236,6 +2247,13 @@ impl Render for Root {
                     .detach();
                 }
             }
+        }
+        // 倒计时文案是渲染时按钟表现算的，没人重绘它就停住；等待扫码时补一秒一拍（#353）。
+        if self.login_modal_open
+            && self.settings.cookie.trim().is_empty()
+            && matches!(&self.login, LoginState::Waiting { .. })
+        {
+            self.schedule_login_tick(cx);
         }
         let element = div()
             .relative()
