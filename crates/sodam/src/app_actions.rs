@@ -1218,6 +1218,13 @@ impl Root {
     /// 就该让用户自己决定，而不是开着窗继续打建码请求。
     const LOGIN_MAX_AUTO_RENEWALS: u8 = 3;
 
+    /// 已经换过 `renewals` 张之后，还能不能再自动换一张。
+    ///
+    /// 额度判断抽成纯函数：0 到上限这几个值直接测，改常数时也不会漏改比较方向。
+    fn can_renew(renewals: u8) -> bool {
+        renewals < Self::LOGIN_MAX_AUTO_RENEWALS
+    }
+
     /// 用户主动重开登录（点重试、从设置页打开弹层）：换码额度和刹车一起清零。
     ///
     /// 和自动换码共用 `start_login` 会出事：自动换码自己也走这条路，
@@ -1229,7 +1236,10 @@ impl Root {
     }
 
     /// 创建二维码并在后台轮询扫码状态；成功后写入 Cookie。
-    pub fn start_login(&mut self, cx: &mut Context<Self>) {
+    ///
+    /// 只给同模块的两条路用：用户重开走 [`Self::restart_login`]，过期自动换码用
+    /// [`Self::can_renew`] 判额度。收成私有，外头就没有绕开额度的口子。
+    fn start_login(&mut self, cx: &mut Context<Self>) {
         let language = self.language;
         let settings = self.settings.clone();
         // 换一张码就是换代：上一轮还在跑的轮询任务从这一刻起作废，回写一律丢弃（#353）。
@@ -1592,14 +1602,25 @@ impl Root {
                             now.saturating_duration_since(at) < Self::LOGIN_REFRESH_MIN_GAP
                         });
                         if churning {
+                            log_event(
+                                LogLevel::Warn,
+                                LogTopic::App,
+                                "login_qr_renew_blocked",
+                                &[("reason", "churning")],
+                            );
                             let message = language.text("二维码反复过期，请稍后重试").to_string();
                             root.login = LoginState::Failed(message.clone());
                             root.set_status_text(message);
                             cx.notify();
                             return;
                         }
-                        root.login_renewals = root.login_renewals.saturating_add(1);
-                        if root.login_renewals > Self::LOGIN_MAX_AUTO_RENEWALS {
+                        if !Self::can_renew(root.login_renewals) {
+                            log_event(
+                                LogLevel::Warn,
+                                LogTopic::App,
+                                "login_qr_renew_blocked",
+                                &[("reason", "renewals")],
+                            );
                             let message = language
                                 .text("二维码多次过期，请重新获取二维码")
                                 .to_string();
@@ -1608,6 +1629,7 @@ impl Root {
                             cx.notify();
                             return;
                         }
+                        root.login_renewals = root.login_renewals.saturating_add(1);
                         // 只有真的往下建码才记这条：它是「过期分支走没走」的验收证据，
                         // 记在判断之前就等于把作废的码、关掉的弹层也算进来。
                         log_event(LogLevel::Warn, LogTopic::App, "login_qr_expired", &[]);
@@ -6532,7 +6554,7 @@ mod view_takeover_tests {
     /// 这些都在异步回调里，没有真机跑不出来；退一步守住"结构性"的那几行。
     #[test]
     fn start_login_retires_the_previous_poll_task() {
-        let body = body_of(include_str!("app_actions.rs"), "pub fn start_login");
+        let body = body_of(include_str!("app_actions.rs"), "fn start_login");
         assert!(
             body.contains("self.login_epoch = self.login_epoch.wrapping_add(1);"),
             "每次发起登录都要换代"
@@ -6564,15 +6586,15 @@ mod view_takeover_tests {
         assert_guarded("root.settings.apply_login_cookie(&cookie)", "登录成功落库");
 
         // 光守两处不够：`start_login` 里每处回写都手抄了一遍代际判断，漏掉第 N 处
-        // 就是旧码把结果写进新码。按 `this.update(cx` 切段，逐段要求守卫在位。
+        // 就是旧码把结果写进新码。按 `this.update(cx` 切段，一段只放一次回写，
+        // 逐段要求守卫在位。别用固定字节数切：切短了冤枉、切长了会捞到下一段的守卫。
         let mut checked = 0;
         let mut cursor = 0;
         while let Some(offset) = body[cursor..].find("this.update(cx") {
             let at = cursor + offset;
-            let mut end = (at + 400).min(body.len());
-            while !body.is_char_boundary(end) {
-                end -= 1;
-            }
+            let end = body[at + 1..]
+                .find("this.update(cx")
+                .map_or(body.len(), |next| at + 1 + next);
             assert!(
                 body[at..end].contains("root.login_epoch != login_epoch"),
                 "start_login 第 {} 处回写没按代际校验",
@@ -6582,6 +6604,34 @@ mod view_takeover_tests {
             cursor = at + 1;
         }
         assert!(checked >= 8, "start_login 的回写点不该少于 8 处");
+    }
+
+    /// 换码额度是 3 张：前 3 次放行，第 4 次起收手（#353）。
+    #[test]
+    fn login_renewal_budget_allows_three_renewals() {
+        use super::Root;
+        assert!(Root::can_renew(0), "第一张自动换码要放行");
+        assert!(Root::can_renew(1), "第二张要放行");
+        assert!(Root::can_renew(2), "第三张要放行");
+        assert!(!Root::can_renew(3), "第 4 张要收手");
+        assert!(!Root::can_renew(4), "越过上限只会更该收手");
+    }
+
+    /// 用户主动重开要把额度和刹车一起清零，否则新弹层还卡在上一轮的账上（#353）。
+    #[test]
+    fn restart_login_resets_budget_before_starting() {
+        let body = body_of(include_str!("app_actions.rs"), "fn restart_login");
+        let start_at = body
+            .find("self.start_login(cx);")
+            .expect("重开登录最终要发起登录");
+        let renew_at = body
+            .find("self.login_renewals = 0;")
+            .expect("重开登录要清零换码额度");
+        assert!(renew_at < start_at, "额度必须在新一轮开始之前清零");
+        let brake_at = body
+            .find("self.login_refreshed_at = None;")
+            .expect("重开登录要清掉上一次的换码时间");
+        assert!(brake_at < start_at, "刹车必须在新一轮开始之前清掉");
     }
 
     /// 听歌模式接管加载态时，在飞的推荐装载必须一起作废。
