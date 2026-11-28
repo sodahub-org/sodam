@@ -1300,12 +1300,9 @@ impl Root {
                 cx.background_executor()
                     .timer(std::time::Duration::from_secs(6))
                     .await;
-                // 又发起了一轮登录、或者用户把弹层关了：这张码已经作废，别再打网络，
-                // 也别再写状态。少这一条，关着弹层也会每 3 分钟自动换一次码（#353）。
+                // 又发起了一轮登录：这张码已经作废，别再打网络，也别再写状态（#353）。
                 let stale = this
-                    .update(cx, |root, _| {
-                        root.login_epoch != login_epoch || !root.login_modal_visible()
-                    })
+                    .update(cx, |root, _| root.login_epoch != login_epoch)
                     .unwrap_or(true);
                 if stale {
                     return;
@@ -1556,7 +1553,8 @@ impl Root {
                     cx.notify();
                 });
                 if expired {
-                    // 过期就自动换一张新码（会话只有 3 分钟，用户常常来不及扫/确认）
+                    // 过期就自动换一张新码（会话只有 3 分钟，用户常常来不及扫/确认）。
+                    // 只对开着的弹层生效：关着窗还一直建码，等于背着用户打网络（#353）。
                     log_event(LogLevel::Warn, LogTopic::App, "login_qr_expired", &[]);
                     let _ = this.update(cx, |root, cx| {
                         if root.login_epoch != login_epoch || !root.login_modal_visible() {
@@ -1571,8 +1569,9 @@ impl Root {
                 }
             }
             // 80 轮跑完还没有结果：落到失败态，别把弹层停在一屏不再刷新的旧内容上（#353）。
+            // 弹层已经关掉就不写这条——用户看不见，写了只是脏数据。
             let _ = this.update(cx, |root, cx| {
-                if root.login_epoch != login_epoch {
+                if root.login_epoch != login_epoch || !root.login_modal_visible() {
                     return;
                 }
                 let message = language
@@ -6488,7 +6487,7 @@ mod view_takeover_tests {
         );
         assert!(
             body.contains("!root.login_modal_visible()"),
-            "弹层关掉之后旧任务要自己退场，否则关着窗也会无限换码"
+            "关着弹层不该再自动换码，否则会背着用户一直建码"
         );
         assert!(
             body.contains("LoginState::Failed(message.clone());"),
@@ -6496,14 +6495,21 @@ mod view_takeover_tests {
         );
 
         // 守卫必须写在回写之前：写在后头等于没守，光看 contains 看不出来。
-        let write_at = body
-            .find("root.login = LoginState::Waiting {")
-            .expect("start_login 里应当写 Waiting");
-        let before_write = &body[write_at.saturating_sub(200)..write_at];
-        assert!(
-            before_write.contains("root.login_epoch != login_epoch"),
-            "写 Waiting 之前要按代际校验"
-        );
+        // 用 rfind 定位同一次回写，别拿固定字节窗口去切——源码里全是中文，切在多字节边界会 panic。
+        let assert_guarded = |needle: &str, why: &str| {
+            let at = body
+                .find(needle)
+                .unwrap_or_else(|| panic!("{why}：找不到 {needle}"));
+            let update_at = body[..at]
+                .rfind("this.update(cx")
+                .unwrap_or_else(|| panic!("{why}：{needle} 前面没有回写"));
+            assert!(
+                body[update_at..at].contains("root.login_epoch != login_epoch"),
+                "{why}：{needle} 那次回写没按代际校验"
+            );
+        };
+        assert_guarded("root.login = LoginState::Waiting {", "写 Waiting");
+        assert_guarded("root.settings.apply_login_cookie(&cookie)", "登录成功落库");
     }
 
     /// 听歌模式接管加载态时，在飞的推荐装载必须一起作废。
