@@ -1218,11 +1218,13 @@ impl Root {
     /// 就该让用户自己决定，而不是开着窗继续打建码请求。
     const LOGIN_MAX_AUTO_RENEWALS: u8 = 3;
 
-    /// 已经换过 `renewals` 张之后，还能不能再自动换一张。
+    /// 拿一次换码额度：还够就返回用掉之后的张数，用完返回 `None`。
     ///
-    /// 额度判断抽成纯函数：0 到上限这几个值直接测，改常数时也不会漏改比较方向。
-    fn can_renew(renewals: u8) -> bool {
-        renewals < Self::LOGIN_MAX_AUTO_RENEWALS
+    /// 判额度和自增合成一个纯函数，调用点拿不到 `Some` 就没法往下建码；要是有人
+    /// 把返回值丢掉，「计数没推进」会变成 clippy 的未使用变量告警，漏不了（#353）。
+    /// 上限钉在 3 张：`login_renewal_budget_runs_out_at_the_cap` 就是这条口径的断言。
+    fn take_renewal(renewals: u8) -> Option<u8> {
+        (renewals < Self::LOGIN_MAX_AUTO_RENEWALS).then_some(renewals.saturating_add(1))
     }
 
     /// 用户主动重开登录（点重试、从设置页打开弹层）：换码额度和刹车一起清零。
@@ -1238,7 +1240,7 @@ impl Root {
     /// 创建二维码并在后台轮询扫码状态；成功后写入 Cookie。
     ///
     /// 只给同模块的两条路用：用户重开走 [`Self::restart_login`]，过期自动换码用
-    /// [`Self::can_renew`] 判额度。收成私有，外头就没有绕开额度的口子。
+    /// [`Self::take_renewal`] 领额度。收成私有，外头就没有绕开额度的口子。
     fn start_login(&mut self, cx: &mut Context<Self>) {
         let language = self.language;
         let settings = self.settings.clone();
@@ -1614,7 +1616,7 @@ impl Root {
                             cx.notify();
                             return;
                         }
-                        if !Self::can_renew(root.login_renewals) {
+                        let Some(renewals) = Self::take_renewal(root.login_renewals) else {
                             log_event(
                                 LogLevel::Warn,
                                 LogTopic::App,
@@ -1628,8 +1630,8 @@ impl Root {
                             root.set_status_text(message);
                             cx.notify();
                             return;
-                        }
-                        root.login_renewals = root.login_renewals.saturating_add(1);
+                        };
+                        root.login_renewals = renewals;
                         // 只有真的往下建码才记这条：它是「过期分支走没走」的验收证据，
                         // 记在判断之前就等于把作废的码、关掉的弹层也算进来。
                         log_event(LogLevel::Warn, LogTopic::App, "login_qr_expired", &[]);
@@ -6567,6 +6569,15 @@ mod view_takeover_tests {
             body.contains("LoginState::Failed(message.clone());"),
             "轮次跑完要落到失败态，不能停在等待态"
         );
+        // 判额度、自增是两个动作，只做前一个的话计数永远推不动，额度形同虚设（#353）。
+        assert!(
+            body.contains("let Some(renewals) = Self::take_renewal(root.login_renewals) else {"),
+            "过期换码要先领额度"
+        );
+        assert!(
+            body.contains("root.login_renewals = renewals;"),
+            "领到的额度要记回 Root，否则下一次还在原地"
+        );
 
         // 守卫必须写在回写之前：写在后头等于没守，光看 contains 看不出来。
         // 用 rfind 定位同一次回写，别拿固定字节窗口去切——源码里全是中文，切在多字节边界会 panic。
@@ -6606,15 +6617,21 @@ mod view_takeover_tests {
         assert!(checked >= 8, "start_login 的回写点不该少于 8 处");
     }
 
-    /// 换码额度是 3 张：前 3 次放行，第 4 次起收手（#353）。
+    /// 换码额度是 3 张：前 3 次拿得走，第 4 次起返回 `None`（#353）。
+    ///
+    /// 断言写死 3 是故意的：这个数就是票里的验收口径，改常数时这条会红，提醒同步改口径。
     #[test]
-    fn login_renewal_budget_allows_three_renewals() {
+    fn login_renewal_budget_runs_out_at_the_cap() {
         use super::Root;
-        assert!(Root::can_renew(0), "第一张自动换码要放行");
-        assert!(Root::can_renew(1), "第二张要放行");
-        assert!(Root::can_renew(2), "第三张要放行");
-        assert!(!Root::can_renew(3), "第 4 张要收手");
-        assert!(!Root::can_renew(4), "越过上限只会更该收手");
+        assert_eq!(
+            Root::take_renewal(0),
+            Some(1),
+            "第一张要放行，并记下用过一张"
+        );
+        assert_eq!(Root::take_renewal(1), Some(2), "第二张要放行");
+        assert_eq!(Root::take_renewal(2), Some(3), "第三张要放行");
+        assert_eq!(Root::take_renewal(3), None, "第 4 张要收手");
+        assert_eq!(Root::take_renewal(4), None, "越过上限只会更该收手");
     }
 
     /// 用户主动重开要把额度和刹车一起清零，否则新弹层还卡在上一轮的账上（#353）。
