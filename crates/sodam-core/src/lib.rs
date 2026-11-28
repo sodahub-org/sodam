@@ -25,6 +25,7 @@ pub mod queue;
 pub mod quit_gate;
 pub mod session;
 pub mod settings_writer;
+pub mod signers;
 pub mod upgrade;
 pub mod volume_scrub;
 

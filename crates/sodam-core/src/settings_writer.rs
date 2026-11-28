@@ -884,6 +884,54 @@ mod tests {
         assert_eq!(last.cookie, "sessionid_ss=old", "记号作废后不再摘 Cookie");
     }
 
+    /// 连续切签名服务：一批里只写最后一份，盘上停到最后选的那台（PR #348 四审
+    /// 「只有最新意图写盘」并入写队列后的等价验证）。
+    #[test]
+    fn rapid_signer_switches_end_on_the_last_choice() {
+        use crate::config::SignerService;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+
+        let mut settings = Settings {
+            cookie: "sessionid_ss=x".into(),
+            signers: vec![
+                SignerService {
+                    url: "https://a.example.com/sign".into(),
+                    token: "a-token".into(),
+                },
+                SignerService {
+                    url: "https://b.example.com/sign".into(),
+                    token: "b-token".into(),
+                },
+            ],
+            ..Settings::default()
+        };
+        settings.normalize_signers();
+        settings.save_to(&path).unwrap();
+
+        let writer = SettingsWriter::new(path.clone());
+        // 快速连切：A → B → 再切回 A（每次都在同一批次里，队列只留最后一份）。
+        for url in ["https://b.example.com/sign", "https://a.example.com/sign"] {
+            let mut next = settings.clone();
+            next.active_signer = next
+                .signers
+                .iter()
+                .position(|service| service.url == url)
+                .expect("服务在列表里");
+            next.normalize_signers();
+            writer.schedule(&next);
+        }
+        block_on(writer.flush());
+
+        let reloaded: Settings =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(
+            reloaded.signers[reloaded.active_signer].url, "https://a.example.com/sign",
+            "盘上停在最后一次选择"
+        );
+        assert_eq!(reloaded.cookie, "sessionid_ss=x", "写队列沿用盘上 Cookie");
+    }
+
     #[test]
     fn sign_out_failure_keeps_the_reason() {
         let (writer, _log) = writer_with(recording(true));
