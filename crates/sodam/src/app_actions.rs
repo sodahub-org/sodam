@@ -1214,6 +1214,20 @@ impl Root {
     /// 而是服务端在连续拒绝新码，继续换只是白打网络（#353）。
     const LOGIN_REFRESH_MIN_GAP: std::time::Duration = std::time::Duration::from_secs(30);
 
+    /// 一轮弹层里最多自动换几张码：一张约 3 分钟，3 张差不多 10 分钟还没扫，
+    /// 就该让用户自己决定，而不是开着窗继续打建码请求。
+    const LOGIN_MAX_AUTO_RENEWALS: u8 = 3;
+
+    /// 用户主动重开登录（点重试、从设置页打开弹层）：换码额度和刹车一起清零。
+    ///
+    /// 和自动换码共用 `start_login` 会出事：自动换码自己也走这条路，
+    /// 一旦在里面清零，「30 秒内连着换就停手」永远触发不了。
+    pub fn restart_login(&mut self, cx: &mut Context<Self>) {
+        self.login_renewals = 0;
+        self.login_refreshed_at = None;
+        self.start_login(cx);
+    }
+
     /// 创建二维码并在后台轮询扫码状态；成功后写入 Cookie。
     pub fn start_login(&mut self, cx: &mut Context<Self>) {
         let language = self.language;
@@ -1567,7 +1581,6 @@ impl Root {
                 if expired {
                     // 过期就自动换一张新码（会话只有 3 分钟，用户常常来不及扫/确认）。
                     // 只对开着的弹层生效：关着窗还一直建码，等于背着用户打网络（#353）。
-                    log_event(LogLevel::Warn, LogTopic::App, "login_qr_expired", &[]);
                     let _ = this.update(cx, |root, cx| {
                         if root.login_epoch != login_epoch || !root.login_modal_visible() {
                             return;
@@ -1585,6 +1598,19 @@ impl Root {
                             cx.notify();
                             return;
                         }
+                        root.login_renewals = root.login_renewals.saturating_add(1);
+                        if root.login_renewals > Self::LOGIN_MAX_AUTO_RENEWALS {
+                            let message = language
+                                .text("二维码多次过期，请重新获取二维码")
+                                .to_string();
+                            root.login = LoginState::Failed(message.clone());
+                            root.set_status_text(message);
+                            cx.notify();
+                            return;
+                        }
+                        // 只有真的往下建码才记这条：它是「过期分支走没走」的验收证据，
+                        // 记在判断之前就等于把作废的码、关掉的弹层也算进来。
+                        log_event(LogLevel::Warn, LogTopic::App, "login_qr_expired", &[]);
                         root.login_refreshed_at = Some(now);
                         root.set_status_text(
                             language.text("二维码已过期，正在自动换新码…").to_string(),
@@ -6536,6 +6562,26 @@ mod view_takeover_tests {
         };
         assert_guarded("root.login = LoginState::Waiting {", "写 Waiting");
         assert_guarded("root.settings.apply_login_cookie(&cookie)", "登录成功落库");
+
+        // 光守两处不够：`start_login` 里每处回写都手抄了一遍代际判断，漏掉第 N 处
+        // 就是旧码把结果写进新码。按 `this.update(cx` 切段，逐段要求守卫在位。
+        let mut checked = 0;
+        let mut cursor = 0;
+        while let Some(offset) = body[cursor..].find("this.update(cx") {
+            let at = cursor + offset;
+            let mut end = (at + 400).min(body.len());
+            while !body.is_char_boundary(end) {
+                end -= 1;
+            }
+            assert!(
+                body[at..end].contains("root.login_epoch != login_epoch"),
+                "start_login 第 {} 处回写没按代际校验",
+                checked + 1
+            );
+            checked += 1;
+            cursor = at + 1;
+        }
+        assert!(checked >= 8, "start_login 的回写点不该少于 8 处");
     }
 
     /// 听歌模式接管加载态时，在飞的推荐装载必须一起作废。

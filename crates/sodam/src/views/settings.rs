@@ -247,7 +247,7 @@ fn account_section(root: &Root, cx: &mut Context<Root>) -> AnyElement {
                             .hover(|style| style.opacity(0.9))
                             .on_click(cx.listener(|root, _event: &ClickEvent, _window, cx| {
                                 root.login_modal_open = true;
-                                root.start_login(cx);
+                                root.restart_login(cx);
                             }))
                             .child(
                                 svg()

@@ -91,7 +91,10 @@ pub fn login_modal(root: &Root, cx: &mut Context<Root>) -> gpui::AnyElement {
                             } else {
                                 theme::text_faint()
                             })
-                            .child(qr_expiry_text(root.language, *expires_at, unix_now())),
+                            .child(match unix_now() {
+                                Some(now) => qr_expiry_text(root.language, *expires_at, now),
+                                None => root.tr("二维码有效期未知").to_string(),
+                            }),
                     )
                     // 打开失败时状态行已经写着错误原因，这里不再重复一句，
                     // 更不能显示成「已打开」把人引到一个不存在的窗口（#186）。
@@ -184,15 +187,17 @@ pub fn login_modal(root: &Root, cx: &mut Context<Root>) -> gpui::AnyElement {
 
 /// 二维码剩余时间文案（按秒）。
 ///
-/// 时间由调用方给，函数本身只看两个数：好测，也不给「渲染时偷偷读钟」留口子。
-/// 每秒的那次重绘由 `Root::schedule_login_tick` 负责（#353）。
+/// 只看调用方给的两个时间点，自己不读钟；每秒的那次重绘由 `Root::schedule_login_tick`
+/// 触发，6 秒一次的轮询不再管秒数。
 fn qr_expiry_text(language: crate::ui::i18n::Language, expires_at: i64, now: i64) -> String {
     if expires_at <= 0 {
         return language.text("二维码有效期未知").to_string();
     }
     let remaining = (expires_at - now).max(0);
     if remaining == 0 {
-        return language.text("二维码已过期，正在自动换新码…").to_string();
+        // 这一刻只是「剩余 0 秒」：真正的换码要等下一轮轮询判出过期，
+        // 文案不能提前替它许诺「正在换新码」。
+        return language.text("二维码已过期").to_string();
     }
     if remaining >= 60 {
         language.textf(
@@ -204,12 +209,13 @@ fn qr_expiry_text(language: crate::ui::i18n::Language, expires_at: i64, now: i64
     }
 }
 
-/// 当前 Unix 秒。取不到就按 0 算，只会让文案显示成「已过期」，不会 panic。
-fn unix_now() -> i64 {
+/// 当前 Unix 秒。系统钟早于 1970 时返回 `None`，调用方按「有效期未知」渲染，
+/// 不会把 0 当成「现在」算出一个几千万分钟的数。
+fn unix_now() -> Option<i64> {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
+        .ok()
         .map(|duration| duration.as_secs() as i64)
-        .unwrap_or(0)
 }
 
 /// 弹层底部的小药丸按钮；重试和关闭只有 id、文案、颜色和点击动作不一样。
@@ -246,7 +252,7 @@ fn retry_button(language: crate::ui::i18n::Language, cx: &mut Context<Root>) -> 
         "login-retry",
         language.text("重新获取二维码"),
         theme::text(),
-        |root, cx| root.start_login(cx),
+        |root, cx| root.restart_login(cx),
         cx,
     )
 }
@@ -288,7 +294,7 @@ mod tests {
         let expires_at = 1_800_000_000;
         assert_eq!(
             qr_expiry_text(Language::Chinese, expires_at, expires_at),
-            "二维码已过期，正在自动换新码…"
+            "二维码已过期"
         );
         assert_eq!(
             qr_expiry_text(Language::Chinese, 0, expires_at),
@@ -311,7 +317,7 @@ mod tests {
         let expires_at = 1_800_000_000;
         assert_eq!(
             qr_expiry_text(Language::Chinese, expires_at, expires_at + 30),
-            "二维码已过期，正在自动换新码…"
+            "二维码已过期"
         );
     }
 }

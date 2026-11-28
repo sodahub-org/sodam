@@ -1663,6 +1663,9 @@ impl Session {
 ///
 /// 它没有独立的错误种类，文案是 `check_qr` 里写死的；这里的判断和 libresoda 自己的
 /// `is_cookie_required` / `is_missing_entitlement` 一样按文案认（#353）。
+///
+/// 这条判断挂在 `Cargo.toml` 钉住的那个 libresoda rev 上：升级依赖时要顺手核对
+/// `check_qr` 里的这句话还在不在，否则过期会退回「轮询失败」，码不再自动换。
 fn is_expired_qr_session(err: &libresoda::error::SodaError) -> bool {
     matches!(
         err,

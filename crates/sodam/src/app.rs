@@ -616,6 +616,10 @@ pub struct Root {
     ///
     /// 服务端连着拒绝新码时，自动换码会变成一路建码，这条用来刹车（#353）。
     pub(crate) login_refreshed_at: Option<std::time::Instant>,
+    /// 这一轮弹层里已经自动换过几张码；超过上限就落失败态，交给用户手动续。
+    ///
+    /// 一张码约 3 分钟，30 秒间隔刹车挡不住「弹层开着走开一晚、一宿换几十张」。
+    pub(crate) login_renewals: u8,
     /// 系统托盘是否可用：Linux 由 ksni 的 watcher 回调维护，其它平台恒为 true。
     ///
     /// 「关窗收进托盘」只在真的有托盘可收时才成立。
@@ -911,6 +915,7 @@ impl Root {
             login_tick_armed: false,
             login_tick_probe: LoopProbe::new("login_tick"),
             login_refreshed_at: None,
+            login_renewals: 0,
             // Linux 启动时还不知道有没有托盘宿主，先按「没有」算；
             // ksni 注册到 watcher 后会回调 watcher_online 打开它。
             tray_available: Arc::new(AtomicBool::new(!cfg!(target_os = "linux"))),
@@ -1315,7 +1320,7 @@ impl Root {
         // `SODAM_POPUP=queue|quality` 启动即打开对应弹层（便于截图核对）。
         if std::env::var("SODAM_AUTOLOGIN").is_ok() && !root.settings.cookie.trim().is_empty() {
             root.login_modal_open = true;
-            root.start_login(cx);
+            root.restart_login(cx);
         }
         if std::env::var("SODAM_AUTOPLAY").is_ok() {
             let this = cx.entity();
