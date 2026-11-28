@@ -1220,9 +1220,9 @@ impl Root {
 
     /// 拿一次换码额度：还够就返回用掉之后的张数，用完返回 `None`。
     ///
-    /// 判额度和自增合成一个纯函数，调用点拿不到 `Some` 就没法往下建码；要是有人
-    /// 把返回值丢掉，「计数没推进」会变成 clippy 的未使用变量告警，漏不了（#353）。
-    /// 上限钉在 3 张：`login_renewal_budget_runs_out_at_the_cap` 就是这条口径的断言。
+    /// 调用点要点两件事：拿不到 `Some` 就落失败态，拿到的数写回 `Root::login_renewals`。
+    /// 领和记缺一步额度就永远是满的；这两行由 `start_login_retires_the_previous_poll_task`
+    /// 的源码守卫检查是否还在。
     fn take_renewal(renewals: u8) -> Option<u8> {
         (renewals < Self::LOGIN_MAX_AUTO_RENEWALS).then_some(renewals.saturating_add(1))
     }
@@ -6617,9 +6617,9 @@ mod view_takeover_tests {
         assert!(checked >= 8, "start_login 的回写点不该少于 8 处");
     }
 
-    /// 换码额度是 3 张：前 3 次拿得走，第 4 次起返回 `None`（#353）。
+    /// 换码额度是 3 张：前 3 次拿得走，第 4 次起返回 `None`。
     ///
-    /// 断言写死 3 是故意的：这个数就是票里的验收口径，改常数时这条会红，提醒同步改口径。
+    /// 上限写死 3：改常数这条会红。
     #[test]
     fn login_renewal_budget_runs_out_at_the_cap() {
         use super::Root;
