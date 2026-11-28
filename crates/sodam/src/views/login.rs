@@ -212,10 +212,16 @@ fn unix_now() -> i64 {
         .unwrap_or(0)
 }
 
-/// 失败后的重试入口：重新建码、重新轮询，不用先关掉弹层再去设置页点一次。
-fn retry_button(language: crate::ui::i18n::Language, cx: &mut Context<Root>) -> impl IntoElement {
+/// 弹层底部的小药丸按钮；重试和关闭只有 id、文案、颜色和点击动作不一样。
+fn pill_button(
+    id: &'static str,
+    label: &'static str,
+    text_color: gpui::Rgba,
+    on_click: impl Fn(&mut Root, &mut Context<Root>) + 'static,
+    cx: &mut Context<Root>,
+) -> impl IntoElement {
     div()
-        .id("login-retry")
+        .id(id)
         .flex()
         .flex_row()
         .items_center()
@@ -227,33 +233,35 @@ fn retry_button(language: crate::ui::i18n::Language, cx: &mut Context<Root>) -> 
         .cursor_pointer()
         .hover(|style| style.bg(theme::surface_selected()))
         .text_size(theme::Text::Tiny.size())
-        .text_color(theme::text())
-        .on_click(cx.listener(|root, _event: &ClickEvent, _window, cx| {
-            root.start_login(cx);
+        .text_color(text_color)
+        .on_click(cx.listener(move |root, _event: &ClickEvent, _window, cx| {
+            on_click(root, cx);
         }))
-        .child(language.text("重新获取二维码"))
+        .child(label)
+}
+
+/// 失败后的重试入口：重新建码、重新轮询，不用先关掉弹层再去设置页点一次。
+fn retry_button(language: crate::ui::i18n::Language, cx: &mut Context<Root>) -> impl IntoElement {
+    pill_button(
+        "login-retry",
+        language.text("重新获取二维码"),
+        theme::text(),
+        |root, cx| root.start_login(cx),
+        cx,
+    )
 }
 
 fn close_button(language: crate::ui::i18n::Language, cx: &mut Context<Root>) -> impl IntoElement {
-    div()
-        .id("login-close")
-        .flex()
-        .flex_row()
-        .items_center()
-        .gap(px(theme::space::XS))
-        .px(px(theme::space::MD))
-        .h(px(theme::size::CONTROL_SM))
-        .rounded(px(theme::radius::PILL))
-        .bg(theme::surface_hover())
-        .cursor_pointer()
-        .hover(|style| style.bg(theme::surface_selected()))
-        .text_size(theme::Text::Tiny.size())
-        .text_color(theme::text_muted())
-        .on_click(cx.listener(|root, _event: &ClickEvent, _window, cx| {
+    pill_button(
+        "login-close",
+        language.text("关闭"),
+        theme::text_muted(),
+        |root, cx| {
             root.login_modal_open = false;
             cx.notify();
-        }))
-        .child(language.text("关闭"))
+        },
+        cx,
+    )
 }
 
 #[cfg(test)]

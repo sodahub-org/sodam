@@ -1300,9 +1300,12 @@ impl Root {
                 cx.background_executor()
                     .timer(std::time::Duration::from_secs(6))
                     .await;
-                // 又发起了一轮登录：这张码已经作废，别再打网络，也别再写状态（#353）。
+                // 又发起了一轮登录、或者用户把弹层关了：这张码已经作废，别再打网络，
+                // 也别再写状态。少这一条，关着弹层也会每 3 分钟自动换一次码（#353）。
                 let stale = this
-                    .update(cx, |root, _| root.login_epoch != login_epoch)
+                    .update(cx, |root, _| {
+                        root.login_epoch != login_epoch || !root.login_modal_visible()
+                    })
                     .unwrap_or(true);
                 if stale {
                     return;
@@ -1556,7 +1559,7 @@ impl Root {
                     // 过期就自动换一张新码（会话只有 3 分钟，用户常常来不及扫/确认）
                     log_event(LogLevel::Warn, LogTopic::App, "login_qr_expired", &[]);
                     let _ = this.update(cx, |root, cx| {
-                        if root.login_epoch != login_epoch {
+                        if root.login_epoch != login_epoch || !root.login_modal_visible() {
                             return;
                         }
                         root.set_status_text(
@@ -1600,6 +1603,8 @@ impl Root {
                 .await;
             let _ = this.update(cx, |root, cx| {
                 root.login_tick_armed = false;
+                root.login_tick_probe.tick();
+                root.login_tick_probe.app_entry();
                 cx.notify();
             });
         })
@@ -6482,12 +6487,22 @@ mod view_takeover_tests {
             "每次发起登录都要换代"
         );
         assert!(
-            body.contains("root.login_epoch != login_epoch"),
-            "回写前要按代际校验，否则旧任务会把旧码的错误写进新码"
+            body.contains("!root.login_modal_visible()"),
+            "弹层关掉之后旧任务要自己退场，否则关着窗也会无限换码"
         );
         assert!(
             body.contains("LoginState::Failed(message.clone());"),
             "轮次跑完要落到失败态，不能停在等待态"
+        );
+
+        // 守卫必须写在回写之前：写在后头等于没守，光看 contains 看不出来。
+        let write_at = body
+            .find("root.login = LoginState::Waiting {")
+            .expect("start_login 里应当写 Waiting");
+        let before_write = &body[write_at.saturating_sub(200)..write_at];
+        assert!(
+            before_write.contains("root.login_epoch != login_epoch"),
+            "写 Waiting 之前要按代际校验"
         );
     }
 
