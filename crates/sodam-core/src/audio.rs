@@ -268,6 +268,26 @@ impl PlaybackEngine {
         self.send(Command::Stop);
     }
 
+    /// 连快照里的曲目身份一起清掉（`stop` 只停音频，`track_id` 还留着）。
+    ///
+    /// 退出登录 / 换号后走这里：UI 的下一拍心跳会拿空 `track_id` 喂播放上报，
+    /// 上报器就不会把已经换过账号的旧曲目重新认成当前曲目、再发一轮 start。
+    pub fn stop_and_forget(&self) {
+        if let Ok(mut snap) = self.snapshot.lock() {
+            snap.track_id.clear();
+            snap.title.clear();
+            snap.quality.clear();
+            snap.quality_rank = None;
+            snap.preview = false;
+            snap.playing = false;
+            snap.finished = false;
+            snap.seek_pending = false;
+            snap.position_seconds = 0.0;
+            snap.duration_seconds = 0.0;
+        }
+        self.send(Command::Stop);
+    }
+
     pub fn set_volume(&self, volume: f32) {
         if volume.is_finite() {
             self.send(Command::SetVolume(volume.clamp(0.0, 1.0)));

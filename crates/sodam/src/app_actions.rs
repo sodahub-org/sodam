@@ -1786,10 +1786,14 @@ impl Root {
                                         root.session = Some(Session::new(&root.settings));
                                     }
                                 }
-                                // 新账号的 Cookie 已经生效，上报器也得当场换人：
-                                // 旧账号的当前曲目、历史记录和 user_id 都清掉。
-                                // 不清的话，新账号的第一首歌会接着旧账号的账算（#355）。
+                                // 新账号的 Cookie 已经生效：旧账号的曲目、历史和 user_id 都清掉，
+                                // 换回一份干净的账本，新账号的歌只记在新账号头上。
                                 root.play_reporter.reset_identity(root.settings.clone());
+                                // 登录不打断播放，但这首歌已经按旧账号计了小半段，
+                                // 剩下的不能再算给新账号；引擎快照里的曲目身份也一起
+                                // 清掉，下一拍心跳才不会把这首旧歌按新账号重新起报。
+                                root.engine.stop_and_forget();
+                                root.playing = false;
                                 // 扫码登录成功：解除登出记号，环境变量补全恢复（#192）。
                                 root.env_cookie_opted_out = false;
                                 // 换了一份登录凭据：旧账号的不可播结论与逐曲冷却
@@ -3636,8 +3640,8 @@ impl Root {
                 };
                 if done {
                     root.clear_identity_state(cx);
-                    // 登出已经落盘：上报器也换回「没登录」的身份。这样旧账号的
-                    // 曲目和历史不会跟着下一个登录的人走（#355）。
+                    // 登出已经落盘：上报器也换回未登录身份，旧账号的曲目和历史
+                    // 不跟着下一个登录的人走。
                     root.play_reporter.reset_identity(root.settings.clone());
                     // 备份不用在这里再写一次：保存本身在写锁内已经刷新过（#185）。
                     if sodam_core::config::env_cookie_present() {
@@ -3670,7 +3674,10 @@ impl Root {
     ///
     /// 退出登录与「外部把 Cookie 清空了」（热重载）共用这一份，不做保存。
     fn clear_identity_state(&mut self, cx: &mut Context<Self>) {
-        self.engine.stop();
+        // 连快照里的曲目身份一起清：下次心跳喂给上报器的是空曲目，
+        // 上报器就不会把这首已经停掉的歌重新认成当前曲目、用空 Cookie 发一轮
+        // 注定失败的上报。
+        self.engine.stop_and_forget();
         self.playing = false;
         self.pending_track = None;
         self.playback_error = None;

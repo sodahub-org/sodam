@@ -104,13 +104,15 @@ impl PlayReporter {
     /// 上报器手里还攥着上一个账号的曲目、累计毫秒和 `user_id`。不清的话，
     /// 新账号的第一首歌会接着旧账号的账算，旧账号的历史也会被抄进
     /// `played_media`，等于把歌记到了别人头上。
+    ///
+    /// 调用方要同时清掉引擎快照里的曲目（`PlaybackEngine::stop_and_forget`），
+    /// 不然下一拍心跳看见快照里有曲目，会把旧歌当成新账号的新播放重新起报。
     pub fn reset_identity(&mut self, settings: Settings) {
         self.identity = identity_for(&settings);
         self.settings = settings;
         self.current = None;
         self.records.clear();
         self.was_playing = false;
-        // 计时起点也跟着换：旧账号的上一拍不再参与新账号的计算。
         self.last_observe = Instant::now();
     }
 
@@ -543,5 +545,15 @@ mod tests {
             reporter.identity.user_id.is_empty(),
             "旧账号的 user_id 不能留下"
         );
+
+        // 重置后引擎快照还会喂来空曲目（调用方把 track_id 清了）：
+        // 这一拍什么都不能记，也不该把空快照当成切换。
+        reporter.observe_at(
+            &PlaybackSnapshot::default(),
+            t0 + Duration::from_millis(5000),
+        );
+        assert!(reporter.current.is_none(), "空快照不能建出新曲目");
+        assert!(reporter.played_media().is_empty(), "空快照不能翻出旧历史");
+        assert_eq!(reporter.played_ms(), 0, "空快照不能记出时长");
     }
 }
