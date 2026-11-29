@@ -490,10 +490,12 @@ mod tests {
 
     #[test]
     fn identity_log_keeps_ids_out() {
-        let mut identity = ApplogIdentity::default();
-        identity.user_id = "u-123".into();
-        identity.device_id = "FP-MUST-NOT-LEAK".into();
-        identity.os_name = "test-os".into();
+        let identity = ApplogIdentity {
+            user_id: "u-123".into(),
+            device_id: "FP-MUST-NOT-LEAK".into(),
+            os_name: "test-os".into(),
+            ..Default::default()
+        };
 
         let text = identity_log_text(&identity);
         assert!(text.contains("test-os"));
