@@ -555,5 +555,22 @@ mod tests {
         assert!(reporter.current.is_none(), "空快照不能建出新曲目");
         assert!(reporter.played_media().is_empty(), "空快照不能翻出旧历史");
         assert_eq!(reporter.played_ms(), 0, "空快照不能记出时长");
+
+        // 新账号开始听：上一账号的 a / b 都不许回来，新曲从这一拍重新计时，
+        // 之前攒的 3000ms 不能被带进新账号的账（track 变更那拍按 last_observe
+        // 起算，空档不会算进新账号）。
+        let t_new = t0 + Duration::from_millis(35_000);
+        reporter.observe_at(&snapshot("c", 0.0, true), t_new);
+        reporter.observe_at(
+            &snapshot("c", 1.0, true),
+            t_new + Duration::from_millis(1000),
+        );
+        let played = reporter.played_media();
+        assert_eq!(played.len(), 1, "新账号只有新曲这一条，a/b 不能翻出来");
+        assert_eq!(played[0].media_id, "c");
+        assert_eq!(
+            played[0].played_ms, 1000,
+            "换号前攒的时长不能算给新账号，c 只记这一拍"
+        );
     }
 }

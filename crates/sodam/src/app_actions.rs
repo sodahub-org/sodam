@@ -1788,12 +1788,9 @@ impl Root {
                                 }
                                 // 新账号的 Cookie 已经生效：旧账号的曲目、历史和 user_id 都清掉，
                                 // 换回一份干净的账本，新账号的歌只记在新账号头上。
-                                root.play_reporter.reset_identity(root.settings.clone());
-                                // 登录不打断播放，但这首歌已经按旧账号计了小半段，
-                                // 剩下的不能再算给新账号；引擎快照里的曲目身份也一起
-                                // 清掉，下一拍心跳才不会把这首旧歌按新账号重新起报。
-                                root.engine.stop_and_forget();
-                                root.playing = false;
+                                // 方法里连引擎快照、在途装载和逐曲状态一起收，防止
+                                // 只清一半又把旧歌捡回来。
+                                root.reset_playback_for_new_identity();
                                 // 扫码登录成功：解除登出记号，环境变量补全恢复（#192）。
                                 root.env_cookie_opted_out = false;
                                 // 换了一份登录凭据：旧账号的不可播结论与逐曲冷却
@@ -3670,20 +3667,38 @@ impl Root {
         self.sync_scenes_list();
     }
 
+    /// 换了登录身份后把旧账号的播放全部收干净（重新登录成功也走这里）。
+    ///
+    /// 一件事的四个动作合成一个入口，调一半等于白调：
+    /// * 上报器整份换账本（曲目、历史、`user_id`、设置）；
+    /// * 引擎连曲目身份一起停掉——正在放的那首已经按旧账号计了小半段，
+    ///   剩下的不能再算给新账号；快照不清的话下一拍心跳会把旧歌按新账号
+    ///   重新起报；
+    /// * 推进 `play_seq` 并清 `pending_track`：登录前点播还在下载的那次装载
+    ///   回来不能认领，否则刚停掉的旧歌会被旧 Cookie 下载回来重新播；
+    /// * `pending_engine_load` / `progress_token` 跟着作废，别等一个永远不会
+    ///   来的装载。
+    ///
+    /// 行为上等于「登录会停掉当前播放」：旧账号的歌在新账号名下没有能记准的
+    /// 账，在换身份这一刻收掉是最干净的切法，与登出行为一致。
+    fn reset_playback_for_new_identity(&mut self) {
+        self.play_reporter.reset_identity(self.settings.clone());
+        self.pending_engine_load = None;
+        self.progress_token = None;
+        self.playback_error = None;
+        self.engine.stop_and_forget();
+        self.playing = false;
+        self.pending_track = None;
+        self.play_seq = self.play_seq.wrapping_add(1);
+    }
+
     /// 旧身份的界面状态清理：播放停住、队列与账号/收藏清空、回到设置页。
     ///
     /// 退出登录与「外部把 Cookie 清空了」（热重载）共用这一份，不做保存。
     fn clear_identity_state(&mut self, cx: &mut Context<Self>) {
-        // 连快照里的曲目身份一起清：下次心跳喂给上报器的是空曲目，
-        // 上报器就不会把这首已经停掉的歌重新认成当前曲目、用空 Cookie 发一轮
-        // 注定失败的上报。
-        self.engine.stop_and_forget();
-        self.playing = false;
-        self.pending_track = None;
-        self.playback_error = None;
-        // 推进播放请求序号：正在下载的旧身份装载回来会被序号检查拒绝，
-        // 否则清空队列后旧下载成功仍会把旧曲目塞回引擎（#185）。
-        self.play_seq = self.play_seq.wrapping_add(1);
+        // 播放侧的动作和重新登录共用一个入口：连快照里的曲目身份一起清，
+        // 下次心跳喂给上报器的是空曲目，在途装载也按序号作废。
+        self.reset_playback_for_new_identity();
         self.recommendation_error = None;
         // 在飞的队列请求（推荐 / 听歌模式 / 歌单 / 电台）一并作废：旧回调过了自己的
         // 检查仍会重建队列并开始装载，退出/换号后还能把旧队列播起来，人也被从设置页
