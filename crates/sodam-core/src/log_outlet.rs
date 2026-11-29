@@ -8,7 +8,7 @@
 //! - 级别仅 ERROR / WARN / INFO / DEBUG；时间戳带本地时区偏移；
 //! - 首版六个话题：player / prefetch / audio / report / media / app；
 //! - 旧的环境变量开关（`SODAM_*_LOG`）只决定「写到多细」，把所属话题提到 DEBUG；
-//! - 写盘前切断 URL 查询串，抹去 Cookie、Authorization、x-helios、x-medusa 与签名 token；
+//! - 写盘前切断 URL 查询串，抹去 Cookie、Authorization、x-helios、x-medusa、签名 token 与设备指纹（device_id）；
 //! - 账号 user_id 在 Info 级不写，只在 Debug 级写；
 //! - 连续重复的行折叠并附计数，避免错误风暴把日志撑爆。
 
@@ -397,9 +397,13 @@ pub fn format_field(key: &str, value: &str) -> String {
     format!("{key}={}", escape_field_value(value))
 }
 
-/// 判断是否为凭据类敏感字段键。
+/// 判断是否为凭据 / 设备身份类敏感字段键。
 pub fn is_sensitive_credential_key(key: &str) -> bool {
     let lower = key.to_ascii_lowercase();
+    // 设备指纹也算敏感身份（#359）：`device_id`、`login_device_id` 等一律不进日志。
+    if lower == "device_id" || lower.ends_with("_device_id") || lower.ends_with("-device_id") {
+        return true;
+    }
     lower == "cookie"
         || lower == "set-cookie"
         || lower.ends_with("cookie")
@@ -428,7 +432,7 @@ pub fn is_user_id_key(key: &str) -> bool {
     lower == "user_id" || lower == "uid" || lower == "account_id"
 }
 
-/// 对文本行彻底剔除 Cookie、Authorization、x-helios、x-medusa 与签名 token。
+/// 对文本行彻底剔除 Cookie、Authorization、x-helios、x-medusa、签名 token 与设备指纹。
 pub fn redact_sensitive_credentials(text: &str) -> String {
     let url_redacted = crate::failure::redact_url_secrets(text);
     let lower = url_redacted.to_ascii_lowercase();
@@ -436,7 +440,8 @@ pub fn redact_sensitive_credentials(text: &str) -> String {
         || lower.contains("authorization")
         || lower.contains("x-helios")
         || lower.contains("x-medusa")
-        || lower.contains("token");
+        || lower.contains("token")
+        || lower.contains("device_id");
 
     if !has_sensitive {
         return url_redacted;
@@ -1943,6 +1948,36 @@ mod tests {
         assert!(!content.contains("remote_signer_token"));
         assert!(!content.contains("SECRET123"));
         assert!(!content.contains("SECRET456"));
+    }
+
+    #[test]
+    fn test_device_id_is_sensitive_key_and_redacted_in_text() {
+        assert!(is_sensitive_credential_key("device_id"));
+        assert!(is_sensitive_credential_key("DEVICE_ID"));
+        assert!(is_sensitive_credential_key("login_device_id"));
+        assert!(!is_sensitive_credential_key("device"));
+
+        let redacted = redact_sensitive_credentials("device_id=FP-SHOULD-NOT-LEAK");
+        assert!(!redacted.contains("FP-SHOULD-NOT-LEAK"));
+        assert!(redacted.contains("[REDACTED]"));
+    }
+
+    #[test]
+    fn test_device_id_field_never_reaches_log_file() {
+        let temp = tempfile::tempdir().unwrap();
+        let outlet = LogOutlet::new(temp.path().to_path_buf());
+        outlet.set_detailed(true);
+        outlet.log(
+            LogLevel::Debug,
+            LogTopic::Report,
+            "identity",
+            &[("device_id", "FP-SHOULD-NOT-LEAK")],
+        );
+        outlet.flush();
+
+        let content = fs::read_to_string(outlet.log_file_path()).unwrap();
+        assert!(!content.contains("FP-SHOULD-NOT-LEAK"));
+        assert!(!content.contains("device_id="));
     }
 
     #[test]
