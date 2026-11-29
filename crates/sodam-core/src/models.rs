@@ -1,7 +1,19 @@
 //! UI 友好的数据模型（把 libresoda 的类型转成界面直接用得上的形状）。
 
+use std::sync::{Arc, OnceLock};
+
 use libresoda::Song;
 use serde::{Deserialize, Serialize};
+
+/// 歌词原文的字节上限（#357）：512 KiB。
+///
+/// 歌词页整块滚动、不虚拟化，一句多长就生成多长的一段文本。服务端给一首
+/// 十万行的歌词，这里不裁就会在渲染时把窗口拖死。
+pub const LYRICS_MAX_BYTES: usize = 512 * 1024;
+/// 歌词行数上限。
+pub const LYRICS_MAX_LINES: usize = 2000;
+/// 单行逐字轴的字/词数上限。
+pub const LYRICS_MAX_WORDS: usize = 500;
 
 /// 曲目（列表行 / 播放器 / 队列都用它）。
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -182,7 +194,7 @@ pub struct LyricWord {
 }
 
 /// 一行歌词；有逐字数据时 `words` 与 `text` 顺序一致。
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone)]
 pub struct LyricLine {
     pub start_seconds: f64,
     pub end_seconds: f64,
@@ -193,9 +205,57 @@ pub struct LyricLine {
     /// 不能用 `words.len() > 1` 推断：普通 LRC 会被补一个覆盖整行的伪词，
     /// 而增强 LRC 的单字句也只有一个词。两者行为完全不同，必须显式区分。
     pub has_word_timeline: bool,
+    /// 逐字时间轴的惰性缓存：每个字符一段 `(起, 止)`，长度等于 `text` 的字符数。
+    ///
+    /// 算出来的东西只跟 `text` / `words` 有关，而这俩构造完就不再变，所以算一次
+    /// 就够了。歌词页 60fps 重绘，每帧给一行重算一次（每行还要分配一个
+    /// `Vec<Option<_>>` 和若干 `Vec<char>`）是白烧 CPU（#357）。
+    ///
+    /// 用 `Arc` 包一层是为了万一 `LyricLine` 被整个 clone（歌词页每帧都 clone
+    /// 一次整份歌词）时只拷指针，不把时间轴再铺一遍。
+    timeline: OnceLock<Arc<[(f64, f64)]>>,
+}
+
+/// 判等只看歌词本身，不算那份缓存：同一行算没算过时间轴都是同一行。
+impl PartialEq for LyricLine {
+    fn eq(&self, other: &Self) -> bool {
+        self.start_seconds == other.start_seconds
+            && self.end_seconds == other.end_seconds
+            && self.text == other.text
+            && self.words == other.words
+            && self.has_word_timeline == other.has_word_timeline
+    }
 }
 
 impl LyricLine {
+    /// 构造一行。逐字时间轴留空，第一次问的时候才算。
+    pub fn new(
+        start_seconds: f64,
+        end_seconds: f64,
+        text: String,
+        words: Vec<LyricWord>,
+        has_word_timeline: bool,
+    ) -> Self {
+        Self {
+            start_seconds,
+            end_seconds,
+            text,
+            words,
+            has_word_timeline,
+            timeline: OnceLock::new(),
+        }
+    }
+
+    /// 逐字时间轴：每个字符一段 `(起, 止)`，长度恒等于 `text` 的字符数。
+    ///
+    /// 第一次调用算出来存住，之后每次拿到的都是同一块内存。
+    pub fn char_timeline(&self) -> &[(f64, f64)] {
+        let timeline = self
+            .timeline
+            .get_or_init(|| Arc::from(self.build_char_timeline()));
+        &timeline[..]
+    }
+
     /// 当前播放位置命中的字/词下标。
     pub fn active_word(&self, position_seconds: f64) -> Option<usize> {
         self.words
@@ -272,8 +332,9 @@ impl LyricLine {
         if !self.has_word_timeline {
             return None;
         }
-        let chars: Vec<char> = self.text.chars().collect();
-        let total = chars.len();
+        // 时间轴的长度就是 `text` 的字符数，不用再单独数一遍字符。
+        let timeline = self.char_timeline();
+        let total = timeline.len();
         if total == 0 {
             return None;
         }
@@ -283,9 +344,8 @@ impl LyricLine {
         // 关键：字符数一律以 `self.text` 为准。词的文本是 trim 过的、不含词间空格，
         // 直接按词字符数累加会和 `text` 错位（实测某行：词字符 34 个、文本 43 个），
         // 亮光位置偏到最后整段对不上，看起来就是"最后一个字不亮就切走了"。
-        let timeline = self.char_timeline(&chars);
         let mut done = 0.0f64;
-        for (start, end) in timeline {
+        for &(start, end) in timeline {
             if position_seconds >= end {
                 done += 1.0;
                 continue;
@@ -303,12 +363,15 @@ impl LyricLine {
         Some((done as f32, total as f32))
     }
 
-    /// 给 `text` 的每个字符分配 `(起, 止)` 时刻，长度恒等于 `chars.len()`。
+    /// 给 `text` 的每个字符分配 `(起, 止)` 时刻，长度恒等于字符数。
     ///
     /// 逐字标签是词级的，词内没有独立时间，所以把词的时长**按字符数均分**。
     /// 词之间与行首/行尾的空档，摊给相邻的未分配字符，保证时间轴连续、
     /// 不出现"某个字时长为 0 于是永远不亮"。
-    fn char_timeline(&self, chars: &[char]) -> Vec<(f64, f64)> {
+    ///
+    /// 只由 [`Self::char_timeline`] 调用：算一次就存住，不在渲染路径上重算。
+    fn build_char_timeline(&self) -> Vec<(f64, f64)> {
+        let chars: Vec<char> = self.text.chars().collect();
         let mut assigned: Vec<Option<(f64, f64)>> = vec![None; chars.len()];
 
         // 把每个词的文本（去空白）按顺序在 `text` 里定位，得到 `[begin, end)`。
@@ -322,7 +385,7 @@ impl LyricLine {
             if needle.is_empty() {
                 continue;
             }
-            let Some((begin, end_ix)) = find_subsequence(chars, &needle, cursor) else {
+            let Some((begin, end_ix)) = find_subsequence(&chars, &needle, cursor) else {
                 continue;
             };
             let count = end_ix.saturating_sub(begin);
@@ -429,9 +492,18 @@ pub fn extrapolate_position(
 }
 
 /// 解析汽水增强 LRC，保留逐字时间轴；也兼容普通 LRC。
+///
+/// 超长的歌词在这里就裁掉（[`LYRICS_MAX_BYTES`] / [`LYRICS_MAX_LINES`] /
+/// [`LYRICS_MAX_WORDS`]）：一是渲染层拿到的行数有上限，二是解析本身不会被
+/// 十万行撑爆。裁剪只按字符边界切，绝不按字节切——按字节切会把一个汉字劈成
+/// 两半，`&str` 从此不能再用（本仓踩过这个坑）。
 pub fn parse_lrc(raw: &str) -> Vec<LyricLine> {
+    let raw = truncate_lyrics(raw);
     let mut lines = Vec::new();
     for raw_line in raw.lines() {
+        if lines.len() >= LYRICS_MAX_LINES {
+            break;
+        }
         let mut rest = raw_line.trim();
         let mut start_seconds = None;
         let mut line_duration = None;
@@ -476,6 +548,10 @@ pub fn parse_lrc(raw: &str) -> Vec<LyricLine> {
                 text: text.clone(),
             });
         }
+        // 一行塞几千个逐字标签的脏数据：留前 500 个足够唱，剩下的不再算。
+        // 截断后 `text` 仍比词长，逐字轴按 `text` 的字符数铺，末尾几个字由
+        // `build_char_timeline` 的均分兜住，不会卡在最后一个亮不起来的字上。
+        words.truncate(LYRICS_MAX_WORDS);
         words.sort_by(|a, b| a.start_seconds.total_cmp(&b.start_seconds));
         // 行结束时间：优先用行级时长（`[start,duration]` 里的 duration），
         // 没给时长时取逐字词里最晚的结束时间。
@@ -488,17 +564,29 @@ pub fn parse_lrc(raw: &str) -> Vec<LyricLine> {
                 .map(|word| word.end_seconds)
                 .fold(start_seconds, f64::max),
         };
-        lines.push(LyricLine {
+        lines.push(LyricLine::new(
             start_seconds,
             end_seconds,
             text,
             words,
             has_word_timeline,
-        });
+        ));
     }
     lines.sort_by(|a, b| a.start_seconds.total_cmp(&b.start_seconds));
     lines.dedup_by(|a, b| a.start_seconds == b.start_seconds && a.text == b.text);
     lines
+}
+
+/// 把原文裁到 [`LYRICS_MAX_BYTES`] 以内，切在字符边界上。
+fn truncate_lyrics(raw: &str) -> &str {
+    if raw.len() <= LYRICS_MAX_BYTES {
+        return raw;
+    }
+    let mut end = LYRICS_MAX_BYTES;
+    while end > 0 && !raw.is_char_boundary(end) {
+        end -= 1;
+    }
+    &raw[..end]
 }
 
 fn parse_lrc_time_tag(tag: &str) -> Option<f64> {
@@ -698,17 +786,17 @@ mod tests {
     #[test]
     fn highlight_tolerates_mismatched_and_spaced_words() {
         // 脏数据：词与原文完全对不上。
-        let broken = LyricLine {
-            start_seconds: 0.0,
-            end_seconds: 2.0,
-            text: "实际歌词".to_string(),
-            words: vec![LyricWord {
+        let broken = LyricLine::new(
+            0.0,
+            2.0,
+            "实际歌词".to_string(),
+            vec![LyricWord {
                 start_seconds: 0.0,
                 end_seconds: 1.0,
                 text: "对不上的词".to_string(),
             }],
-            has_word_timeline: true,
-        };
+            true,
+        );
         let value = broken.highlight_fraction(1.5);
         assert!((0.0..=1.0).contains(&value), "比例必须落在 0..=1：{value}");
 
@@ -907,20 +995,76 @@ mod tests {
     /// 词与原文完全对不上时不能崩，且仍能走满。
     #[test]
     fn mismatched_words_still_reveal() {
-        let line = LyricLine {
-            start_seconds: 0.0,
-            end_seconds: 2.0,
-            text: "实际歌词".to_string(),
-            words: vec![LyricWord {
+        let line = LyricLine::new(
+            0.0,
+            2.0,
+            "实际歌词".to_string(),
+            vec![LyricWord {
                 start_seconds: 0.0,
                 end_seconds: 1.0,
                 text: "对不上的词".to_string(),
             }],
-            has_word_timeline: true,
-        };
+            true,
+        );
         let (done, total) = line.chars_revealed(2.0).expect("应有逐字轴");
         assert_eq!(total, 4.0);
         assert_eq!(done, total, "对不上时也要能走满，不能卡住");
+    }
+
+    /// 逐字时间轴只算一次：连着问两遍拿到的是同一块内存（#357）。
+    ///
+    /// 歌词页 60fps 重绘，每帧问一次；重算的代价是每帧一次
+    /// `Vec<Option<_>>` + 若干 `Vec<char>` 的分配。
+    #[test]
+    fn char_timeline_is_computed_once() {
+        let line = &parse_lrc("[0,2000]<0,1000,0>你<1000,1000,0>好")[0];
+        let first = line.char_timeline();
+        let second = line.char_timeline();
+        assert_eq!(first.len(), 2, "两个字符两段");
+        assert_eq!(
+            first.as_ptr(),
+            second.as_ptr(),
+            "第二次必须拿到同一块内存，不能重新算一遍"
+        );
+    }
+
+    /// 超长歌词收到就裁断，且不 panic（#357）：行数、整份字节数、单行词数三条都封顶。
+    ///
+    /// 仓库里踩过按字节切的坑：把一个汉字劈成两半，`&str` 从此不能再用。
+    /// 这里专门用三字节的「长」拼到 512 KiB 之外，落点必然在字中间。
+    #[test]
+    fn oversized_lyrics_are_truncated_on_receipt() {
+        // 三千行 → 只剩 2000 行。
+        let many: String = (0..3000)
+            .map(|index| format!("[00:{:02}.00]第{index}行\n", index % 60))
+            .collect();
+        assert_eq!(parse_lrc(&many).len(), LYRICS_MAX_LINES);
+
+        // 一行 900 KiB 中文 → 切到 512 KiB 以内，且切在字符边界上。
+        let long = format!("[00:01.00]{}", "长".repeat(300_000));
+        let lines = parse_lrc(&long);
+        assert_eq!(lines.len(), 1);
+        assert!(
+            lines[0].text.len() <= LYRICS_MAX_BYTES,
+            "单行字节数必须有上限，实际 {}",
+            lines[0].text.len()
+        );
+        assert!(
+            lines[0].text.chars().all(|character| character == '长'),
+            "切在字符中间会切出半个汉字"
+        );
+
+        // 一行一千个逐字标签 → 只留前 500 个，逐字轴仍然可用。
+        let mut dense = String::from("[0,600000]");
+        for index in 0..1000 {
+            dense.push_str(&format!("<{},100,0>字", index * 100));
+        }
+        let lines = parse_lrc(&dense);
+        assert_eq!(lines[0].words.len(), LYRICS_MAX_WORDS);
+        let (done, total) = lines[0]
+            .chars_revealed(1.0)
+            .expect("裁断之后逐字轴还得能用");
+        assert!(done <= total);
     }
 
     /// 外推：同一拍快照内按本地时钟连续推进，快照变化时重新锚定。

@@ -56,11 +56,14 @@ impl Bin {
 }
 
 /// 提取一张图片的主色，返回 RGB（UI 内部会再转 HSL 做主题 wash）。
+///
+/// 解码走 [`crate::decode`] 的闸门：这里吃的也是缓存里那张封面，尺寸同样
+/// 由服务端决定。超过上限的图当取不到主色，主题退回默认配色。
 pub fn dominant_color(path: &Path) -> Option<Rgb> {
     // 封面缓存统一使用 `.img` 扩展名；`ImageReader::open` 会按扩展名猜格式并失败。
     // 必须读 bytes 后按内容解码，才能支持 JPEG/PNG/WebP/GIF。
     let bytes = std::fs::read(path).ok()?;
-    let image = image::load_from_memory(&bytes).ok()?.to_rgba8();
+    let image = crate::decode::image_bytes(&bytes).ok()?.to_rgba8();
     let pixels = image.into_raw();
     let stride = (pixels.len() / 4 / SAMPLES).max(1);
     let mut bins = [Bin::default(); BINS];

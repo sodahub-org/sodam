@@ -229,7 +229,7 @@ pub mod linux {
             }
             let data = std::fs::read(path)
                 .ok()
-                .and_then(|bytes| image::load_from_memory(&bytes).ok())
+                .and_then(|bytes| sodam_core::decode::image_bytes(&bytes).ok())
                 .map(|image| {
                     let thumbnail = image.thumbnail(COVER, COVER);
                     let mut png = Vec::new();
@@ -250,6 +250,8 @@ pub mod linux {
             let _ = self.tx.send(command);
         }
 
+        /// 仓库内置资源，不是远端字节：解码闸门管的是服务端发来的东西。
+        #[allow(clippy::disallowed_methods)]
         fn icon(&self) -> Icon {
             self.icon_cache
                 .get_or_init(|| {
@@ -403,6 +405,8 @@ pub fn create_status_item(
         let icon_png: &[u8] = ICON_TEMPLATE_PNG;
         #[cfg(not(target_os = "macos"))]
         let icon_png: &[u8] = ICON_PNG;
+        // 同上：仓库内置资源，不是远端字节。
+        #[allow(clippy::disallowed_methods)]
         let image = image::load_from_memory(icon_png)
             .expect("内置托盘图标应为有效 PNG")
             .to_rgba8();
@@ -502,7 +506,7 @@ pub fn create_status_item(
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 fn cover_icon(path: &std::path::Path) -> Option<tray_icon::menu::Icon> {
     let bytes = std::fs::read(path).ok()?;
-    let image = image::load_from_memory(&bytes)
+    let image = sodam_core::decode::image_bytes(&bytes)
         .ok()?
         .thumbnail(COVER, COVER)
         .into_rgba8();

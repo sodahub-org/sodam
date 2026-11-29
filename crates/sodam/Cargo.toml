@@ -11,6 +11,9 @@ repository.workspace = true
 name = "sodam"
 path = "src/main.rs"
 
+[lints]
+workspace = true
+
 [dependencies]
 sodam-core = { path = "../sodam-core" }
 anyhow.workspace = true

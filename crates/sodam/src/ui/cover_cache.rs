@@ -25,8 +25,11 @@ const CACHE_BYTES: usize = 64 * 1024 * 1024;
 const CACHE_ITEMS: usize = 512;
 /// 解码边长向上取整到 64 的倍数（2 的幂会让像素数最多翻 4 倍）。
 const EDGE_STEP: u32 = 64;
-/// 解码边长上限：只用来拦住几千像素的本地原图整张保留。
-const MAX_SAMPLE_EDGE: u32 = 4096;
+/// 解码边长上限：缩略图最大也就 160px，这里给到 1024 已经绰绰有余。
+///
+/// 原先跟着「原图 4096」走到 4096，结果一页 8 张封面同时解码时，每张缓存
+/// 纹理都是 4096²×4 = 64 MiB，叠起来能吃掉一个 GB（#357）。
+const MAX_SAMPLE_EDGE: u32 = 1024;
 
 type Key = (Resource, u32);
 
@@ -75,6 +78,14 @@ impl Asset for CoverLoader {
             };
             // 非栅格（SVG 图标之类）交给 gpui 的 svg 渲染器。
             let Ok(format) = image::guess_format(&bytes) else {
+                // 矢量图没有像素，渲染成本全看它声明的画布：先读尺寸，超了就不给它
+                // 进渲染器的机会（30000×30000 铺开就是几个 GB）。
+                if !sodam_core::decode::svg_within_limit(&bytes, sodam_core::decode::MAX_IMAGE_EDGE)
+                {
+                    return Err(ImageCacheError::Asset(
+                        "矢量图声明尺寸超过上限，已跳过渲染".into(),
+                    ));
+                }
                 return svg_renderer
                     .render_single_frame(&bytes, 1.0)
                     .map_err(|err| {
@@ -93,7 +104,7 @@ fn decode_resized(
     format: ImageFormat,
     edge: u32,
 ) -> Result<RgbaImage, ImageCacheError> {
-    let image = image::load_from_memory_with_format(bytes, format)
+    let image = sodam_core::decode::image_bytes_with_format(bytes, format)
         .map_err(|err| ImageCacheError::Image(Arc::new(err)))?;
     Ok(artwork_frame(image, edge))
 }

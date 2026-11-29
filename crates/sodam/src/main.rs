@@ -51,13 +51,20 @@ fn main_window_options(cx: &mut App) -> WindowOptions {
             ..Default::default()
         }),
         app_id: Some("SodaM".into()),
-        icon: Some(Arc::new(
-            image::load_from_memory(include_bytes!("../assets/brand/sodam-logo-tray.png"))
-                .expect("内置应用图标应为有效 PNG")
-                .to_rgba8(),
-        )),
+        icon: Some(embedded_app_icon()),
         ..Default::default()
     }
+}
+
+/// 内嵌的应用图标。仓库内置资源，不是服务端发来的字节，所以不走解码闸门
+/// （闸门管的是远端数据，见 `sodam_core::decode`）。
+#[allow(clippy::disallowed_methods)]
+fn embedded_app_icon() -> Arc<image::RgbaImage> {
+    Arc::new(
+        image::load_from_memory(include_bytes!("../assets/brand/sodam-logo-tray.png"))
+            .expect("内置应用图标应为有效 PNG")
+            .to_rgba8(),
+    )
 }
 
 /// Windows 上取窗口的原生 HWND（系统媒体控件挂在窗口上）；其它平台没有这个概念。

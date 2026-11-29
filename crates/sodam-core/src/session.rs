@@ -17,9 +17,6 @@ const COVER_ORIGINAL_MAX_EDGE: u32 = 1280;
 /// 落盘编码质量：不透明的封面统一 JPEG，85 在清晰度与体积之间取平衡。
 /// 体积随画面复杂度与源图分辨率浮动，不写死数字。带透明的图落 PNG（见 shrink_cover）。
 const COVER_JPEG_QUALITY: u8 = 85;
-/// 下载字节解码的边长上限：超限当解码失败，走占位图重试。
-/// 单张最坏解码内存：8 位 RGBA 约 64 MiB，16 位图翻倍到约 128 MiB。
-const MAX_DECODE_EDGE: u32 = 4096;
 
 /// 缓存文件能不能用：是个普通文件，而且不是 0 字节（0 字节多半是上次写坏的）。
 fn cover_file_usable(path: &std::path::Path) -> bool {
@@ -38,14 +35,9 @@ fn shrink_cover(bytes: &[u8], edge: u32) -> Option<Vec<u8>> {
     use image::codecs::jpeg::JpegEncoder;
     use image::ImageEncoder;
 
-    // 解码带上限：CDN 字节不可全信，下载体积拦不住解压后的内存；
-    // 边长超限一律当解码失败，走占位图重试。
-    let mut limits = image::Limits::default();
-    limits.max_image_width = Some(MAX_DECODE_EDGE);
-    limits.max_image_height = Some(MAX_DECODE_EDGE);
-    let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes));
-    reader.limits(limits);
-    let decoded = reader.with_guessed_format().ok()?.decode().ok()?;
+    // 解码走 [`crate::decode`] 的闸门：CDN 字节不可全信，下载体积拦不住解压后的
+    // 内存；宽高与单次分配超限一律当解码失败，走占位图重试。
+    let decoded = crate::decode::image_bytes(bytes).ok()?;
     let (width, height) = (decoded.width(), decoded.height());
     // 等比缩到长边 ≤ edge；比目标小的图原样保留，不放大。
     let (w, h) = if width <= edge && height <= edge {
@@ -678,6 +670,20 @@ fn is_truncated_download(declared: i64, written: u64) -> bool {
     declared > 0 && written < declared as u64
 }
 
+/// 单曲音频的绝对体积上限：500 MiB。
+///
+/// 一首歌到这个量级已经不是歌了（无损整曲通常 20–60 MB）。服务端对
+/// `size` 说什么都不当真，盘上实际落了这么多也算超。
+const MAX_AUDIO_BYTES: u64 = 500 * 1024 * 1024;
+
+/// 这次下载是不是大得离谱。
+///
+/// 两条都看：声明值可以是假的（本仓实测有声明偏小的、也可能有声明偏大的），
+/// 盘上实际字节数是硬的。任一条越线都按「这份缓存不要」处理。
+fn exceeds_audio_cap(declared: i64, written: u64) -> bool {
+    written > MAX_AUDIO_BYTES || (declared > 0 && declared as u64 > MAX_AUDIO_BYTES)
+}
+
 /// 续传发生时把传输事实记进日志（resumed_from / transferred / total_len）：
 /// 「transferred 是否明显小于 total_len」由看日志的人判断——有值就说明这次
 /// 是接在上次那段字节后面补的。点播与升级两条路共用（#243）。
@@ -1196,6 +1202,21 @@ impl Session {
         // 完整可播文件），等值校验会误杀。此时暂存对已被交付作废，删的是
         // 交付出来的成品，不是续传数据。
         let written = std::fs::metadata(&part).map(|meta| meta.len()).unwrap_or(0);
+        // 体积上限：声明值和盘上实际值任一条越线，这份字节就不进缓存。
+        // 删掉暂存，不给一份超大的续传起点。结论按「这首取不到」处理：
+        // 同一首再下一遍还是这么大，跳过比反复重试有用。
+        if exceeds_audio_cap(info.size, written) {
+            let _ = std::fs::remove_file(&part);
+            return Err(PlaybackFailure::new(
+                Stage::Transfer,
+                Retryability::Never,
+                RecoveryAction::PickAnother,
+                format!(
+                    "音频体积超过上限（服务端声明 {} 字节，盘上 {written} 字节，上限 {MAX_AUDIO_BYTES} 字节）",
+                    info.size
+                ),
+            ));
+        }
         if written == 0 || is_truncated_download(info.size, written) {
             let _ = std::fs::remove_file(&part);
             // 截断就是「传输没跑完」，属于典型的可重试；报成 Unpack 会把人引向磁盘问题。
@@ -1390,6 +1411,22 @@ impl Session {
         let info = report.stream_info;
 
         let written = std::fs::metadata(&part).map(|meta| meta.len()).unwrap_or(0);
+        // 与点播同一条体积上限：升级拿回来的东西太大，同样不进缓存。
+        if exceeds_audio_cap(info.size, written) {
+            let _ = std::fs::remove_file(&part);
+            if current.preview {
+                record_preview_upgrade_attempt(&quality_path, &path, current.quality_rank);
+            }
+            return Err(PlaybackFailure::new(
+                Stage::Transfer,
+                Retryability::Never,
+                RecoveryAction::Nothing,
+                format!(
+                    "升级音频体积超过上限（服务端声明 {} 字节，盘上 {written} 字节，上限 {MAX_AUDIO_BYTES} 字节）",
+                    info.size
+                ),
+            ));
+        }
         if written == 0 || is_truncated_download(info.size, written) {
             let _ = std::fs::remove_file(&part);
             if current.preview {
@@ -1675,6 +1712,9 @@ fn is_expired_qr_session(err: &libresoda::error::SodaError) -> bool {
 
 #[cfg(test)]
 mod tests {
+    // 测试里读回的是自己刚编出来的字节，不走远端解码闸门。
+    #![allow(clippy::disallowed_methods)]
+
     use super::*;
     use crate::config::Settings;
 
@@ -1784,7 +1824,7 @@ mod tests {
 
     /// 边界内的合法大封面必须能解码成功——防止以后调小边长或加回
     /// 别的上限，把这类图重新挡成永久占位图。
-    /// 源图边长写死 4096，故意不跟 `MAX_DECODE_EDGE` 走：常量调小后
+    /// 源图边长写死 4096，故意不跟 `MAX_IMAGE_EDGE` 走：常量调小后
     /// 这条测试必须红，才算盯住了。
     #[test]
     fn shrink_cover_accepts_large_covers_within_limit() {
@@ -1812,7 +1852,7 @@ mod tests {
     /// （一条 1px 的行），编出来只有几 KB，跑得快。
     #[test]
     fn shrink_cover_rejects_images_over_decode_limit() {
-        let mut img = image::RgbImage::new(MAX_DECODE_EDGE + 1, 1);
+        let mut img = image::RgbImage::new(crate::decode::MAX_IMAGE_EDGE + 1, 1);
         img.put_pixel(0, 0, image::Rgb([1, 2, 3]));
         let mut bytes = std::io::Cursor::new(Vec::new());
         img.write_to(&mut bytes, image::ImageFormat::Png)
@@ -2056,6 +2096,32 @@ mod tests {
         assert!(!is_truncated_download(10_569_897, 10_660_358));
         // 截断：实际少于声明
         assert!(is_truncated_download(10_569_897, 10_569_896));
+    }
+
+    /// 体积上限看两条：服务端声明超了、盘上实际超了，都当这份缓存不要（#357）。
+    #[test]
+    fn audio_cap_rejects_declared_or_actual_oversize() {
+        assert!(
+            !exceeds_audio_cap(10_569_897, 10_660_358),
+            "正常整曲（十几 MB）必须放行"
+        );
+        assert!(
+            !exceeds_audio_cap(0, 1024),
+            "服务端没声明大小时，只看盘上实际字节"
+        );
+        assert!(
+            exceeds_audio_cap(MAX_AUDIO_BYTES as i64 + 1, 1024),
+            "声明值就超过上限：不必等它写满盘"
+        );
+        assert!(
+            exceeds_audio_cap(0, MAX_AUDIO_BYTES + 1),
+            "声明值不可信，盘上实际超了也要拒"
+        );
+        assert_eq!(
+            MAX_AUDIO_BYTES,
+            500 * 1024 * 1024,
+            "上限是 500 MiB，改动要有意识地改这条断言"
+        );
     }
 
     /// 只有完整流、目标存在、权益已确认且实际低于目标时才写负结果。

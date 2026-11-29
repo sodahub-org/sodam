@@ -10,6 +10,7 @@ pub mod config;
 pub mod config_watch;
 pub mod contributors;
 pub mod cover;
+pub mod decode;
 pub mod failure;
 pub mod library;
 pub mod log_outlet;

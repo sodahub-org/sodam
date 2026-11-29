@@ -180,11 +180,11 @@ fn load_contributors_svg_in(root: &Path) -> ContributorsLoad {
     }
 }
 
-/// 门槛内的盘上图。五种不合格各记一条 Warn（reason: empty / oversize /
-/// read_error / no_mtime / not_svg，read_error 另带错误串），与抓取那条路
-/// 「失败不再是无声的 None」同一口径，排查时看得出为什么第二次启动又出网；
-/// 文件不存在不算不合格，那是首次启动的正常状态。尺寸先看元数据，超限的
-/// 文件不读进内存；恰好 4 MiB 放行，与抓取那条路「超上限一律丢」的口径
+/// 门槛内的盘上图。六种不合格各记一条 Warn（reason: empty / oversize /
+/// read_error / no_mtime / not_svg / svg_too_large，read_error 另带错误串），
+/// 与抓取那条路「失败不再是无声的 None」同一口径，排查时看得出为什么第二次
+/// 启动又出网；文件不存在不算不合格，那是首次启动的正常状态。尺寸先看元数据，
+/// 超限的文件不读进内存；恰好 4 MiB 放行，与抓取那条路「超上限一律丢」的口径
 /// 一致。元数据和读内容之间若被并发换掉，会拿新字节配旧 mtime：最坏是
 /// 年龄偏差、多拉一次，不加锁。
 fn read_cached_svg(path: &Path) -> Option<(Vec<u8>, SystemTime)> {
@@ -218,6 +218,10 @@ fn read_cached_svg(path: &Path) -> Option<(Vec<u8>, SystemTime)> {
         contributors_disk_rejected("not_svg", None);
         return None;
     }
+    if !svg_fits_render_budget(&bytes) {
+        contributors_disk_rejected("svg_too_large", None);
+        return None;
+    }
     Some((bytes, modified))
 }
 
@@ -242,6 +246,15 @@ fn contributors_disk_rejected(reason: &str, error: Option<&str>) {
 fn is_svg(bytes: &[u8]) -> bool {
     let body = bytes.trim_ascii();
     (body.starts_with(b"<svg") || body.starts_with(b"<?xml")) && body.ends_with(b"</svg>")
+}
+
+/// 组合图的声明尺寸在不在上限内。
+///
+/// 这张图是 gpui 直接按矢量渲染的，像素量由文档自己声明：真给一张
+/// 30000×30000 的画布，渲染时就是几个 GB 的位图。读不出尺寸的放行，
+/// 交给渲染器按容器算（#357）。
+fn svg_fits_render_budget(bytes: &[u8]) -> bool {
+    crate::decode::svg_within_limit(bytes, crate::decode::MAX_IMAGE_EDGE)
 }
 
 /// 把 [`DNS_TIMEOUT`] 兜进拉图请求：解析这段 ureq 管不了，只能包成
@@ -364,6 +377,20 @@ pub fn fetch_contributors_svg() -> Option<Vec<u8>> {
             LogLevel::Warn,
             LogTopic::App,
             "contributors_body_rejected",
+            &[
+                ("content_type", content_type.as_str()),
+                ("read_bytes", read_bytes.as_str()),
+            ],
+        );
+        return None;
+    }
+    // 尺寸超限的图不落盘也不显示：渲染成本按声明画布算，不值得为它赌内存。
+    if !svg_fits_render_budget(&bytes) {
+        let read_bytes = bytes.len().to_string();
+        log_event(
+            LogLevel::Warn,
+            LogTopic::App,
+            "contributors_svg_too_large",
             &[
                 ("content_type", content_type.as_str()),
                 ("read_bytes", read_bytes.as_str()),
@@ -738,6 +765,9 @@ mod tests {
     // ---- 盘上缓存（#342）----
 
     const SVG: &[u8] = b"<svg xmlns=\"http://www.w3.org/2000/svg\"><g/></svg>";
+    /// 声明画布大得离谱的 SVG：真渲染出来是几个 GB。
+    const HUGE_SVG: &[u8] =
+        b"<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"30000\" height=\"30000\"></svg>";
 
     /// 往测试根写一份图，把 mtime 拨回 `age_seconds` 之前；0 表示保持写入时刻。
     /// 返回文件路径与**从盘上读回来**的 mtime：拿自己设置的值当断言基准
@@ -765,6 +795,15 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (path, modified) = stored(dir.path(), SVG, 0);
         assert_eq!(read_cached_svg(&path).unwrap(), (SVG.to_vec(), modified));
+    }
+
+    /// 盘上那份图标了自己要一块 30000×30000 的画布：这份字节不交给渲染器，
+    /// 当没图处理（#357）。判定在读取这道门，不依赖谁记得先量尺寸。
+    #[test]
+    fn cached_svg_declaring_an_enormous_canvas_is_not_an_image() {
+        let dir = tempfile::tempdir().unwrap();
+        let (path, _) = stored(dir.path(), HUGE_SVG, 0);
+        assert!(read_cached_svg(&path).is_none());
     }
 
     /// 根目录还不存在也能落盘：首次安装时维护轮还没来得及建目录，
