@@ -400,8 +400,12 @@ pub fn format_field(key: &str, value: &str) -> String {
 /// 判断是否为凭据 / 设备身份类敏感字段键。
 pub fn is_sensitive_credential_key(key: &str) -> bool {
     let lower = key.to_ascii_lowercase();
-    // 设备指纹也算敏感身份（#359）：`device_id`、`login_device_id` 等一律不进日志。
-    if lower == "device_id" || lower.ends_with("_device_id") || lower.ends_with("-device_id") {
+    // 账号 ID 与设备指纹都属于敏感身份，一律不进日志（#359）。
+    if is_user_id_key(&lower)
+        || lower == "device_id"
+        || lower.ends_with("_device_id")
+        || lower.ends_with("-device_id")
+    {
         return true;
     }
     lower == "cookie"
@@ -441,7 +445,10 @@ pub fn redact_sensitive_credentials(text: &str) -> String {
         || lower.contains("x-helios")
         || lower.contains("x-medusa")
         || lower.contains("token")
-        || lower.contains("device_id");
+        || lower.contains("device_id")
+        || lower.contains("user_id")
+        || lower.contains("uid")
+        || lower.contains("account_id");
 
     if !has_sensitive {
         return url_redacted;
@@ -521,8 +528,11 @@ pub fn redact_sensitive_credentials(text: &str) -> String {
                         sep += 1;
                     }
                     // JSON 写法 `"device_id":"值"`：键被引号包着，隔一个引号才是冒号。
+                    // 嵌进 result 字段时引号会转义成 \"，这里也要认。
                     if sep < len && bytes[sep] == b'"' {
                         sep += 1;
+                    } else if sep + 1 < len && bytes[sep] == b'\\' && bytes[sep + 1] == b'"' {
+                        sep += 2;
                     }
                     if sep < len
                         && (bytes[sep] == b':' || bytes[sep] == b'=')
@@ -679,7 +689,8 @@ pub fn redact_sensitive_credentials(text: &str) -> String {
     out
 }
 
-/// 抹掉任意级别日志行里的账号 ID 字段（user_id / uid / account_id），#359。
+/// 抹掉独立的账号 ID 字段（user_id / uid / account_id），#359。
+/// 嵌在 JSON 或复合字段里的由 `redact_sensitive_credentials` 负责。
 fn scrub_user_id(line: &str) -> String {
     let mut out = String::with_capacity(line.len());
     let bytes = line.as_bytes();
@@ -764,9 +775,6 @@ impl<'a> LogRecord<'a> {
     }
 
     pub fn field(mut self, key: &'a str, value: impl ToString) -> Self {
-        if is_user_id_key(key) {
-            return self;
-        }
         if is_sensitive_credential_key(key) {
             return self;
         }
@@ -1310,7 +1318,7 @@ impl LogOutlet {
             redacted
         };
 
-        // 3. user_id 任何级别都不写入
+        // 3. 独立的账号 ID 字段整段抹掉；嵌在 JSON / result 里的由上面的脱敏处理。
         let sanitized = scrub_user_id(&sanitized);
 
         // 4. 投递给写盘线程：重复行折叠与文件 IO 都在那边完成
@@ -2125,6 +2133,27 @@ mod tests {
         assert!(!lines[3].contains("user_id"));
         assert!(!lines[3].contains("abc"));
         assert!(lines[3].contains("DEBUG player play track=8"));
+    }
+
+    #[test]
+    fn test_user_id_in_json_field_is_redacted() {
+        let temp = tempfile::tempdir().unwrap();
+        let outlet = LogOutlet::new(temp.path().to_path_buf());
+        outlet.set_detailed(true);
+        // 服务端回包塞进 result 字段后，JSON 里的引号会被转义。
+        outlet.log(
+            LogLevel::Debug,
+            LogTopic::Report,
+            "report_result",
+            &[
+                ("kind", "identity"),
+                ("result", r#"{"user_id":"UID-IN-JSON"}"#),
+            ],
+        );
+        outlet.flush();
+
+        let content = fs::read_to_string(outlet.log_file_path()).unwrap();
+        assert!(!content.contains("UID-IN-JSON"));
     }
 
     #[test]
