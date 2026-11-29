@@ -59,6 +59,19 @@ impl Language {
         Self::english_text(key).unwrap_or(key)
     }
 
+    /// 运行时拼出来的文案：命中词典就翻译，没命中原样返回。
+    ///
+    /// 给展示函数那种「大部分是主机名、个别是固定占位」的返回值用（#356）：
+    /// `无效地址` 在词典里有英文，主机名这种就不该被翻译。
+    pub fn text_owned(self, text: &str) -> String {
+        if self.resolved().is_zh() {
+            return text.to_string();
+        }
+        Self::english_text(text)
+            .map(str::to_string)
+            .unwrap_or_else(|| text.to_string())
+    }
+
     /// 英文词典查表；`None` 表示没有这一条，界面会回退中文原文。
     #[allow(unreachable_patterns)]
     fn english_text(key: &str) -> Option<&'static str> {
@@ -309,6 +322,7 @@ impl Language {
             "明文 http 只能指向本机（127.0.0.1 / localhost / ::1）；远程服务请用 https" => {
                 "Plain http is only allowed for localhost (127.0.0.1 / localhost / ::1); use https for remote signers"
             }
+            "无效地址" => "Invalid address",
             "已切换签名服务；点播放即可用新服务装载这首歌" => {
                 "Signer switched; press play to load this track with the new service"
             }
@@ -1208,6 +1222,51 @@ mod tests {
                 "英文模板要两个占位符：{english}"
             );
         }
+    }
+
+    /// 签名地址校验的每条错误都得是词典 key，不能是临时拼的句子（#356）：
+    /// 界面直接拿 `validate_signer_url` 返回的字符串查词典，拼出来的话在英文
+    /// 界面会原样露出中文。
+    #[test]
+    fn signer_url_error_keys_have_english_entries() {
+        let samples = [
+            "signer.example.com",                        // 没有 scheme
+            "ftp://signer.example.com",                  // 不支持的 scheme
+            "https://user:pass@signer.example.com/sign", // 带 userinfo
+            "https:///sign",                             // 缺主机名
+            "http://192.168.1.10:8899/sign",             // 明文远程 http（内网）
+        ];
+        for input in samples {
+            let Err(key) = sodam_core::signers::validate_signer_url(input) else {
+                panic!("{input} 应当被拒绝");
+            };
+            assert!(
+                Language::english_text(key).is_some(),
+                "英文词典缺少这条签名地址错误：{key}"
+            );
+        }
+        // 展示占位也走同一本词典（`text_owned`）。
+        assert_eq!(
+            Language::english_text(sodam_core::signers::INVALID_SIGNER_DISPLAY),
+            Some("Invalid address")
+        );
+    }
+
+    /// `text_owned` 只翻词典里有的，主机名这类原样返回（#356）。
+    #[test]
+    fn text_owned_translates_dictionary_keys_only() {
+        assert_eq!(
+            Language::English.text_owned(sodam_core::signers::INVALID_SIGNER_DISPLAY),
+            "Invalid address"
+        );
+        assert_eq!(
+            Language::English.text_owned("signer.example.com"),
+            "signer.example.com"
+        );
+        assert_eq!(
+            Language::Chinese.text_owned(sodam_core::signers::INVALID_SIGNER_DISPLAY),
+            "无效地址"
+        );
     }
 
     /// 确保 sodam-core 中 QualitySource 的所有标签在词典中都有英文翻译，杜绝核心层与 UI 词典漂移。

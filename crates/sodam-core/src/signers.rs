@@ -9,10 +9,18 @@ use std::time::{Duration, Instant};
 /// 测延时的超时上限：超过就算失败，不再等。
 pub const MEASURE_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// 解析不出主机时给用户看的占位（#356）：也是 i18n 稳定 key，英文界面查词典。
+///
+/// 这条的意义是**不回吐原始输入**——地址写坏时原文可能是 `https://user:pass@`
+/// 这种半截凭据，照抄上屏等于把密码摆在截图上。
+pub const INVALID_SIGNER_DISPLAY: &str = "无效地址";
+
 /// 从签名端点地址取展示名：去掉 scheme、userinfo 与路径，只留主机（含端口）。
 ///
-/// 解析不出主机时原样返回，界面至少还能看到完整地址。userinfo（`user:{{PASSWORD_4wml3ra2}}@`）
-/// 与 query/fragment 不进展示名（PR #348 二轮审查，安全项）：那两段可能带凭据。
+/// 拿不到主机就返回 [`INVALID_SIGNER_DISPLAY`]（#356），不再把输入原样抄回去：
+/// 写坏的地址常常只剩半截凭据，`https://user:pass@` 原样上屏就是明文密码。
+/// userinfo（`user:pass@`）与 query/fragment 不进展示名（PR #348 二轮审查，
+/// 安全项）：那两段可能带凭据。
 pub fn signer_display_name(url: &str) -> String {
     let trimmed = url.trim();
     let without_scheme = trimmed
@@ -27,7 +35,7 @@ pub fn signer_display_name(url: &str) -> String {
         .rsplit_once('@')
         .map_or(authority, |(_, host)| host);
     if host.is_empty() {
-        trimmed.to_string()
+        INVALID_SIGNER_DISPLAY.to_string()
     } else {
         host.to_string()
     }
@@ -35,11 +43,14 @@ pub fn signer_display_name(url: &str) -> String {
 
 /// 展示用的端点地址：去掉 userinfo 与 query/fragment（可能带凭据的两段），
 /// scheme + 主机 + 路径原样保留（PR #348 二轮审查，安全项）。
+///
+/// 和 [`signer_display_name`] 一样，拿不到主机就返回 [`INVALID_SIGNER_DISPLAY`]
+/// （#356）：写坏的地址可能是 `https://user:pass@`，原文里有密码，不能上屏。
 pub fn display_endpoint(url: &str) -> String {
     let trimmed = url.trim();
-    let (scheme, rest) = match trimmed.split_once("://") {
-        Some((scheme, rest)) => (scheme, rest),
-        None => return trimmed.to_string(),
+    let Some((scheme, rest)) = trimmed.split_once("://") else {
+        // 没有 scheme：只留能认出来的主机，同样不回吐原文。
+        return signer_display_name(trimmed);
     };
     let end = rest.find(['?', '#']).unwrap_or(rest.len());
     let authority_and_path = &rest[..end];
@@ -51,6 +62,9 @@ pub fn display_endpoint(url: &str) -> String {
     let host = authority
         .rsplit_once('@')
         .map_or(authority, |(_, host)| host);
+    if host.is_empty() {
+        return INVALID_SIGNER_DISPLAY.to_string();
+    }
     format!("{scheme}://{host}{path}")
 }
 
@@ -70,10 +84,10 @@ pub fn validate_signer_url(url: &str) -> Result<(), &'static str> {
         return Err("签名服务地址要以 http(s):// 开头");
     }
     let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
-    // userinfo（user:{{PASSWORD_4wml3ra2}}@host）一律拒绝（PR #348 三轮审查）：表单里不该有
+    // userinfo（user:pass@host）一律拒绝（PR #348 三轮审查）：表单里不该有
     // 凭据，写进配置等于明文多存一份密码，客户端也不会拿它当 Bearer 用。
     if authority.contains('@') {
-        return Err("签名服务地址不能包含用户名密码（user:{{PASSWORD_4wml3ra2}}@host）");
+        return Err("签名服务地址不能包含用户名密码（user:pass@host）");
     }
     // 主机名必填（PR #348 三轮审查）：`https:///sign` 这种没有主机的地址
     // 之前会被放过去，存下来必然发不出去。
@@ -209,12 +223,13 @@ pub enum UpsertOutcome {
 /// 不跟随重定向（PR #348 二轮审查）：302 说明配置的端点本身应答了，重定向
 /// 目标不可达不该算成这条服务失败。
 ///
-/// 含 userinfo（`user:{{PASSWORD_4wml3ra2}}@host` 形式）的地址直接拒绝：ureq 会把它变成
-/// Basic 认证头发出去，明文 http 下等于把凭据白送给网络上的旁观者；测时延
-/// 不需要凭据。
+/// **先过和表单同一条校验**（#356）：测速是唯一「手改配置文件也能触发」的出网口，
+/// 别的入口都拦了它没拦。内网地址、明文远程 http、带 userinfo 的地址都在发请求
+/// 之前就返回，错误是校验的中文 key（不是超时）；否则写个内网地址点一下，程序
+/// 真会去打那台机器。
 pub fn measure_signer_latency(url: &str) -> Result<u128, String> {
     let url = url.trim();
-    let url = reject_userinfo_url(url)?;
+    validate_signer_url(url).map_err(str::to_string)?;
     // 测速用**无凭据端点**（PR #348 三轮审查）：剥掉 query 与 fragment——
     // 面板展示也看不见它们，但 ureq 会把 query 原样放进请求行，明文 http
     // 下等于把 query 里的凭据白送给路径上的旁观者。签名端点靠主机与路径
@@ -235,28 +250,9 @@ pub fn measure_signer_latency(url: &str) -> Result<u128, String> {
     }
 }
 
-/// 拒绝带 userinfo（`user:{{PASSWORD_4wml3ra2}}@host`）的地址：测时延不需要凭据，
-/// ureq 会拿 userinfo 生成 Basic 认证头，明文传输等于泄露（PR #348 二轮审查）。
-/// 测速用的端点：剥掉 query 与 fragment（可能带凭据的两段）。
+/// 测速用的端点：剥掉 query 与 fragment（可能带凭据的两段，PR #348 三轮审查）。
 fn probe_endpoint(url: &str) -> &str {
     url.split(['?', '#']).next().unwrap_or(url)
-}
-
-fn reject_userinfo_url(url: &str) -> Result<&str, String> {
-    let without_scheme = url
-        .split_once("://")
-        .map(|(_, rest)| rest)
-        .ok_or_else(|| format!("签名服务地址缺少 scheme：{url}"))?;
-    let authority = without_scheme
-        .split(['/', '?', '#'])
-        .next()
-        .unwrap_or_default();
-    if authority.contains('@') {
-        return Err(
-            "签名服务地址不能包含用户名密码（user:{{PASSWORD_4wml3ra2}}@host）".to_string(),
-        );
-    }
-    Ok(url)
 }
 
 #[cfg(test)]
@@ -278,8 +274,9 @@ mod tests {
             signer_display_name("signer.example.com"),
             "signer.example.com"
         );
-        // 解析不出主机时原样返回，不给出空串。
-        assert_eq!(signer_display_name("https:///sign"), "https:///sign");
+        // 拿不到主机时给占位，不把原文抄上屏（#356）：原文可能是半截凭据。
+        assert_eq!(signer_display_name("https:///sign"), INVALID_SIGNER_DISPLAY);
+        assert_eq!(signer_display_name(""), INVALID_SIGNER_DISPLAY);
     }
 
     /// 展示名与展示端点都不得带 userinfo / query（PR #348 二轮审查，安全项）：
@@ -287,11 +284,11 @@ mod tests {
     #[test]
     fn display_helpers_strip_userinfo_and_query() {
         assert_eq!(
-            signer_display_name("https://alice:{{PASSWORD_4wml3ra2}}@signer.example.com/sign"),
+            signer_display_name("https://alice:pass@signer.example.com/sign"),
             "signer.example.com"
         );
         assert_eq!(
-            display_endpoint("https://alice:{{PASSWORD_4wml3ra2}}@signer.example.com/sign"),
+            display_endpoint("https://alice:pass@signer.example.com/sign"),
             "https://signer.example.com/sign"
         );
         assert_eq!(
@@ -303,6 +300,31 @@ mod tests {
             "http://127.0.0.1:8899/sign"
         );
         assert_eq!(display_endpoint("signer.example.com"), "signer.example.com");
+    }
+
+    /// 写坏的地址不能原样回吐（#356，安全项）：`https://user:pass@` 没有主机，
+    /// 之前的实现会把进门的那串直接返回，等于把密码摆到设置页上。
+    #[test]
+    fn display_helpers_never_echo_broken_address() {
+        for broken in [
+            "https://user:pass@",
+            "https://user:pass@/sign",
+            "https:///sign",
+            "",
+            "   ",
+        ] {
+            let name = signer_display_name(broken);
+            let endpoint = display_endpoint(broken);
+            assert_eq!(name, INVALID_SIGNER_DISPLAY, "{broken}");
+            assert!(!name.contains("pass"), "{name}");
+            assert!(!endpoint.contains("pass"), "{endpoint}");
+            assert_eq!(endpoint, INVALID_SIGNER_DISPLAY, "{broken}");
+        }
+        // 去掉 scheme 的裸 userinfo 也不许整串回吐。
+        assert_eq!(
+            display_endpoint("user:pass@signer.example.com"),
+            "signer.example.com"
+        );
     }
 
     /// 地址校验：https 任意主机；http 仅环回（与 HttpSignature::sign 的拒绝
@@ -318,18 +340,46 @@ mod tests {
         assert_eq!(validate_signer_url("http://[::1]:9000/sign"), Ok(()));
         assert_eq!(validate_signer_url("http://[::1]/sign"), Ok(()));
         assert_eq!(validate_signer_url("  https://a.example.com  "), Ok(()));
-        // 明文远程 http 一律拒绝。
+        // 明文远程 http 一律拒绝（含公司内网段）。
         assert!(validate_signer_url("http://signer.example.com/sign").is_err());
         assert!(validate_signer_url("http://192.168.1.10:8899/sign").is_err());
+        assert!(validate_signer_url("http://10.0.0.5:8899/sign").is_err());
+        assert!(validate_signer_url("http://172.16.3.4/sign").is_err());
         // userinfo 一律拒绝（PR #348 三轮审查）：表单里不该有凭据，环回
         // 主机也不例外——环回判断不看 @ 之后的主机段。
         assert!(validate_signer_url("http://user@localhost/sign").is_err());
         assert!(validate_signer_url("https://user@signer.example.com/sign").is_err());
         assert!(validate_signer_url("http://user@remote.example.com/sign").is_err());
-        // 无 scheme / 其他 scheme 拒绝。
+        // 无 scheme / 其他 scheme / 空串拒绝。
         assert!(validate_signer_url("signer.example.com").is_err());
         assert!(validate_signer_url("ftp://signer.example.com").is_err());
         assert!(validate_signer_url("").is_err());
+    }
+
+    /// 每条拒绝都给出能进英文词典的 key，不是临时拼的句子（#356）：UI 直接拿
+    /// 这个字符串查词典，拼出来的话在英文界面会原样露出中文。
+    #[test]
+    fn validate_signer_url_errors_are_stable_keys() {
+        assert_eq!(
+            validate_signer_url("signer.example.com"),
+            Err("签名服务地址要以 http(s):// 开头")
+        );
+        assert_eq!(
+            validate_signer_url("ftp://signer.example.com"),
+            Err("签名服务地址要以 http(s):// 开头")
+        );
+        assert_eq!(
+            validate_signer_url("https://user:pass@signer.example.com/sign"),
+            Err("签名服务地址不能包含用户名密码（user:pass@host）")
+        );
+        assert_eq!(
+            validate_signer_url("https:///sign"),
+            Err("签名服务地址缺少主机名")
+        );
+        assert_eq!(
+            validate_signer_url("http://192.168.1.10:8899/sign"),
+            Err("明文 http 只能指向本机（127.0.0.1 / localhost / ::1）；远程服务请用 https")
+        );
     }
 
     #[test]
@@ -352,19 +402,31 @@ mod tests {
     /// ureq 会把 userinfo 变成 Basic 认证头，测时延不需要凭据。
     #[test]
     fn measure_rejects_userinfo_urls_before_request() {
-        let err =
-            measure_signer_latency("http://user:{{PASSWORD_4wml3ra2}}@signer.example.com/sign")
-                .expect_err("userinfo 地址必须被拒绝");
-        assert!(err.contains("用户名密码"), "{err}");
+        let err = measure_signer_latency("http://user:pass@signer.example.com/sign")
+            .expect_err("userinfo 地址必须被拒绝");
+        assert_eq!(
+            err, "签名服务地址不能包含用户名密码（user:pass@host）",
+            "错误要来自地址校验，不是网络"
+        );
     }
 
-    /// 合法地址能通过 userinfo 检查（PR #348 三轮审查）：直接测纯函数，
-    /// 不依赖真实 DNS——真发 GET 的话，测试环境的 DNS 覆盖/代理一旦回了
-    /// 任何 HTTP 应答，测速就会返回 Ok，断言失败。
+    /// 内网地址在点「测速」时就被挡住（#356）：修之前这条会真去连 192.168.x.x，
+    /// 卡满 5 秒超时才失败——既慢又在别人的网里留下探测痕迹。断言错误原文是
+    /// 校验的 key、且远快于超时，证明它压根没出网。
     #[test]
-    fn userinfo_check_passes_credential_free_urls() {
-        assert!(reject_userinfo_url("https://signer.example.com/sign").is_ok());
-        assert!(reject_userinfo_url("http://127.0.0.1:8899/sign").is_ok());
+    fn measure_rejects_private_network_before_request() {
+        let started = std::time::Instant::now();
+        let err = measure_signer_latency("http://192.168.1.10:8899/sign")
+            .expect_err("内网明文 http 必须在发请求前被拒绝");
+        assert_eq!(
+            err,
+            "明文 http 只能指向本机（127.0.0.1 / localhost / ::1）；远程服务请用 https"
+        );
+        assert!(
+            started.elapsed() < MEASURE_TIMEOUT,
+            "等到了超时，说明真的出了网：{:?}",
+            started.elapsed()
+        );
     }
 
     /// 测速端点剥掉 query / fragment（PR #348 三轮审查，安全项）：query 里
@@ -425,7 +487,8 @@ mod tests {
                 token: token.to_string(),
             })
             .chain(names.iter().map(|name| SignerService {
-                url: format!("http://{name}.example.com/sign"),
+                // 用 https：明文远程 http 归一化时会被丢掉（#356），列表就不成形了。
+                url: format!("https://{name}.example.com/sign"),
                 token: String::new(),
             }))
             .collect()
@@ -443,7 +506,7 @@ mod tests {
         };
         assert!(settings.normalize_signers());
         let active_url = settings.signers[settings.active_signer].url.clone();
-        assert_eq!(active_url, "http://b.example.com/sign");
+        assert_eq!(active_url, "https://b.example.com/sign");
         assert_eq!(settings.signer_url, active_url);
 
         // 删的就是激活项 B：回 0，归一化落内置默认服务。

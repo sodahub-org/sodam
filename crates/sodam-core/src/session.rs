@@ -987,8 +987,11 @@ impl Session {
             let _ = pumpkin.set_qr_device(libresoda::soda::qr_login::QrDevice::generate());
         }
 
+        // 签名地址先过和设置页同一条校验（#356）：手改配置塞进来的内网地址、
+        // 明文远程 http、带凭据的地址在这里就不装配，别等发请求时才失败。
+        // 这样坏地址的后果只剩「没有签名器」，不会变成「替别人打内网」。
         let url = inputs.signer_url.trim();
-        if !url.is_empty() {
+        if !url.is_empty() && crate::signers::validate_signer_url(url).is_ok() {
             let provider = HttpSignature::new(url).with_token(inputs.signer_token.trim());
             pumpkin.set_signature_provider(Arc::new(provider));
         }

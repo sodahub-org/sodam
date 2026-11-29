@@ -1495,8 +1495,11 @@ impl Settings {
     ///    （它就是用户当前在用的服务）；`signer_url` 为空（用户手动清空过）则不收。
     /// 2. **内置项保障**：两台内置公共签名服务始终在场——被手改删掉时按默认值补回。
     /// 3. **去重**：同地址只留第一条，空地址条目丢弃。
-    /// 4. **下标钳位**：`active_signer` 越界时回到 0。
-    /// 5. **镜像同步**：`signer_url` / `signer_token` 始终等于激活项——会话与界面
+    /// 4. **非法地址丢弃**（#356）：和表单同一条校验（https 任意主机、http 仅环回、
+    ///    拒 userinfo、主机必填）。手改配置塞进来的内网地址、明文远程 http、
+    ///    带凭据的地址在这里就掉出列表，不再「留着但谁也用不了」。
+    /// 5. **下标钳位**：`active_signer` 越界时回到 0。
+    /// 6. **镜像同步**：`signer_url` / `signer_token` 始终等于激活项——会话与界面
     ///    读这两个字段，切换服务只要改下标再归一化，下游（session、环境变量补全、
     ///    会话输入比对）一处不用动。
     pub fn normalize_signers(&mut self) -> bool {
@@ -1546,7 +1549,12 @@ impl Settings {
         let mut seen: Vec<String> = Vec::with_capacity(before);
         self.signers.retain(|service| {
             let url = service.url.trim();
-            if url.is_empty() || seen.iter().any(|item| item == url) {
+            // 非法地址直接丢（#356）：只填了表单的地址会过校验，手改配置文件
+            // 的那条以前能绕过去，留着就是一颗「看着能用、其实发不出去」的雷。
+            if url.is_empty()
+                || seen.iter().any(|item| item == url)
+                || crate::signers::validate_signer_url(url).is_err()
+            {
                 return false;
             }
             seen.push(url.to_string());
@@ -2206,7 +2214,7 @@ mod tests {
     #[test]
     fn migrates_flat_signer_into_list() {
         let mut settings = Settings {
-            signer_url: "http://signer.example.com:8899/sign".into(),
+            signer_url: "https://signer.example.com:8899/sign".into(),
             signer_token: "my-own-token".into(),
             ..Default::default()
         };
@@ -2218,7 +2226,7 @@ mod tests {
         assert_eq!(settings.signers[1].url, BUILTIN_COMMUNITY_SIGNER_URL);
         assert_eq!(
             settings.signers[2].url,
-            "http://signer.example.com:8899/sign"
+            "https://signer.example.com:8899/sign"
         );
         assert_eq!(settings.signers[2].token, "my-own-token");
         assert_eq!(settings.active_signer, 2);
@@ -2232,7 +2240,7 @@ mod tests {
     fn builtin_signer_always_stays_in_list() {
         let mut settings = Settings {
             signers: vec![SignerService {
-                url: "http://signer.example.com/sign".into(),
+                url: "https://signer.example.com/sign".into(),
                 token: String::new(),
             }],
             active_signer: 0,
@@ -2257,11 +2265,11 @@ mod tests {
                     token: String::new(),
                 },
                 SignerService {
-                    url: "http://a.example.com/sign".into(),
+                    url: "https://a.example.com/sign".into(),
                     token: "a".into(),
                 },
                 SignerService {
-                    url: "http://a.example.com/sign".into(),
+                    url: "https://a.example.com/sign".into(),
                     token: "b".into(),
                 },
             ],
@@ -2272,11 +2280,66 @@ mod tests {
         assert_eq!(settings.signers.len(), 3); // 空地址丢弃 + 同址去重 + 两台内置项
                                                // 内置项置顶后，越界下标钳回 0 落在默认服务上，镜像同步。
         assert!(Settings::is_builtin_signer(&settings.signers[0].url));
-        assert_eq!(settings.signers[2].url, "http://a.example.com/sign");
+        assert_eq!(settings.signers[2].url, "https://a.example.com/sign");
         assert_eq!(settings.signers[2].token, "a");
         assert_eq!(settings.active_signer, 0);
         assert_eq!(settings.signer_url, settings.signers[0].url);
         assert_eq!(settings.signer_token, settings.signers[0].token);
+    }
+
+    /// 手改配置塞进来的非法地址在归一化时掉出列表（#356）：内网明文 http、
+    /// 带 userinfo、没有主机名这三种都不留；合法 https 与本机环回 http 不受影响。
+    /// 修之前只有设置页表单会校验，直接改 config.json 就能把内网地址存进去。
+    #[test]
+    fn normalize_signers_drops_invalid_addresses() {
+        let mut settings = Settings {
+            signers: vec![
+                SignerService {
+                    url: "http://192.168.1.10:8899/sign".into(),
+                    token: "lan".into(),
+                },
+                SignerService {
+                    url: "https://user:pass@signer.example.com/sign".into(),
+                    token: "pw".into(),
+                },
+                SignerService {
+                    url: "https:///sign".into(),
+                    token: String::new(),
+                },
+                SignerService {
+                    url: "https://good.example.com/sign".into(),
+                    token: "ok".into(),
+                },
+                SignerService {
+                    url: "http://127.0.0.1:8899/sign".into(),
+                    token: String::new(),
+                },
+            ],
+            active_signer: 0,
+            ..Default::default()
+        };
+        assert!(settings.normalize_signers());
+
+        // 两台内置项 + 合法 https + 本机环回，非法那三条都不在列表里了。
+        let urls: Vec<&str> = settings
+            .signers
+            .iter()
+            .map(|service| service.url.as_str())
+            .collect();
+        assert_eq!(
+            urls,
+            vec![
+                DEFAULT_SIGNER_URL,
+                BUILTIN_COMMUNITY_SIGNER_URL,
+                "https://good.example.com/sign",
+                "http://127.0.0.1:8899/sign"
+            ]
+        );
+        // 原激活项（内网那台）被丢掉：落回内置默认服务，镜像跟着对齐。
+        assert_eq!(settings.active_signer, 0);
+        assert_eq!(settings.signer_url, DEFAULT_SIGNER_URL);
+        // 再归一化一次没有新改动：丢弃是幂等的。
+        assert!(!settings.normalize_signers());
     }
 
     /// 迁移兼容（#321）：用户配置里已有社区公共服务条目（预设流程时代 token 留空）
@@ -2355,11 +2418,11 @@ mod tests {
                     token: String::new(),
                 },
                 SignerService {
-                    url: "http://a.example.com/sign".into(),
+                    url: "https://a.example.com/sign".into(),
                     token: "a".into(),
                 },
                 SignerService {
-                    url: "http://b.example.com/sign".into(),
+                    url: "https://b.example.com/sign".into(),
                     token: "b".into(),
                 },
             ],
@@ -2374,9 +2437,9 @@ mod tests {
         settings.signer_token = "a".into();
         assert!(settings.normalize_signers());
         assert_eq!(settings.signers.len(), 4);
-        assert_eq!(settings.signers[2].url, "http://a.example.com/sign");
+        assert_eq!(settings.signers[2].url, "https://a.example.com/sign");
         assert_eq!(settings.active_signer, 2);
-        assert_eq!(settings.signer_url, "http://a.example.com/sign");
+        assert_eq!(settings.signer_url, "https://a.example.com/sign");
         assert_eq!(settings.signer_token, "a");
 
         // active=4（B）：去掉空条目后 B 从 4 移到 3，激活的仍是 B（旧逻辑会把
@@ -2386,9 +2449,9 @@ mod tests {
         settings.signer_token = "b".into();
         assert!(settings.normalize_signers());
         assert_eq!(settings.signers.len(), 4);
-        assert_eq!(settings.signers[3].url, "http://b.example.com/sign");
+        assert_eq!(settings.signers[3].url, "https://b.example.com/sign");
         assert_eq!(settings.active_signer, 3);
-        assert_eq!(settings.signer_url, "http://b.example.com/sign");
+        assert_eq!(settings.signer_url, "https://b.example.com/sign");
         assert_eq!(settings.signer_token, "b");
     }
 
@@ -2411,13 +2474,13 @@ mod tests {
 
         // 类型正确时照常保留；列表条目缺 token 由 SignerService 的默认值兜底。
         let mut ok: serde_json::Value = serde_json::from_str(
-            r#"{"signers":[{"url":"http://a.example.com/sign"}],"active_signer":0}"#,
+            r#"{"signers":[{"url":"https://a.example.com/sign"}],"active_signer":0}"#,
         )
         .unwrap();
         assert!(sanitize_config_value(&mut ok).is_empty());
         let settings: Settings = serde_json::from_value(ok).unwrap();
         assert_eq!(settings.signers.len(), 1);
-        assert_eq!(settings.signers[0].url, "http://a.example.com/sign");
+        assert_eq!(settings.signers[0].url, "https://a.example.com/sign");
         assert_eq!(settings.active_signer, 0);
     }
 
@@ -3036,7 +3099,7 @@ mod tests {
         let path = dir.join("config.json");
 
         let custom = Settings {
-            signer_url: "http://signer.example.com:8899/sign".into(),
+            signer_url: "https://signer.example.com:8899/sign".into(),
             signer_token: "my-own-token".into(),
             ..Default::default()
         };
