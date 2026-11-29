@@ -2,8 +2,8 @@
 #
 # 忽略名单只放「想升但升不动」的条目，每条写清理由和解除条件。
 # 注意：当前最新发布 cargo-audit 0.23.0 还不支持配置里的 warn_unused_ignores
-# （主分支 0.24 才加，见 rustsec/rustsec@0435124），所以「忽略项失效」的提醒
-# 由 workflow 里的 Check stale audit ignores 一步代做，0.24 发布后换回原生开关。
+# （主分支 0.24 才加，且默认就开，见 rustsec/rustsec@0435124），所以「忽略项失效」
+# 的提醒由 workflow 里的 Check stale audit ignores 一步代做，0.24 发布后删掉那一步。
 [advisories]
 ignore = [
   # glib 0.18.5 unsound（VariantStrIter 的迭代器实现，RUSTSEC-2024-0429，0.20 起修复）。

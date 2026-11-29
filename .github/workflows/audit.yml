@@ -1,7 +1,7 @@
 name: Audit
 
 # 依赖漏洞检查单独一个 workflow，不塞进 ci.yml：
-# ci.yml 是双架构编译 + 测试矩阵，加个每周定时等于每周白烧 20-35 分钟的构建。
+# ci.yml 是三平台编译 + 测试矩阵，加个每周定时等于每周白烧 20-35 分钟的构建。
 # 这里只在 ubuntu 上读 Cargo.lock，不编译，正常 30-60 秒。
 #
 # 已知盲区：锁文件里 39 个包来自 7 个 git 源（gpui、libresoda、wgpu、naga 等），
@@ -52,16 +52,20 @@ jobs:
       - name: Audit dependencies
         run: cargo audit --no-yanked
 
-      # cargo-audit 0.23.0 还不支持配置里的 warn_unused_ignores（0.24 才加），
+      # cargo-audit 0.23.0 还不支持配置里的 warn_unused_ignores（0.24 起默认就开），
       # 这里拿一份不带忽略名单的 JSON 报告顶上：忽略项不再命中就给一条 warning。
-      # 0.24 发布后删掉本步，改在 .cargo/audit.toml 里打开 warn_unused_ignores。
+      # 0.24 发布后删掉本步即可。
       - name: Check stale audit ignores
         run: |
           python3 - <<'PY'
           import json, os, subprocess, tempfile, tomllib
 
-          with open(".cargo/audit.toml", "rb") as handle:
-              ignored = tomllib.load(handle)["advisories"]["ignore"]
+          def escape(text):
+              return str(text).replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
+
+          def skip(reason):
+              print(f"::warning title=Stale audit ignore check::{escape(reason)}")
+              raise SystemExit(0)
 
           lockfile = os.path.abspath("Cargo.lock")
           with tempfile.TemporaryDirectory() as workdir:
@@ -71,25 +75,22 @@ jobs:
                   cwd=workdir, capture_output=True, text=True,
               )
           if not report.stdout.strip():
-              print(f"::warning title=Stale audit ignore check::cargo audit 没输出 JSON，跳过检查\n{report.stderr}")
-              raise SystemExit(0)
+              skip(f"cargo audit 没输出 JSON，跳过检查：{report.stderr}")
 
           try:
+              with open(".cargo/audit.toml", "rb") as handle:
+                  ignored = tomllib.load(handle)["advisories"]["ignore"]
               data = json.loads(report.stdout)
-          except json.JSONDecodeError as error:
-              print(f"::warning title=Stale audit ignore check::JSON 解析失败，跳过检查：{error}")
-              raise SystemExit(0)
-
-          found = {item["advisory"]["id"] for item in data["vulnerabilities"]["list"]}
-          for items in data["warnings"].values():
-              for item in items:
-                  advisory = item.get("advisory")
-                  if advisory:
-                      found.add(advisory["id"])
+              found = {item["advisory"]["id"] for item in data["vulnerabilities"]["list"]}
+              for items in data["warnings"].values():
+                  for item in items:
+                      advisory = item.get("advisory")
+                      if advisory:
+                          found.add(advisory["id"])
+          except Exception as error:  # 工具升级或报告结构变化时只提醒，别把门禁弄红
+              skip(f"读配置或解析报告失败，跳过检查：{error}")
 
           for advisory in ignored:
               if advisory not in found:
-                  # 配置来自 PR，按 GitHub workflow command 的规矩转义后再拼进注释
-                  safe = advisory.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
-                  print(f"::warning title=Unused audit ignore::{safe} 不再命中 Cargo.lock，删掉 .cargo/audit.toml 里的条目")
+                  print(f"::warning title=Unused audit ignore::{escape(advisory)} 不再命中 Cargo.lock，删掉 .cargo/audit.toml 里的条目")
           PY
