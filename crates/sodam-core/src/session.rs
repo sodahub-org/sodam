@@ -1554,7 +1554,7 @@ impl Session {
     /// 获取歌词，并保留原始增强 LRC 中的逐字时间轴。
     ///
     /// 裁断在 [`crate::models::parse_lrc`] 里做（收到就裁，不等渲染）。这里只补
-    /// 一条 Warn：整份被裁过时留个痕，翻日志能看出「为什么歌词少了」。
+    /// 一条 Warn：原文本身超规模时留个痕，翻日志能看出「为什么歌词少了」。
     pub fn lyrics(
         &self,
         track: &crate::models::TrackItem,
@@ -1568,18 +1568,22 @@ impl Session {
             .map_err(|err| anyhow::anyhow!("获取歌词失败: {err}"))?;
         let raw = &response.lyric.content;
         let lines = crate::models::parse_lrc(raw);
-        // 判定用原文，不用裁完的行数：正好 2000 行的歌词没被裁，不该报「裁过」。
+        // 记的是**原文**的规模：行数里可能混着解析不了的行，所以不保证一定被裁过；
+        // 但「这份歌词大得离谱」这件事本身值得留痕。
         if raw.len() > crate::models::LYRICS_MAX_BYTES
             || raw.lines().count() > crate::models::LYRICS_MAX_LINES
         {
             use crate::log_outlet::{log_event, LogLevel, LogTopic};
             let bytes = raw.len().to_string();
-            let line_count = lines.len().to_string();
+            let raw_line_count = raw.lines().count().to_string();
             log_event(
                 LogLevel::Warn,
                 LogTopic::App,
-                "lyrics_truncated",
-                &[("bytes", bytes.as_str()), ("lines", line_count.as_str())],
+                "lyrics_oversized",
+                &[
+                    ("bytes", bytes.as_str()),
+                    ("raw_lines", raw_line_count.as_str()),
+                ],
             );
         }
         Ok(lines)

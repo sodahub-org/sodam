@@ -70,7 +70,13 @@ pub fn svg_within_limit(bytes: &[u8], max_edge: u32) -> bool {
     }
 }
 
-/// 从 `<svg ...>` 开标签里读出声明的最大一边（像素）；读不出来返回 `None`。
+/// 从 `<svg ...>` 开标签里读出它会导致多大的位图；读不出来返回 `None`。
+///
+/// 规则：
+/// * 宽高都给了绝对长度 → 那就是渲染尺寸，`viewBox` 只是坐标系，不参与判断
+///   （小图标配一个大坐标系很常见，按 viewBox 拒会误伤）；
+/// * 有一边是百分比或干脆没给 → 渲染尺寸算不出来，把读得出的边和 `viewBox`
+///   一起看，取其中最大的那条。`width="30000" height="100%"` 这样也要拦住。
 ///
 /// 只认 `width` / `height` / `viewBox` 三种写法（贡献者图和封面缓存里的矢量图
 /// 都是这三种）。`style="width:30000px"` 这类 CSS 写法这里不解析，读不出就
@@ -82,12 +88,12 @@ fn svg_largest_side(bytes: &[u8]) -> Option<f64> {
     let rest = &text[open + "<svg".len()..];
     let tag = &rest[..rest.find('>')?];
 
-    let mut sides: Vec<f64> = Vec::new();
-    for name in ["width", "height"] {
-        if let Some(side) = attr_value(tag, name).and_then(absolute_length) {
-            sides.push(side);
-        }
+    let width = attr_value(tag, "width").and_then(absolute_length);
+    let height = attr_value(tag, "height").and_then(absolute_length);
+    if let (Some(width), Some(height)) = (width, height) {
+        return Some(width.max(height));
     }
+    let mut sides: Vec<f64> = [width, height].into_iter().flatten().collect();
     if let Some((width, height)) = attr_value(tag, "viewBox").and_then(view_box_size) {
         sides.extend([width, height]);
     }
@@ -228,6 +234,17 @@ mod tests {
         let svg = br#"<svg width="30000" height="100%"></svg>"#;
         assert!(!svg_within_limit(svg, MAX_IMAGE_EDGE));
         let svg = br#"<svg width="100%" height="30000"></svg>"#;
+        assert!(!svg_within_limit(svg, MAX_IMAGE_EDGE));
+    }
+
+    /// 宽高都是绝对长度时它就是渲染尺寸：小图标配一个大坐标系很常见，
+    /// 不能因为 viewBox 大就把这张图丢掉。
+    #[test]
+    fn small_icon_with_a_large_coordinate_system_still_passes() {
+        let svg = br#"<svg width="24" height="24" viewBox="0 0 9000 9000"></svg>"#;
+        assert!(svg_within_limit(svg, MAX_IMAGE_EDGE));
+        // 反过来，宽高自己超限照样拒，跟 viewBox 无关。
+        let svg = br#"<svg width="9000" height="9000" viewBox="0 0 24 24"></svg>"#;
         assert!(!svg_within_limit(svg, MAX_IMAGE_EDGE));
     }
 
