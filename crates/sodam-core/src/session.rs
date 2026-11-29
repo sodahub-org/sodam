@@ -2,6 +2,7 @@
 
 use crate::cache::encode_track_id;
 use crate::config::SessionInputs;
+use crate::log_outlet::{log_event, LogLevel, LogTopic};
 use crate::upgrade::NotImprovedReason;
 use libresoda::soda::signature::HttpSignature;
 use libresoda::{AppCredentials, Soda};
@@ -987,13 +988,25 @@ impl Session {
             let _ = pumpkin.set_qr_device(libresoda::soda::qr_login::QrDevice::generate());
         }
 
-        // 签名地址先过和设置页同一条校验（#356）：手改配置塞进来的内网地址、
-        // 明文远程 http、带凭据的地址在这里就不装配，别等发请求时才失败。
-        // 这样坏地址的后果只剩「没有签名器」，不会变成「替别人打内网」。
+        // 地址和表单走同一条校验：不合法的内网地址、明文远程 http、带凭据的地址
+        // 都不装配，坏地址的后果只剩「没有签名器」，不会变成「替别人打内网」。
         let url = inputs.signer_url.trim();
-        if !url.is_empty() && crate::signers::validate_signer_url(url).is_ok() {
-            let provider = HttpSignature::new(url).with_token(inputs.signer_token.trim());
-            pumpkin.set_signature_provider(Arc::new(provider));
+        match crate::signers::validate_signer_url(url) {
+            Ok(()) => {
+                let provider = HttpSignature::new(url).with_token(inputs.signer_token.trim());
+                pumpkin.set_signature_provider(Arc::new(provider));
+            }
+            // 空地址就是没配签名服务，不算错；有值却不合法要留痕，否则用户只看到
+            // 播放全部报签名失败。只记校验 key，地址本身可能带凭据，不进日志。
+            Err(key) if !url.is_empty() => {
+                log_event(
+                    LogLevel::Warn,
+                    LogTopic::App,
+                    "signer_url_rejected",
+                    &[("reason", key)],
+                );
+            }
+            Err(_) => {}
         }
         // 「自动」= 不设上限，交给服务端按权益与曲目可用性收敛；
         // 只有具体档位才需要把上限告诉 libresoda。

@@ -61,12 +61,11 @@ impl Language {
 
     /// 运行时拼出来的文案：命中词典就翻，没命中原样返回。
     ///
-    /// 给展示函数那种「大部分是主机名、个别是固定占位」的返回值用（#356）：
-    /// `无效地址` 在词典里有英文，主机名这种不该被翻译。名字说的是规则
-    /// （查到就翻，查不到给原文），不是「返回一个 String」。
+    /// 给展示函数那种「大部分是主机名、个别是固定占位」的返回值用：`无效地址`
+    /// 在词典里有英文，主机名这种不该被翻译。
     pub fn localized_or_raw(self, text: &str) -> String {
-        // `resolved()` 已经只会给中文或英文，直接比对，别为这一句再解析一次
-        // `System`（设置页是逐行渲染的，每行都会走这里）。
+        // 只解析一次：`is_zh()` 内部会再调一次 `resolved()`，而设置页逐行渲染，
+        // 每行都要走这里。
         if self.resolved() == Self::Chinese {
             return text.to_string();
         }
@@ -1111,7 +1110,7 @@ mod tests {
             // 文案只能走 `text` / `textf`，漏掉它们等于开一扇后门。
             keys.extend(literal_keys(&source, ".text("));
             // 运行时串（展示名这类）也走词典：入口多一个，守卫就得跟上，
-            // 否则下一个 `localized_or_raw("某中文")` 会静默漏词典（#356）。
+            // 否则下一个 `localized_or_raw("某中文")` 会静默漏词典。
             keys.extend(literal_keys(&source, ".localized_or_raw("));
             keys.extend(literal_keys(&source, ".textf("));
             keys.extend(nth_argument_literal(&source, ".failure_text(", 2));
@@ -1230,7 +1229,7 @@ mod tests {
         }
     }
 
-    /// 签名地址校验的每条错误都得是词典 key，不能是临时拼的句子（#356）：
+    /// 签名地址校验的每条错误都得是词典 key，不能是临时拼的句子：
     /// 界面直接拿 `validate_signer_url` 返回的字符串查词典，拼出来的话在英文
     /// 界面会原样露出中文。
     #[test]
@@ -1258,7 +1257,7 @@ mod tests {
         );
     }
 
-    /// `localized_or_raw` 只翻词典里有的，主机名这类原样返回（#356）。
+    /// `localized_or_raw` 只翻词典里有的，主机名这类原样返回。
     #[test]
     fn localized_or_raw_translates_dictionary_keys_only() {
         assert_eq!(

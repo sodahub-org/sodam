@@ -417,7 +417,7 @@ impl Root {
             return;
         }
         // 兜底：列表里的条目都过了校验，展示名本该是主机名；万一是「无效地址」
-        // 占位（#356），也得翻成英文——状态行只翻模板，不翻参数。
+        // 占位，也得翻成英文——状态行只翻模板，不翻参数。
         let removed_name = self
             .language
             .localized_or_raw(&sodam_core::signers::signer_display_name(&service.url));

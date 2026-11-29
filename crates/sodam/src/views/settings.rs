@@ -2069,7 +2069,7 @@ fn signers_panel(root: &mut Root, window: &Window, cx: &mut Context<Root>) -> An
         let url_for_activate = service.url.clone();
         let url_for_remove = service.url.clone();
         let is_builtin = sodam_core::Settings::is_builtin_signer(&service.url);
-        // 展示名可能是主机名，也可能是「无效地址」占位（#356）：占位要过一遍词典，
+        // 展示名可能是主机名，也可能是「无效地址」占位：占位要过一遍词典，
         // 主机名查不到就原样显示。
         let display = root
             .language

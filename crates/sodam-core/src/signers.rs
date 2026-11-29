@@ -9,18 +9,17 @@ use std::time::{Duration, Instant};
 /// 测延时的超时上限：超过就算失败，不再等。
 pub const MEASURE_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// 解析不出主机时给用户看的占位（#356）：也是 i18n 稳定 key，英文界面查词典。
+/// 解析不出主机时的占位，也是 i18n 词典的 key。
 ///
-/// 这条的意义是**不回吐原始输入**——地址写坏时原文可能是 `https://user:pass@`
-/// 这种半截凭据，照抄上屏等于把密码摆在截图上。
+/// 不把输入原文抄回去：写坏的地址可能只剩半截凭据（`https://user:pass@`），
+/// 照抄上屏就是明文密码。
 pub const INVALID_SIGNER_DISPLAY: &str = "无效地址";
 
 /// 从签名端点地址取展示名：去掉 scheme、userinfo 与路径，只留主机（含端口）。
 ///
-/// 拿不到主机就返回 [`INVALID_SIGNER_DISPLAY`]（#356），不再把输入原样抄回去：
-/// 写坏的地址常常只剩半截凭据，`https://user:pass@` 原样上屏就是明文密码。
-/// userinfo（`user:pass@`）与 query/fragment 不进展示名（PR #348 二轮审查，
-/// 安全项）：那两段可能带凭据。
+/// 拿不到主机就返回 [`INVALID_SIGNER_DISPLAY`]，不把输入原样抄回去：写坏的地址
+/// 常常只剩半截凭据，`https://user:pass@` 原样上屏就是明文密码。
+/// userinfo（`user:pass@`）与 query/fragment 不进展示名：那两段可能带凭据。
 pub fn signer_display_name(url: &str) -> String {
     let trimmed = url.trim();
     let without_scheme = trimmed
@@ -46,10 +45,9 @@ pub fn signer_display_name(url: &str) -> String {
 /// 展示用的端点地址：去掉 userinfo 与 query/fragment（可能带凭据的两段），
 /// scheme + 主机 + 路径原样保留（PR #348 二轮审查，安全项）。
 ///
-/// 和 [`signer_display_name`] 一样，拿不到主机就返回 [`INVALID_SIGNER_DISPLAY`]
-/// （#356）：写坏的地址可能是 `https://user:pass@`，原文里有密码，不能上屏。
-/// 没有 scheme 的输入没有「端点」可言，退回 [`signer_display_name`]，只给主机
-/// （路径一律丢掉）。
+/// 和 [`signer_display_name`] 一样，拿不到主机就返回 [`INVALID_SIGNER_DISPLAY`]：
+/// 写坏的地址可能是 `https://user:pass@`，原文里有密码，不能上屏。没有 scheme
+/// 的输入没有「端点」可言，退回 [`signer_display_name`]，只给主机、丢掉路径。
 pub fn display_endpoint(url: &str) -> String {
     let trimmed = url.trim();
     let Some((scheme, rest)) = trimmed.split_once("://") else {
@@ -227,10 +225,9 @@ pub enum UpsertOutcome {
 /// 不跟随重定向（PR #348 二轮审查）：302 说明配置的端点本身应答了，重定向
 /// 目标不可达不该算成这条服务失败。
 ///
-/// **先过和表单同一条校验**（#356）：测速是唯一「手改配置文件也能触发」的出网口，
-/// 别的入口都拦了它没拦。内网地址、明文远程 http、带 userinfo 的地址都在发请求
-/// 之前就返回，错误是校验的中文 key（不是超时）；否则写个内网地址点一下，程序
-/// 真会去打那台机器。
+/// 先过和表单同一条校验：测速是不经表单、点一下就出网的入口，内网地址、明文
+/// 远程 http、带 userinfo 的地址都在发请求之前返回校验错误（不是超时），
+/// 不会真的去连那台机器。
 pub fn measure_signer_latency(url: &str) -> Result<u128, String> {
     let url = url.trim();
     validate_signer_url(url).map_err(str::to_string)?;
@@ -278,7 +275,7 @@ mod tests {
             signer_display_name("signer.example.com"),
             "signer.example.com"
         );
-        // 拿不到主机时给占位，不把原文抄上屏（#356）：原文可能是半截凭据。
+        // 拿不到主机时给占位，不把原文抄上屏：原文可能是半截凭据。
         assert_eq!(signer_display_name("https:///sign"), INVALID_SIGNER_DISPLAY);
         assert_eq!(signer_display_name(""), INVALID_SIGNER_DISPLAY);
     }
@@ -306,7 +303,7 @@ mod tests {
         assert_eq!(display_endpoint("signer.example.com"), "signer.example.com");
     }
 
-    /// 写坏的地址不能原样回吐（#356，安全项）：`https://user:pass@` 没有主机，
+    /// 写坏的地址不能原样回吐：`https://user:pass@` 没有主机，
     /// 之前的实现会把进门的那串直接返回，等于把密码摆到设置页上。
     #[test]
     fn display_helpers_never_echo_broken_address() {
@@ -363,7 +360,7 @@ mod tests {
         assert!(validate_signer_url("").is_err());
     }
 
-    /// 每条拒绝都给出能进英文词典的 key，不是临时拼的句子（#356）：UI 直接拿
+    /// 每条拒绝都给出能进英文词典的 key，不是临时拼的句子：UI 直接拿
     /// 这个字符串查词典，拼出来的话在英文界面会原样露出中文。
     #[test]
     fn validate_signer_url_errors_are_stable_keys() {
@@ -417,7 +414,7 @@ mod tests {
         );
     }
 
-    /// 内网地址在点「测速」时就被挡住（#356）：修之前这条会真去连 192.168.x.x，
+    /// 内网地址在点「测速」时就被挡住：不加校验的话这条会真去连 192.168.x.x，
     /// 卡满 5 秒超时才失败——既慢又在别人的网里留下探测痕迹。断言错误原文是
     /// 校验的 key、且远快于超时，证明它压根没出网。
     #[test]
@@ -494,7 +491,7 @@ mod tests {
                 token: token.to_string(),
             })
             .chain(names.iter().map(|name| SignerService {
-                // 用 https：明文远程 http 归一化时会被丢掉（#356），列表就不成形了。
+                // 用 https：明文远程 http 归一化时会被丢掉，列表就不成形了。
                 url: format!("https://{name}.example.com/sign"),
                 token: String::new(),
             }))
