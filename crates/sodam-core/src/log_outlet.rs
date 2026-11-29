@@ -520,6 +520,10 @@ pub fn redact_sensitive_credentials(text: &str) -> String {
                     while sep < len && (bytes[sep] == b' ' || bytes[sep] == b'\t') {
                         sep += 1;
                     }
+                    // JSON 写法 `"device_id":"值"`：键被引号包着，隔一个引号才是冒号。
+                    if sep < len && bytes[sep] == b'"' {
+                        sep += 1;
+                    }
                     if sep < len
                         && (bytes[sep] == b':' || bytes[sep] == b'=')
                         && is_sensitive_credential_key(cand)
@@ -538,10 +542,18 @@ pub fn redact_sensitive_credentials(text: &str) -> String {
                 j += 1;
             }
 
-            // 2. 处理引号包裹的值（支持转义字符）
-            if j < len && (bytes[j] == b'"' || bytes[j] == b'\'') {
-                let quote = bytes[j];
-                j += 1;
+            // 2. 处理引号包裹的值（支持转义字符）。
+            //    日志字段值经过 escape_field_value，里面的引号写成 \"；
+            //    这里也要认，否则脱敏会把指纹留在 [REDACTED] 后面（#359 审查）。
+            let escaped_quote =
+                j + 1 < len && bytes[j] == b'\\' && (bytes[j + 1] == b'"' || bytes[j + 1] == b'\'');
+            if escaped_quote || (j < len && (bytes[j] == b'"' || bytes[j] == b'\'')) {
+                let quote = if escaped_quote {
+                    bytes[j + 1]
+                } else {
+                    bytes[j]
+                };
+                j += if escaped_quote { 2 } else { 1 };
                 let mut escaped = false;
                 while j < len {
                     let b = bytes[j];
@@ -550,6 +562,11 @@ pub fn redact_sensitive_credentials(text: &str) -> String {
                         let ch = url_redacted[j..].chars().next().unwrap();
                         j += ch.len_utf8();
                     } else if b == b'\\' {
+                        // \" 是转义后的收尾引号，不再往后扫，免得把指纹漏出去。
+                        if j + 1 < len && bytes[j + 1] == quote {
+                            j += 2;
+                            break;
+                        }
                         escaped = true;
                         j += 1;
                     } else if b == quote {
@@ -1978,6 +1995,32 @@ mod tests {
         let content = fs::read_to_string(outlet.log_file_path()).unwrap();
         assert!(!content.contains("FP-SHOULD-NOT-LEAK"));
         assert!(!content.contains("device_id="));
+    }
+
+    #[test]
+    fn test_device_id_inside_result_field_is_redacted() {
+        let temp = tempfile::tempdir().unwrap();
+        let outlet = LogOutlet::new(temp.path().to_path_buf());
+        outlet.set_detailed(true);
+
+        // 模拟 play_report 的真实写法：身份拼进 result 字段，落盘时引号被转义。
+        outlet.log(
+            LogLevel::Debug,
+            LogTopic::Report,
+            "report_result",
+            &[
+                ("kind", "identity"),
+                ("track_id", "t1"),
+                ("result", r#"user_id="u1" device_id="FP-INSIDE-FIELD""#),
+            ],
+        );
+        // 服务端回包里的 JSON 写法同样不能漏。
+        outlet.write_line(r#"{"device_id":"FP-IN-JSON"}"#);
+        outlet.flush();
+
+        let content = fs::read_to_string(outlet.log_file_path()).unwrap();
+        assert!(!content.contains("FP-INSIDE-FIELD"));
+        assert!(!content.contains("FP-IN-JSON"));
     }
 
     #[test]
