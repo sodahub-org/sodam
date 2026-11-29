@@ -91,7 +91,7 @@ impl PlaybackSnapshot {
 
 type OutputErrors = Arc<Mutex<Option<String>>>;
 
-/// 音频输出句柄：`MixerDeviceSink` 必须连同系统流一起活着，只留下 `Mixer` 会被立刻停掉。
+/// 音频输出句柄：系统流由 `_sink` 保活，只留 `Mixer` 会让声音立刻停掉。
 ///
 /// 包一层是为了测试：没有声卡的 CI 也能塞一个「只有 mixer、没有系统流」的输出，
 /// 把装载成功这条路径跑到。
@@ -1263,8 +1263,9 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path_a = dir.path().join("a.wav");
         std::fs::write(&path_a, test_wav(5)).unwrap();
-        // 文件不存在 → 装载在 File::open 就失败，和「解码失败」同一条出口。
-        let path_b = dir.path().join("b-missing.wav");
+        // 坏文件 → 解码失败，和真实切歌失败的出口一致。
+        let path_b = dir.path().join("b-broken.wav");
+        std::fs::write(&path_b, b"not an audio file").unwrap();
 
         let engine = PlaybackEngine::with_output(0.0, |_| Ok(fake_output()), || None);
         let load = |id: &str, path: &std::path::Path| {
