@@ -1623,18 +1623,8 @@ impl Settings {
     pub fn normalize_signers(&mut self) -> bool {
         let mut changed = false;
 
-        // 激活服务在任何列表改动之前先按地址捕获（PR #348 审查意见）：下面的
-        // 旧配置迁移插入、去重 retain、内置置顶重排都会移动下标，事后按旧下标
-        // 取会把别的服务当成激活项（如 [默认, 社区, 空, A, B]、active=3，
-        // retain 删掉空条目后下标 3 指向的是 B 而不是真正的激活项 A）。
-        let original_active = if self.active_signer < self.signers.len() {
-            Some(self.signers[self.active_signer].url.trim().to_string())
-        } else {
-            None
-        };
-
         // 旧配置迁移（#321）：收进列表的条目就是用户当前在用的服务，记住它的
-        // 地址，重排后仍激活它（此时 `original_active` 必为 None：列表原本为空）。
+        // 地址，重排后仍激活它（列表原本为空，收进来的这条就是唯一那条）。
         let mut migrated_active_url: Option<String> = None;
         if self.signers.is_empty() && !self.signer_url.trim().is_empty() {
             let url = self.signer_url.trim().to_string();
@@ -1662,6 +1652,20 @@ impl Settings {
                 changed = true;
             }
         }
+
+        // 激活服务按地址捕获（PR #348 审查意见）：旧配置迁移插入、去重 retain、
+        // 内置置顶重排都会移动下标，事后按旧下标取会把别的服务当成激活项
+        // （如 [默认, 社区, 空, A, B]、active=3，retain 删掉空条目后下标 3
+        // 指向的是 B 而不是真正的激活项 A）。
+        //
+        // 捕获放在**条目级地址迁移之后**：迁移会把旧默认地址改写成当前默认值，
+        // 按旧地址去列表里找就找不到，会把「迁移过、还在的服务」误判成
+        // 「被丢掉的服务」（那会让只给 token 的环境变量绑定被拒）。
+        let original_active = if self.active_signer < self.signers.len() {
+            Some(self.signers[self.active_signer].url.trim().to_string())
+        } else {
+            None
+        };
 
         let before = self.signers.len();
         let mut seen: Vec<String> = Vec::with_capacity(before);
