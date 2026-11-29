@@ -1167,16 +1167,7 @@ mod tests {
             || None,
         );
         for _ in 0..2 {
-            let cached = CachedTrack {
-                path: path.clone(),
-                quality: "test".into(),
-                preview: false,
-                quality_rank: None,
-                checked_rank: None,
-                unknown_probe: None,
-                preview_retry_blocked: false,
-                lease: crate::cache::CacheLease::acquire(&path),
-            };
+            let cached = cached_track(&path);
             let seq = engine.load(
                 TrackItem {
                     id: "invalid".into(),
@@ -1195,6 +1186,19 @@ mod tests {
         }
         // 启动一次、两次装载各重试一次，失败没有把设备恢复永久锁死。
         assert_eq!(opens.load(Ordering::SeqCst), 3);
+    }
+
+    fn cached_track(path: &std::path::Path) -> CachedTrack {
+        CachedTrack {
+            path: path.to_path_buf(),
+            quality: "test".into(),
+            preview: false,
+            quality_rank: None,
+            checked_rank: None,
+            unknown_probe: None,
+            preview_retry_blocked: false,
+            lease: crate::cache::CacheLease::acquire(path),
+        }
     }
 
     /// 一段能真正解码的 16-bit PCM 单声道 WAV。
@@ -1275,16 +1279,7 @@ mod tests {
                     duration_seconds: 5,
                     ..Default::default()
                 },
-                CachedTrack {
-                    path: path.to_path_buf(),
-                    quality: "test".into(),
-                    preview: false,
-                    quality_rank: None,
-                    checked_rank: None,
-                    unknown_probe: None,
-                    preview_retry_blocked: false,
-                    lease: crate::cache::CacheLease::acquire(path),
-                },
+                cached_track(path),
             )
         };
 
@@ -1300,6 +1295,7 @@ mod tests {
         assert!(!snap.error.is_empty(), "B 的文件解不开，应该装载失败");
         assert!(!snap.playing);
 
+        let load_error_seq = snap.error_seq;
         engine.seek(1.0);
         let snap = wait_for(&engine, |snap| !snap.seek_pending);
         assert!(!snap.seek_pending, "seek 在期限内没有处理完");
@@ -1307,8 +1303,8 @@ mod tests {
         std::thread::sleep(std::time::Duration::from_millis(150));
         let snap = engine.snapshot();
         assert!(
-            !snap.error.is_empty(),
-            "B 装载失败后 seek 应该报错，而不是拿 A 的缓存路径重新开播"
+            snap.error_seq > load_error_seq,
+            "seek 应该被明确拒绝并写一条新错误，而不是拿 A 的缓存路径重新开播"
         );
         assert!(!snap.playing, "不能播出上一首 A 的声音");
     }
