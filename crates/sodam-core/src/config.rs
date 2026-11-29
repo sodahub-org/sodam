@@ -1077,12 +1077,6 @@ impl Settings {
                 // 免得「只给 token」的环境变量把凭据绑到兜底的内置服务上。
                 settings.flat_signer_url_rejected = !settings.signer_url.trim().is_empty()
                     && crate::signers::validate_signer_url(settings.signer_url.trim()).is_err();
-                // 被拒的那条地址就是用户本来想用的服务，记下来（脱敏后落盘）。
-                let rejected_url = if settings.flat_signer_url_rejected {
-                    Some(settings.signer_url.trim().to_string())
-                } else {
-                    None
-                };
                 let (env_url, env_url_rejected) = env_signer_url();
                 let env_url_present = env_url.is_some();
                 let env_token_present = std::env::var("QISHUI_SIGNER_TOKEN")
@@ -1109,47 +1103,39 @@ impl Settings {
                 // 新默认值，事先记下会与运行时镜像对不上、token 就补不进去了。
                 // 存的是剥掉 userinfo/query 的端点，可能真的进盘，不带凭据。
                 // 目的地 = env 的 token 是给哪台服务的。
-                // · env 给了 URL：目的地是那台服务。它在用户已保存的列表里 → 目的地
-                //   可落盘；不在（外部服务）→ 地址不落盘，目的地不明。
-                // · env 只给 token：目的地是用户自己配的服务（当前镜像）。这条被拒
-                //   或被丢过、上次就记下「目的地不明」而镜像还是内置兜底服务 → 目的地
-                //   不明。只给 token 时凭据一律不发。
+                // · env 给了地址：目的地是那台服务。它在用户已保存的列表里（用户
+                //   自己的服务）→ 目的地可落盘；不在（外部服务）→ 地址不落盘，
+                //   目的地不明。
+                // · env 只给 token：目的地是用户自己配的服务（当前镜像）。这条被
+                //   拒或被丢过 → 目的地不明。上次就记下「目的地不明」的也仍然不明：
+                //   镜像是不是内置服务说明不了 token 是给谁的——用户自己配的服务，
+                //   也可能不是 env 那个 token 的对象。算不明时凭据不发。
                 let env_service_saved = env_url.as_deref().is_some_and(|url| {
                     settings
                         .signers
                         .iter()
                         .any(|service| service.url.trim() == url.trim())
                 });
-                // 用户配置里的地址被拒时，他本来想用的就是那条地址（脱敏端点）；
-                // 连主机都算不出来（地址没有主机）就记不下，只能算目的地不明。
-                let rejected_endpoint = rejected_url
-                    .as_deref()
-                    .map(crate::signers::display_endpoint)
-                    .filter(|endpoint| *endpoint != crate::signers::INVALID_SIGNER_DISPLAY);
-                let mirror_is_builtin = Settings::is_builtin_signer(settings.signer_url.trim());
                 let destination_known = if env_url_rejected {
                     // env 指的地址没过校验：token 原本是给那台服务的，目的地不明。
                     false
                 } else if env_url_present {
                     env_service_saved
-                } else if rejected_endpoint.is_some() {
-                    true
                 } else if settings.flat_signer_url_rejected || settings.signer_active_dropped {
                     false
                 } else {
-                    !(settings.signer_env_destination_unknown && mirror_is_builtin)
+                    !settings.signer_env_destination_unknown
                 };
                 settings.signer_env_destination_unknown = !destination_known;
-                // 目的地可落盘时才写绑定地址；写过的不覆盖，那是上一次留下的信息
-                // （被拒的那条地址就是靠它挡住下一次启动）。
-                if (settings.signer_env_selected || settings.flat_signer_config)
+                // 绑定地址只在「确实有 env」且「目的地已知」时记：没有 env 时这个
+                // 字段没有意义，写进去只会让配置文件多一条没人配过的值。写过的不
+                // 覆盖：它记的是 token 当初绑定的服务，用户换服务时 token 不能跟着走。
+                if (env_url_present || env_token_present)
                     && destination_known
                     && settings.signer_env_url.trim().is_empty()
                 {
                     let target = if env_url_present {
                         env_url.as_deref().unwrap_or_default()
-                    } else if let Some(endpoint) = rejected_endpoint.as_deref() {
-                        endpoint
                     } else {
                         settings.signer_url.as_str()
                     };
@@ -1541,7 +1527,8 @@ impl Settings {
             self.signer_url = url;
             self.signer_token = env_token.unwrap_or_default();
             self.signer_env_selected = true;
-            self.signer_env_url = crate::signers::display_endpoint(self.signer_url.as_str());
+            // 绑定地址不记这台服务：它是 env 指的外部服务，地址不该进配置文件
+            // （落盘后就是用户的环境变量配置被写进了文件）。
         } else if let Some(token) = env_token {
             // 没有可信的落点就不发：env 地址被拒、文件里的地址被归一化丢掉、
             // 或当前地址不合法，三种情况都可能是「发错人」，凭据宁可不用。
@@ -1653,10 +1640,9 @@ impl Settings {
             }
         }
 
-        // 激活服务按地址捕获（PR #348 审查意见）：旧配置迁移插入、去重 retain、
-        // 内置置顶重排都会移动下标，事后按旧下标取会把别的服务当成激活项
-        // （如 [默认, 社区, 空, A, B]、active=3，retain 删掉空条目后下标 3
-        // 指向的是 B 而不是真正的激活项 A）。
+        // 激活服务按地址捕获：旧配置迁移插入、去重 retain、内置置顶重排都会移动
+        // 下标，事后按旧下标取会把别的服务当成激活项（如 [默认, 社区, 空, A, B]、
+        // active=3，retain 删掉空条目后下标 3 指向的是 B 而不是真正的激活项 A）。
         //
         // 捕获放在**条目级地址迁移之后**：迁移会把旧默认地址改写成当前默认值，
         // 按旧地址去列表里找就找不到，会把「迁移过、还在的服务」误判成
@@ -2804,6 +2790,34 @@ mod tests {
         let _token = RestoredEnv::set("QISHUI_SIGNER_TOKEN", "my-private-token");
         let second = Settings::load_from(&path).merged_with_env();
         assert_ne!(second.signer_token, "my-private-token");
+    }
+
+    /// env 指向一台没保存过的服务、之后只给 token 时，token 不能落到用户自己
+    /// 配置的服务上：env 的 token 是给那台外部服务的，镜像是不是用户自己填的
+    /// 服务说明不了 token 是给谁的。
+    #[test]
+    fn env_token_never_follows_to_a_custom_service() {
+        let _lock = crate::env_test_lock();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        std::fs::write(
+            &path,
+            r#"{"signer_url":"https://a.example/sign","signer_token":""}"#,
+        )
+        .expect("write");
+
+        // 第一次启动：env 指向一台没保存过的外部服务，token 是给它的。
+        let _url = RestoredEnv::set("QISHUI_SIGNER_URL", "https://external.example/sign");
+        let _token = RestoredEnv::set("QISHUI_SIGNER_TOKEN", "external-token");
+        let first = Settings::load_from(&path).merged_with_env();
+        assert_eq!(first.signer_url, "https://external.example/sign");
+        assert_eq!(first.signer_token, "external-token");
+
+        // 第二次启动：只给 token。目的地不明，token 不发到用户自己配置的 A 上。
+        let _url = RestoredEnv::remove("QISHUI_SIGNER_URL");
+        let _token = RestoredEnv::set("QISHUI_SIGNER_TOKEN", "external-token");
+        let second = Settings::load_from(&path).merged_with_env();
+        assert_ne!(second.signer_token, "external-token");
     }
 
     /// 签名 env 补全（PR #348 二轮/三轮审查）的安全规则：
