@@ -1064,6 +1064,13 @@ impl Settings {
                 // 免得「只给 token」的环境变量把凭据绑到兜底的内置服务上。
                 settings.flat_signer_url_rejected = !settings.signer_url.trim().is_empty()
                     && crate::signers::validate_signer_url(settings.signer_url.trim()).is_err();
+                // 被拒的那条地址要留下来：它就是用户本来想用的服务。归一化会把它
+                // 丢掉，镜像随之变成兜底的内置服务。
+                let rejected_url = if settings.flat_signer_url_rejected {
+                    Some(settings.signer_url.trim().to_string())
+                } else {
+                    None
+                };
                 let (env_url, env_url_rejected) = env_signer_url();
                 let env_url_present = env_url.is_some();
                 let env_token_present = std::env::var("QISHUI_SIGNER_TOKEN")
@@ -1090,8 +1097,13 @@ impl Settings {
                 // 新默认值，事先记下会与运行时镜像对不上、token 就补不进去了。
                 // 存的是剥掉 userinfo/query 的端点，可能真的进盘，不带凭据。
                 if settings.signer_env_selected && settings.signer_env_url.trim().is_empty() {
-                    settings.signer_env_url =
-                        crate::signers::display_endpoint(&settings.signer_url);
+                    // 绑定目的地 = 「env 的 token 是给哪台服务的」。用户配置里的地址
+                    // 被拒时记那条被拒的地址（脱敏后），不记镜像：镜像是兜底的内置
+                    // 服务，记它的话下次启动只给 token 时凭据就落到那台公共服务上。
+                    let binding = rejected_url
+                        .as_deref()
+                        .unwrap_or(settings.signer_url.as_str());
+                    settings.signer_env_url = crate::signers::display_endpoint(binding);
                 }
                 LoadOutcome::Loaded {
                     settings,
@@ -1400,8 +1412,9 @@ impl Settings {
 /// 读 `QISHUI_SIGNER_URL`：返回（可用的地址, 是否给了地址但没过校验）。
 ///
 /// 加载和热重载两处都要这份判断，抽出来只维护一处：校验口径一改，两边同时生效。
-/// 「给了地址却被拒」必须单独报出来——退回「只给 token」那条路，凭据会落到
-/// 当前镜像上（旧扁平配置的镜像是内置公共服务），等于把私钥交给别人。
+/// 「给了地址却被拒」要单独报出来：地址被拒后退回「只给 token」那条路，token 会
+/// 绑到当前镜像上（旧扁平配置的镜像是内置公共服务），等于把凭据发给了用户没有
+/// 指定的服务。
 fn env_signer_url() -> (Option<String>, bool) {
     let raw = std::env::var("QISHUI_SIGNER_URL")
         .ok()
@@ -1501,6 +1514,13 @@ impl Settings {
             if !destination.is_empty()
                 && crate::signers::display_endpoint(self.signer_url.as_str()) != destination
             {
+                // 记录的绑定目的地和当前服务对不上：token 是给那台服务的，不发。
+                log_event(
+                    LogLevel::Warn,
+                    LogTopic::App,
+                    "env_signer_token_unbound",
+                    &[("reason", "destination_mismatch")],
+                );
                 return;
             }
             self.signer_token = token;
@@ -2617,6 +2637,43 @@ mod tests {
         assert!(!merged.signer_env_selected, "地址不合法的配置不算 env 接管");
     }
 
+    /// 跨启动也不能把 env token 绑到兜底的内置服务上：第一次启动时配置文件里的
+    /// 地址非法、env 给了合法地址，落盘的绑定目的地记的是被拒的那条地址（不是
+    /// 镜像）；第二次启动只给 token 时目的地对不上，凭据就不发。
+    #[test]
+    fn env_token_not_redirected_to_fallback_after_restart() {
+        let _lock = crate::env_test_lock();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        std::fs::write(
+            &path,
+            r#"{"signer_url":"http://192.168.1.10:8899/sign","signer_token":""}"#,
+        )
+        .expect("write");
+
+        // 第一次启动：env 地址接管，镜像指向 env 服务。
+        let _url = RestoredEnv::set("QISHUI_SIGNER_URL", "https://env-signer.example/sign");
+        let _token = RestoredEnv::remove("QISHUI_SIGNER_TOKEN");
+        let first = Settings::load_from(&path).merged_with_env();
+        assert_eq!(first.signer_url, "https://env-signer.example/sign");
+
+        // 落盘的绑定目的地是用户被拒的那条地址，不是兜底的内置默认服务。
+        let text = std::fs::read_to_string(&path).expect("read back");
+        let value: serde_json::Value = serde_json::from_str(&text).expect("json");
+        let binding = value
+            .get("signer_env_url")
+            .and_then(|item| item.as_str())
+            .unwrap_or_default();
+        assert_ne!(binding, DEFAULT_SIGNER_URL, "{text}");
+        assert!(binding.contains("192.168"), "{binding}");
+
+        // 第二次启动：只给 token。目的地对不上，token 不落到内置服务上。
+        let _url = RestoredEnv::remove("QISHUI_SIGNER_URL");
+        let _token = RestoredEnv::set("QISHUI_SIGNER_TOKEN", "my-private-token");
+        let second = Settings::load_from(&path).merged_with_env();
+        assert_ne!(second.signer_token, "my-private-token");
+    }
+
     /// 签名 env 补全（PR #348 二轮/三轮审查）的安全规则：
     /// ① 只在内存生效——落盘（主文件与备份）前归一化剥掉镜像里的 env 凭据；
     /// ② 凭据只流向 env 指向的服务——已保存列表里别的服务拿不到 env token；
@@ -3228,6 +3285,9 @@ mod tests {
     /// 用户自己填的实例原样保留；旧地址配自定义 token 时只换地址，不动 token。
     #[test]
     fn keeps_user_supplied_signer() {
+        // 读配置会读环境变量（QISHUI_SIGNER_*）：与改环境变量的测试持同一把锁，
+        // 否则并行跑时可能读到别人正在改的值。
+        let _lock = crate::env_test_lock();
         let dir = std::env::temp_dir().join(format!("sodam-cfg-custom-{}", std::process::id()));
         let path = dir.join("config.json");
 

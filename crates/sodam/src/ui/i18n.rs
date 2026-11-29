@@ -64,9 +64,7 @@ impl Language {
     /// 给展示函数那种「大部分是主机名、个别是固定占位」的返回值用：`无效地址`
     /// 在词典里有英文，主机名这种不该被翻译。
     pub fn localized_or_raw(self, text: &str) -> String {
-        // 只解析一次：`is_zh()` 内部会再调一次 `resolved()`，而设置页逐行渲染，
-        // 每行都要走这里。
-        if self.resolved() == Self::Chinese {
+        if self.is_zh() {
             return text.to_string();
         }
         Self::english_text(text)

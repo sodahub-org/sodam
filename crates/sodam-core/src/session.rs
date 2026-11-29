@@ -2,7 +2,6 @@
 
 use crate::cache::encode_track_id;
 use crate::config::SessionInputs;
-use crate::log_outlet::{log_event, LogLevel, LogTopic};
 use crate::upgrade::NotImprovedReason;
 use libresoda::soda::signature::HttpSignature;
 use libresoda::{AppCredentials, Soda};
@@ -988,6 +987,7 @@ impl Session {
             let _ = pumpkin.set_qr_device(libresoda::soda::qr_login::QrDevice::generate());
         }
 
+        use crate::log_outlet::{log_event, LogLevel, LogTopic};
         // 地址和表单走同一条校验：不合法的内网地址、明文远程 http、带凭据的地址
         // 都不装配，坏地址的后果只剩「没有签名器」，不会变成「替别人打内网」。
         let url = inputs.signer_url.trim();
