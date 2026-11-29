@@ -90,7 +90,35 @@ impl PlaybackSnapshot {
 }
 
 type OutputErrors = Arc<Mutex<Option<String>>>;
-type OutputResult = Result<rodio::MixerDeviceSink, rodio::DeviceSinkError>;
+
+/// 音频输出句柄：系统流由 `_sink` 保活，只留 `Mixer` 会让声音立刻停掉。
+///
+/// 包一层是为了测试：没有声卡的 CI 也能塞一个「只有 mixer、没有系统流」的输出，
+/// 把装载成功这条路径跑到。
+struct AudioOutput {
+    mixer: rodio::mixer::Mixer,
+    _sink: Option<rodio::MixerDeviceSink>,
+}
+
+impl AudioOutput {
+    fn from_sink(sink: rodio::MixerDeviceSink) -> Self {
+        Self {
+            mixer: sink.mixer().clone(),
+            _sink: Some(sink),
+        }
+    }
+
+    #[cfg(test)]
+    fn detached(mixer: rodio::mixer::Mixer) -> Self {
+        Self { mixer, _sink: None }
+    }
+
+    fn mixer(&self) -> &rodio::mixer::Mixer {
+        &self.mixer
+    }
+}
+
+type OutputResult = Result<AudioOutput, rodio::DeviceSinkError>;
 
 enum Command {
     Load {
@@ -432,6 +460,7 @@ fn open_output(errors: OutputErrors) -> OutputResult {
             record_stream_error(&err, &errors);
         })
         .open_sink_or_fallback()
+        .map(AudioOutput::from_sink)
 }
 
 struct OutputWatchdog {
@@ -610,6 +639,9 @@ fn audio_thread(
                     previous.stop();
                 }
                 _current_lease = None;
+                // 换了曲目就先断掉旧路径：装载失败时播放器已经没了，
+                // 但这条路径还指着上一首，拖进度条会拿它重建播放器。
+                current_path = None;
                 if output.is_none() {
                     match open_output(stream_error.clone()) {
                         Ok(device) => output = Some(device),
@@ -795,7 +827,7 @@ fn audio_thread(
 /// 打开新设备失败时**保留旧流**（例如目标设备刚好在枚举瞬间消失），
 /// 下一次轮询再试，避免一次瞬时失败把正在播的歌停掉。
 fn follow_default_output(
-    output: &mut Option<rodio::MixerDeviceSink>,
+    output: &mut Option<AudioOutput>,
     player: &mut Option<rodio::Player>,
     current_path: &mut Option<PathBuf>,
     watchdog: &mut OutputWatchdog,
@@ -1135,16 +1167,7 @@ mod tests {
             || None,
         );
         for _ in 0..2 {
-            let cached = CachedTrack {
-                path: path.clone(),
-                quality: "test".into(),
-                preview: false,
-                quality_rank: None,
-                checked_rank: None,
-                unknown_probe: None,
-                preview_retry_blocked: false,
-                lease: crate::cache::CacheLease::acquire(&path),
-            };
+            let cached = cached_track(&path);
             let seq = engine.load(
                 TrackItem {
                     id: "invalid".into(),
@@ -1165,6 +1188,127 @@ mod tests {
         assert_eq!(opens.load(Ordering::SeqCst), 3);
     }
 
+    fn cached_track(path: &std::path::Path) -> CachedTrack {
+        CachedTrack {
+            path: path.to_path_buf(),
+            quality: "test".into(),
+            preview: false,
+            quality_rank: None,
+            checked_rank: None,
+            unknown_probe: None,
+            preview_retry_blocked: false,
+            lease: crate::cache::CacheLease::acquire(path),
+        }
+    }
+
+    /// 一段能真正解码的 16-bit PCM 单声道 WAV。
+    ///
+    /// 仓库里没有音频素材，测试运行期现造一段，避免提交二进制文件。
+    fn test_wav(seconds: u32) -> Vec<u8> {
+        const RATE: u32 = 8_000;
+        let frames = RATE * seconds;
+        let data_len = frames * 2;
+        let mut wav = Vec::with_capacity(44 + data_len as usize);
+        wav.extend_from_slice(b"RIFF");
+        wav.extend_from_slice(&(36 + data_len).to_le_bytes());
+        wav.extend_from_slice(b"WAVEfmt ");
+        wav.extend_from_slice(&16u32.to_le_bytes());
+        wav.extend_from_slice(&1u16.to_le_bytes()); // PCM
+        wav.extend_from_slice(&1u16.to_le_bytes()); // 单声道
+        wav.extend_from_slice(&RATE.to_le_bytes());
+        wav.extend_from_slice(&(RATE * 2).to_le_bytes()); // 字节率
+        wav.extend_from_slice(&2u16.to_le_bytes()); // 块对齐
+        wav.extend_from_slice(&16u16.to_le_bytes()); // 位深
+        wav.extend_from_slice(b"data");
+        wav.extend_from_slice(&data_len.to_le_bytes());
+        for frame in 0..frames {
+            let sample = ((frame % 100) as i16 - 50) * 200;
+            wav.extend_from_slice(&sample.to_le_bytes());
+        }
+        wav
+    }
+
+    /// 没有声卡的 CI 也能把「装载成功」跑到：只挂一个 mixer，没有系统流。
+    ///
+    /// 拉样本的线程按 8kHz 实时节奏走，否则整段音频会在一瞬间被「播完」。
+    fn fake_output() -> AudioOutput {
+        let channels = rodio::ChannelCount::new(2).expect("2 channels");
+        let rate = rodio::SampleRate::new(8_000).expect("8kHz");
+        let (mixer, mut source) = rodio::mixer::mixer(channels, rate);
+        std::thread::spawn(move || loop {
+            // 320 samples @ 8kHz 立体声 = 20ms。
+            for _ in 0..320 {
+                if source.next().is_none() {
+                    break;
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        });
+        AudioOutput::detached(mixer)
+    }
+
+    fn wait_for(
+        engine: &PlaybackEngine,
+        mut done: impl FnMut(&PlaybackSnapshot) -> bool,
+    ) -> PlaybackSnapshot {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            let snap = engine.snapshot();
+            if done(&snap) || std::time::Instant::now() >= deadline {
+                return snap;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+
+    /// A 装载成功后切到坏歌：装载失败，再拖进度条不能拿 A 的旧路径重建播放器。
+    #[test]
+    fn seek_after_failed_load_does_not_reopen_previous_track() {
+        let dir = tempfile::tempdir().unwrap();
+        let path_a = dir.path().join("a.wav");
+        std::fs::write(&path_a, test_wav(5)).unwrap();
+        // 坏文件 → 解码失败，和真实切歌失败的出口一致。
+        let path_b = dir.path().join("b-broken.wav");
+        std::fs::write(&path_b, b"not an audio file").unwrap();
+
+        let engine = PlaybackEngine::with_output(0.0, |_| Ok(fake_output()), || None);
+        let load = |id: &str, path: &std::path::Path| {
+            engine.load(
+                TrackItem {
+                    id: id.into(),
+                    duration_seconds: 5,
+                    ..Default::default()
+                },
+                cached_track(path),
+            )
+        };
+
+        let seq_a = load("a", &path_a);
+        let snap = wait_for(&engine, |snap| snap.load_seq == seq_a);
+        assert_eq!(snap.track_id, "a");
+        assert!(snap.error.is_empty(), "A 应该装载成功：{}", snap.error);
+        assert!(snap.playing, "A 装载后应该在播放");
+
+        let seq_b = load("b", &path_b);
+        let snap = wait_for(&engine, |snap| snap.load_seq == seq_b);
+        assert_eq!(snap.track_id, "b");
+        assert!(!snap.error.is_empty(), "B 的文件解不开，应该装载失败");
+        assert!(!snap.playing);
+
+        let load_error_seq = snap.error_seq;
+        engine.seek(1.0);
+        let snap = wait_for(&engine, |snap| !snap.seek_pending);
+        assert!(!snap.seek_pending, "seek 在期限内没有处理完");
+        // 多等几个 tick，确认没有出现「界面显示 B、声音是 A」。
+        std::thread::sleep(std::time::Duration::from_millis(150));
+        let snap = engine.snapshot();
+        assert!(
+            snap.error_seq > load_error_seq,
+            "seek 应该被明确拒绝并写一条新错误，而不是拿 A 的缓存路径重新开播"
+        );
+        assert!(!snap.playing, "不能播出上一首 A 的声音");
+    }
+
     #[test]
     fn disconnected_worker_acknowledges_loads_and_releases_their_leases() {
         let (tx, rx) = channel();
@@ -1177,16 +1321,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("cached.m4a");
         std::fs::write(&path, b"cached").unwrap();
-        let cached = CachedTrack {
-            lease: crate::cache::CacheLease::acquire(&path),
-            path,
-            quality: "test".into(),
-            preview: false,
-            quality_rank: None,
-            checked_rank: None,
-            unknown_probe: None,
-            preview_retry_blocked: false,
-        };
+        let cached = cached_track(&path);
         let seq = engine.load(
             TrackItem {
                 id: "failed".into(),
