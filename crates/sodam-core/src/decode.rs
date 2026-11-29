@@ -97,20 +97,24 @@ fn svg_largest_side(bytes: &[u8]) -> Option<f64> {
     }
     let view_box = attr(&attrs, "viewBox").and_then(view_box_size);
 
-    // 百分比接着 viewBox 折算；相对单位（em / ex）算不出像素，当没写。
-    let resolved = [
+    // 每一维单独算：绝对长度直接用，百分比接 viewBox 的对应边折算；
+    // 真解不出来（em / ex / 没写）才退回 viewBox 的原始边长当上限。
+    // 已经解出来的那一维不再拿 viewBox 兜底，否则 `width="1%" viewBox="9000"`
+    // 这种小图会被 9000 误拒。
+    let mut sides: Vec<f64> = Vec::new();
+    for (length, basis) in [
         (width, view_box.map(|(width, _)| width)),
         (height, view_box.map(|(_, height)| height)),
-    ]
-    .into_iter()
-    .filter_map(|(length, basis)| match length {
-        Length::Px(px) => Some(px),
-        Length::Percent(percent) => basis.map(|basis| percent / 100.0 * basis),
-        Length::Unknown => None,
-    });
-    let mut sides: Vec<f64> = resolved.collect();
-    if let Some((width, height)) = view_box {
-        sides.extend([width, height]);
+    ] {
+        match length {
+            Length::Px(pixels) => sides.push(pixels),
+            Length::Percent(percent) => {
+                if let Some(basis) = basis {
+                    sides.push(percent / 100.0 * basis);
+                }
+            }
+            Length::Unknown => sides.extend(basis),
+        }
     }
     sides.into_iter().max_by(f64::total_cmp)
 }
@@ -182,21 +186,19 @@ enum Length {
     Unknown,
 }
 
-/// `640` / `24pt` 这类绝对长度换算成像素；百分比单独标出来；其余当读不出。
+/// `640` / `24pt` / `3e4` 这类绝对长度换算成像素；百分比单独标出来；
+/// 其余当读不出。
 ///
 /// 单位换算按 CSS 的 96dpi 约定：`1in = 96px`、`1pt = 4/3 px`、`1pc = 16px`。
 /// 渲染器认这些单位，所以这里也得认，否则 `width="30000pt"` 会被当成读不出
-/// 而放行。
+/// 而放行。数字按 SVG 的写法读：正负号、小数、指数都算数（`3e4` 就是 30000）。
 fn parse_length(value: &str) -> Length {
-    let value = decode_char_refs(value.trim());
-    let digits: String = value
-        .chars()
-        .take_while(|character| character.is_ascii_digit() || *character == '.')
-        .collect();
-    let Ok(number) = digits.parse::<f64>() else {
+    // 先还原字符引用再 trim：`&#32;30000` 解码后前面带一个空格。
+    let decoded = decode_char_refs(value);
+    let Some((number, unit)) = split_number(decoded.trim()) else {
         return Length::Unknown;
     };
-    let unit = value[digits.len()..].trim().to_ascii_lowercase();
+    let unit = unit.trim().to_ascii_lowercase();
     match unit.as_str() {
         "" | "px" => Length::Px(number),
         "pt" => Length::Px(number * 4.0 / 3.0),
@@ -208,6 +210,50 @@ fn parse_length(value: &str) -> Length {
         "%" => Length::Percent(number),
         _ => Length::Unknown,
     }
+}
+
+/// 把一段声明切成「数字」和「单位」：数字按 SVG 的语法读（符号、小数、指数）。
+fn split_number(value: &str) -> Option<(f64, &str)> {
+    let bytes = value.as_bytes();
+    let mut index = 0;
+    if matches!(bytes.first(), Some(&b'+') | Some(&b'-')) {
+        index += 1;
+    }
+    let integer_start = index;
+    index += digits(bytes, index);
+    let mut seen_digit = index > integer_start;
+    if bytes.get(index) == Some(&b'.') {
+        index += 1;
+        let fraction_start = index;
+        index += digits(bytes, index);
+        seen_digit |= index > fraction_start;
+    }
+    if !seen_digit {
+        return None;
+    }
+    // 指数部分：`e` / `E` 后面必须真有数字，否则整段当读不出（`3e` 不是数）。
+    if matches!(bytes.get(index), Some(&b'e') | Some(&b'E')) {
+        let mut cursor = index + 1;
+        if matches!(bytes.get(cursor), Some(&b'+') | Some(&b'-')) {
+            cursor += 1;
+        }
+        let exponent_start = cursor;
+        cursor += digits(bytes, cursor);
+        if cursor == exponent_start {
+            return None;
+        }
+        index = cursor;
+    }
+    let number = value.get(..index)?.parse::<f64>().ok()?;
+    Some((number, value.get(index..)?))
+}
+
+/// 从 `from` 起有几个数字字符。
+fn digits(bytes: &[u8], from: usize) -> usize {
+    bytes[from..]
+        .iter()
+        .take_while(|byte| byte.is_ascii_digit())
+        .count()
 }
 
 /// 还原 XML 字符引用：`&#51;` / `&#x33;` / 五个预定义实体。
@@ -374,6 +420,14 @@ mod tests {
         assert!(svg_within_limit(svg, MAX_IMAGE_EDGE));
     }
 
+    /// 两维都靠百分比解出来了，就不该再拿 viewBox 的原始边长去拒：
+    /// `1%` 配 9000 的坐标系渲染出来只有 90px。
+    #[test]
+    fn resolved_percentages_do_not_fall_back_to_the_raw_viewbox() {
+        let svg = br#"<svg width="1%" height="1%" viewBox="0 0 9000 9000"></svg>"#;
+        assert!(svg_within_limit(svg, MAX_IMAGE_EDGE));
+    }
+
     /// 渲染器认 CSS 绝对单位：`30000pt` 是 40000px，不能当成「读不出」放行。
     #[test]
     fn absolute_units_are_converted_before_the_check() {
@@ -387,12 +441,32 @@ mod tests {
         ));
     }
 
+    /// 数字按 SVG 的语法读：正负号、小数、指数都算数，`3e4` 就是 30000。
+    #[test]
+    fn numbers_may_carry_signs_and_exponents() {
+        assert!(!svg_within_limit(
+            br#"<svg width="3e4" height="1"></svg>"#,
+            MAX_IMAGE_EDGE
+        ));
+        assert!(!svg_within_limit(
+            br#"<svg width="+30000" height="1"></svg>"#,
+            MAX_IMAGE_EDGE
+        ));
+        assert!(svg_within_limit(
+            br#"<svg width="3e1" height="3e1"></svg>"#,
+            MAX_IMAGE_EDGE
+        ));
+    }
+
     /// XML 字符引用要先还原：`&#51;0000` 在渲染器眼里就是 `30000`。
+    /// 还原出来的空格也要重新 trim，否则 `&#32;30000` 会读成「读不出」。
     #[test]
     fn character_references_are_decoded_before_the_check() {
         let svg = br#"<svg width="&#51;0000" height="1"></svg>"#;
         assert!(!svg_within_limit(svg, MAX_IMAGE_EDGE));
         let svg = br#"<svg width="&#x33;0000" height="1"></svg>"#;
+        assert!(!svg_within_limit(svg, MAX_IMAGE_EDGE));
+        let svg = br#"<svg width="&#32;30000" height="1"></svg>"#;
         assert!(!svg_within_limit(svg, MAX_IMAGE_EDGE));
     }
 
