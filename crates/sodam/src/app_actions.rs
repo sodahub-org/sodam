@@ -416,7 +416,8 @@ impl Root {
         if sodam_core::Settings::is_builtin_signer(&service.url) {
             return;
         }
-        // 展示名可能落到「无效地址」占位上（#356）：状态行只翻模板，参数得先过词典。
+        // 兜底：列表里的条目都过了校验，展示名本该是主机名；万一是「无效地址」
+        // 占位（#356），也得翻成英文——状态行只翻模板，不翻参数。
         let removed_name = self
             .language
             .localized_or_raw(&sodam_core::signers::signer_display_name(&service.url));
@@ -459,6 +460,7 @@ impl Root {
             cx.notify();
             return;
         }
+        // 同 `remove_signer`：展示名先过词典，占位串在英文界面才不会露出中文。
         let name = self
             .language
             .localized_or_raw(&sodam_core::signers::signer_display_name(&url));

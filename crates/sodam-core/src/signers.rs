@@ -321,9 +321,10 @@ mod tests {
         ] {
             let name = signer_display_name(broken);
             let endpoint = display_endpoint(broken);
-            assert_eq!(name, INVALID_SIGNER_DISPLAY, "{broken}");
+            // 先断言不含密码，再做等值断言：反过来的话这一条永远为真。
             assert!(!name.contains("pass"), "{name}");
             assert!(!endpoint.contains("pass"), "{endpoint}");
+            assert_eq!(name, INVALID_SIGNER_DISPLAY, "{broken}");
             assert_eq!(endpoint, INVALID_SIGNER_DISPLAY, "{broken}");
         }
         // 去掉 scheme 的裸 userinfo 也不许整串回吐。

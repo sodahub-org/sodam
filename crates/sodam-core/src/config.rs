@@ -1054,9 +1054,17 @@ impl Settings {
                 // 这里就置 env 选中资格，随迁移落盘，迁移后覆盖继续生效。
                 settings.flat_signer_config = settings.signers.is_empty();
                 settings.flat_signer_token_was_empty = settings.signer_token.trim().is_empty();
-                let env_url_present = std::env::var("QISHUI_SIGNER_URL")
-                    .map(|value| !value.trim().is_empty())
+                // 环境变量给了地址但地址非法时（#356），整套 env 接管都不成立：
+                // 用户显然是指着某台特定的服务，凭据不能转手发给别的服务。
+                let env_url_raw = std::env::var("QISHUI_SIGNER_URL")
+                    .ok()
+                    .map(|value| value.trim().to_string())
+                    .filter(|value| !value.is_empty());
+                let env_url_present = env_url_raw
+                    .as_deref()
+                    .map(|url| crate::signers::validate_signer_url(url).is_ok())
                     .unwrap_or(false);
+                let env_url_rejected = env_url_raw.is_some() && !env_url_present;
                 let env_token_present = std::env::var("QISHUI_SIGNER_TOKEN")
                     .map(|value| !value.trim().is_empty())
                     .unwrap_or(false);
@@ -1067,7 +1075,10 @@ impl Settings {
                     && env_token_present
                     && !env_url_present
                     && settings.flat_signer_token_was_empty;
-                if settings.flat_signer_config && (env_url_present || token_only_env) {
+                if settings.flat_signer_config
+                    && !env_url_rejected
+                    && (env_url_present || token_only_env)
+                {
                     settings.signer_env_selected = true;
                 }
                 settings.normalize_playback();
@@ -1402,15 +1413,21 @@ impl Settings {
     pub(crate) fn apply_signer_env(&mut self) {
         let env_url = std::env::var("QISHUI_SIGNER_URL").ok();
         let env_token = std::env::var("QISHUI_SIGNER_TOKEN").ok();
-        let env_url = env_url
+        let env_url_raw = env_url
             .as_deref()
             .map(str::trim)
             .filter(|value| !value.is_empty())
-            .map(str::to_string)
-            // 环境变量也是入口（#356）：非法地址不进镜像，和表单、配置文件走同一条
-            // 校验。放进来的话它会被当成「当前在用的服务」抄进 `signer_env_url`，
-            // 那份要落盘，等于把界面占位串写进配置。
-            .filter(|url| crate::signers::validate_signer_url(url).is_ok());
+            .map(str::to_string);
+        // 环境变量也是入口（#356）：非法地址不进镜像，和表单、配置文件走同一条
+        // 校验。放进来的话它会被当成「当前在用的服务」抄进 `signer_env_url`，
+        // 那份要落盘，等于把界面占位串写进配置。
+        let env_url = env_url_raw
+            .as_deref()
+            .filter(|url| crate::signers::validate_signer_url(url).is_ok())
+            .map(str::to_string);
+        // 给了地址却被拒：env 里的 token 是为那台服务准备的。退回「只给 token」
+        // 那条路会让它落到当前镜像上（通常是内置公共服务），等于把私钥送给别人。
+        let env_url_rejected = env_url_raw.is_some() && env_url.is_none();
         let env_token = env_token
             .as_deref()
             .map(str::trim)
@@ -1455,9 +1472,11 @@ impl Settings {
             self.signer_env_selected = true;
             self.signer_env_url = crate::signers::display_endpoint(self.signer_url.as_str());
         } else if let Some(token) = env_token {
-            // 连一个合法地址都没有时，env token 无处可绑（#356）：地址是空的或
-            // 被上面的校验挡掉，这时候记绑定地址只会写进一句「无效地址」。
-            if crate::signers::validate_signer_url(self.signer_url.as_str()).is_err() {
+            // env 地址被拒、或当前没有一个合法地址（#356）：token 无处可绑，
+            // 这时记绑定地址只会写进一句「无效地址」，发给镜像又可能是发错人。
+            if env_url_rejected
+                || crate::signers::validate_signer_url(self.signer_url.as_str()).is_err()
+            {
                 return;
             }
             // 只有 token：旧扁平配置且加载时文件 token 显式为空（文件里的
@@ -2519,6 +2538,29 @@ mod tests {
         );
         assert!(
             !settings.signer_env_selected,
+            "地址被拒就不算 env 接管，资格不该置位"
+        );
+    }
+
+    /// env 地址被拒时，env 里的 token 也不能转手发出去（#356）：用户显然是指着
+    /// 自己那台服务配的凭据，退回「只给 token」那条路会把它发给镜像——
+    /// 旧扁平配置下镜像就是内置公共服务，等于把私钥交给第三方。
+    #[test]
+    fn rejected_env_url_never_redirects_env_token() {
+        let _lock = crate::env_test_lock();
+        let _url = RestoredEnv::set("QISHUI_SIGNER_URL", "http://192.168.1.10:8899/sign");
+        let _token = RestoredEnv::set("QISHUI_SIGNER_TOKEN", "my-private-token");
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        std::fs::write(&path, r#"{"signer_url":"","signer_token":""}"#).expect("write");
+        let merged = Settings::load_from(&path).merged_with_env();
+
+        // 地址被拒：镜像落回内置默认服务，但凭据一个都不许过去。
+        assert_eq!(merged.signer_url, DEFAULT_SIGNER_URL);
+        assert_ne!(merged.signer_token, "my-private-token");
+        assert!(
+            !merged.signer_env_selected,
             "地址被拒就不算 env 接管，资格不该置位"
         );
     }

@@ -65,7 +65,9 @@ impl Language {
     /// `无效地址` 在词典里有英文，主机名这种不该被翻译。名字说的是规则
     /// （查到就翻，查不到给原文），不是「返回一个 String」。
     pub fn localized_or_raw(self, text: &str) -> String {
-        if self.resolved().is_zh() {
+        // `resolved()` 已经只会给中文或英文，直接比对，别为这一句再解析一次
+        // `System`（设置页是逐行渲染的，每行都会走这里）。
+        if self.resolved() == Self::Chinese {
             return text.to_string();
         }
         Self::english_text(text)
@@ -1108,6 +1110,9 @@ mod tests {
             // 直接拿 Language 查表的地方也要扫：设置页这类纯函数没法拿到 Root，
             // 文案只能走 `text` / `textf`，漏掉它们等于开一扇后门。
             keys.extend(literal_keys(&source, ".text("));
+            // 运行时串（展示名这类）也走词典：入口多一个，守卫就得跟上，
+            // 否则下一个 `localized_or_raw("某中文")` 会静默漏词典（#356）。
+            keys.extend(literal_keys(&source, ".localized_or_raw("));
             keys.extend(literal_keys(&source, ".textf("));
             keys.extend(nth_argument_literal(&source, ".failure_text(", 2));
             for key in keys {
