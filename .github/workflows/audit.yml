@@ -1,15 +1,13 @@
 name: Audit
 
-# 依赖漏洞检查单独一个 workflow，不塞进 ci.yml：
-# ci.yml 是三平台编译 + 测试矩阵，加个每周定时等于每周白烧 20-35 分钟的构建。
-# 这里只在 ubuntu 上读 Cargo.lock，不编译，正常 30-60 秒。
+# 依赖漏洞检查单独一条 workflow。不塞进 ci.yml：那边是三平台构建矩阵，
+# 每周定时会白跑一遍；这里只读 Cargo.lock、不编译，正常几十秒。
 #
-# 已知盲区：锁文件里 39 个包来自 7 个 git 源（gpui、libresoda、wgpu、naga 等），
-# cargo-audit 只查 crates.io，这些包看不见。只能靠 commit rev 锁死版本 + 人工 review。
+# 已知盲区：39 个包来自 7 个 git 源（gpui、libresoda、wgpu 等），cargo-audit
+# 只查 crates.io，这些包查不到；只能靠 commit rev 锁版本 + 人工 review。
 #
-# 失败标准沿用 cargo-audit 默认：真漏洞才红；unmaintained / unsound 只警告，
-# 不要把警告升级成错误（--deny warnings / -D warnings 都会立刻让一堆过时提示变红）。
-# 允许忽略的条目在 .cargo/audit.toml，每条都写了理由。
+# 不加 -D warnings：真漏洞才红，unmaintained / unsound 只警告。
+# 忽略名单在 .cargo/audit.toml，每条都写了理由。
 
 on:
   push:
@@ -43,22 +41,22 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - uses: taiki-e/install-action@v2
+      - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
         with:
-          tool: cargo-audit
+          tool: cargo-audit@0.23.0
 
       # 不查 yanked：那步要额外拉 crates.io 索引（几百个请求），跟「只读 Cargo.lock」不符，
       # 而且 yanked 只警告不拦。真漏洞和 unmaintained / unsound 告警照常。
       - name: Audit dependencies
         run: cargo audit --no-yanked
 
-      # cargo-audit 0.23.0 还不支持配置里的 warn_unused_ignores（0.24 起默认就开），
-      # 这里拿一份不带忽略名单的 JSON 报告顶上：忽略项不再命中就给一条 warning。
-      # 0.24 发布后删掉本步即可。
+      # cargo-audit 0.23.0 不支持配置里的 warn_unused_ignores（0.24 起默认开），
+      # 这里用一份不带忽略名单的 JSON 报告顶上：忽略项不再命中就给一条 warning。
+      # TODO(0.24): 删掉本步。
       - name: Check stale audit ignores
         run: |
           python3 - <<'PY'
-          import json, os, subprocess, tempfile, tomllib
+          import json, os, subprocess, tempfile
 
           def escape(text):
               return str(text).replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
@@ -67,17 +65,19 @@ jobs:
               print(f"::warning title=Stale audit ignore check::{escape(reason)}")
               raise SystemExit(0)
 
-          lockfile = os.path.abspath("Cargo.lock")
-          with tempfile.TemporaryDirectory() as workdir:
-              # 换个目录跑，避开 .cargo/audit.toml，被忽略的条目才会重新出现
-              report = subprocess.run(
-                  ["cargo", "audit", "--json", "--no-yanked", "--file", lockfile],
-                  cwd=workdir, capture_output=True, text=True,
-              )
-          if not report.stdout.strip():
-              skip(f"cargo audit 没输出 JSON，跳过检查：{report.stderr}")
-
           try:
+              import tomllib
+
+              lockfile = os.path.abspath("Cargo.lock")
+              with tempfile.TemporaryDirectory() as workdir:
+                  # 换个目录跑，避开 .cargo/audit.toml，被忽略的条目才会重新出现
+                  report = subprocess.run(
+                      ["cargo", "audit", "--json", "--no-yanked", "--file", lockfile],
+                      cwd=workdir, capture_output=True, text=True,
+                  )
+              if not report.stdout.strip():
+                  skip(f"cargo audit 没输出 JSON，跳过检查：{report.stderr}")
+
               with open(".cargo/audit.toml", "rb") as handle:
                   ignored = tomllib.load(handle)["advisories"]["ignore"]
               data = json.loads(report.stdout)
