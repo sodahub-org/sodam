@@ -1017,10 +1017,24 @@ impl Session {
         use crate::login::{LoginProgress, LoginStatus};
         use libresoda::model::QRLoginStatus;
 
-        let result = self
-            .pumpkin
-            .check_qr(token)
-            .map_err(|err| anyhow::anyhow!("轮询失败: {err}"))?;
+        let result = match self.pumpkin.check_qr(token) {
+            Ok(result) => result,
+            // 服务端/local 会话记录没了，是「过期」这个正常结局，不是传输失败。
+            // 继续按错误往上抛的话，上层只剩「再报一次错」这一条路，换新码永远走不到（#353）。
+            //
+            // 这里不回填 libresoda 的原文：它会经 `Waiting.status` 直接上屏，英文界面就露中文；
+            // 留空让上层用本地化的状态文案（`status_label`）。
+            Err(err) if is_expired_qr_session(&err) => {
+                return Ok(LoginProgress {
+                    status: LoginStatus::Expired,
+                    message: String::new(),
+                    cookie: String::new(),
+                    need_second_verify: false,
+                    rate_limited: false,
+                });
+            }
+            Err(err) => return Err(anyhow::anyhow!("轮询失败: {err}")),
+        };
         let status = match result.status {
             QRLoginStatus::Waiting => LoginStatus::Waiting,
             QRLoginStatus::Scanned => LoginStatus::Scanned,
@@ -1645,6 +1659,20 @@ impl Session {
     }
 }
 
+/// 轮询扫码状态时，libresoda 用 `NotFound` 表达「这份二维码会话已经没了」。
+///
+/// 它没有独立的错误种类，文案是 `check_qr` 里写死的；这里的判断和 libresoda 自己的
+/// `is_cookie_required` / `is_missing_entitlement` 一样按文案认（#353）。
+///
+/// 这条判断挂在 `Cargo.toml` 钉住的那个 libresoda rev 上：升级依赖时要顺手核对
+/// `check_qr` 里的这句话还在不在，否则过期会退回「轮询失败」，码不再自动换。
+fn is_expired_qr_session(err: &libresoda::error::SodaError) -> bool {
+    matches!(
+        err,
+        libresoda::error::SodaError::NotFound(message) if message.contains("会话已过期")
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1663,6 +1691,20 @@ mod tests {
         let session = Session::new(settings);
         assert!(session.has_cookie());
         assert_eq!(session.inputs().quality, "lossless");
+    }
+
+    /// 只有「会话已过期」这一类 NotFound 才算过期；别的 NotFound 是接口报错，别拿去换码。
+    #[test]
+    fn only_expired_session_errors_count_as_expiry() {
+        use libresoda::error::SodaError;
+
+        assert!(is_expired_qr_session(&SodaError::not_found(
+            "汽水二维码会话已过期，请重新生成"
+        )));
+        assert!(!is_expired_qr_session(&SodaError::not_found(
+            "汽水扫码失败（403）"
+        )));
+        assert!(!is_expired_qr_session(&SodaError::http("连接超时")));
     }
 
     /// 0 字节、或者目标根本不是个普通文件，都算没缓存：这种文件解码不出来，得重新下。

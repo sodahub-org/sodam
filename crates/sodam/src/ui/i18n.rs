@@ -678,9 +678,20 @@ impl Language {
             }
             "登录成功，正在读取账号信息…" => "Signed in. Loading account…",
             "二维码已过期，正在自动换新码…" => "QR code expired. Refreshing…",
+            "二维码已过期" => "QR code expired",
+            "二维码多次过期，请重新获取二维码" => {
+                "The QR code expired several times. Get a new one."
+            }
             "二维码有效期未知" => "QR expiry unavailable",
             "二维码剩余 {} 分 {} 秒" => "QR code expires in {}m {}s",
             "二维码剩余 {} 秒" => "QR code expires in {}s",
+            "二维码登录超时，请重新获取二维码" => {
+                "QR sign-in timed out. Get a new QR code."
+            }
+            "二维码反复过期，请稍后重试" => {
+                "The QR code keeps expiring. Try again in a moment."
+            }
+            "重新获取二维码" => "Get a new QR code",
             "验证窗口已打开；完成后这里会自动更新" => {
                 "Verification window opened; this view updates when it completes."
             }

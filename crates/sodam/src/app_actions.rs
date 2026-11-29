@@ -1210,10 +1210,43 @@ impl Root {
         }
     }
 
+    /// 二维码反复被判过期时，两轮自动换码之间至少隔这么久；比这更密说明不是用户没来得及扫，
+    /// 而是服务端在连续拒绝新码，继续换只是白打网络（#353）。
+    const LOGIN_REFRESH_MIN_GAP: std::time::Duration = std::time::Duration::from_secs(30);
+
+    /// 一轮弹层里最多自动换几张码：一张约 3 分钟，3 张差不多 10 分钟还没扫，
+    /// 就该让用户自己决定，而不是开着窗继续打建码请求。
+    const LOGIN_MAX_AUTO_RENEWALS: u8 = 3;
+
+    /// 拿一次换码额度：还够就返回用掉之后的张数，用完返回 `None`。
+    ///
+    /// 调用点要点两件事：拿不到 `Some` 就落失败态，拿到的数写回 `Root::login_renewals`。
+    /// 领和记缺一步额度就永远是满的；这两行由 `start_login_retires_the_previous_poll_task`
+    /// 的源码守卫检查是否还在。
+    fn take_renewal(renewals: u8) -> Option<u8> {
+        (renewals < Self::LOGIN_MAX_AUTO_RENEWALS).then_some(renewals.saturating_add(1))
+    }
+
+    /// 用户主动重开登录（点重试、从设置页打开弹层）：换码额度和刹车一起清零。
+    ///
+    /// 和自动换码共用 `start_login` 会出事：自动换码自己也走这条路，
+    /// 一旦在里面清零，「30 秒内连着换就停手」永远触发不了。
+    pub fn restart_login(&mut self, cx: &mut Context<Self>) {
+        self.login_renewals = 0;
+        self.login_refreshed_at = None;
+        self.start_login(cx);
+    }
+
     /// 创建二维码并在后台轮询扫码状态；成功后写入 Cookie。
-    pub fn start_login(&mut self, cx: &mut Context<Self>) {
+    ///
+    /// 只给同模块的两条路用：用户重开走 [`Self::restart_login`]，过期自动换码用
+    /// [`Self::take_renewal`] 领额度。收成私有，外头就没有绕开额度的口子。
+    fn start_login(&mut self, cx: &mut Context<Self>) {
         let language = self.language;
         let settings = self.settings.clone();
+        // 换一张码就是换代：上一轮还在跑的轮询任务从这一刻起作废，回写一律丢弃（#353）。
+        self.login_epoch = self.login_epoch.wrapping_add(1);
+        let login_epoch = self.login_epoch;
         self.login = LoginState::Loading;
         cx.notify();
 
@@ -1225,6 +1258,9 @@ impl Root {
                 Ok(created) => created,
                 Err(err) => {
                     let _ = this.update(cx, |root, cx| {
+                        if root.login_epoch != login_epoch {
+                            return;
+                        }
                         root.login = LoginState::Failed(root.failure_text(
                             "创建二维码失败",
                             &err,
@@ -1243,6 +1279,9 @@ impl Root {
                 Ok(matrix) => matrix,
                 Err(err) => {
                     let _ = this.update(cx, |root, cx| {
+                        if root.login_epoch != login_epoch {
+                            return;
+                        }
                         root.login = LoginState::Failed(root.failure_text(
                             "二维码编码失败",
                             &err,
@@ -1256,6 +1295,9 @@ impl Root {
             let token = created.token.clone();
             let expires_at = created.expire_time;
             let _ = this.update(cx, |root, cx| {
+                if root.login_epoch != login_epoch {
+                    return;
+                }
                 root.login = LoginState::Waiting {
                     matrix,
                     token: token.clone(),
@@ -1288,6 +1330,13 @@ impl Root {
                 cx.background_executor()
                     .timer(std::time::Duration::from_secs(6))
                     .await;
+                // 又发起了一轮登录：这张码已经作废，别再打网络，也别再写状态（#353）。
+                let stale = this
+                    .update(cx, |root, _| root.login_epoch != login_epoch)
+                    .unwrap_or(true);
+                if stale {
+                    return;
+                }
                 let poll_settings = settings.clone();
                 let poll_token = token.clone();
                 let poll = cx.background_spawn(async move {
@@ -1298,6 +1347,9 @@ impl Root {
                     Err(err) => {
                         // 单次失败（限流 / 网络抖动）不该结束整个登录流程，继续等下一轮
                         let _ = this.update(cx, |root, cx| {
+                            if root.login_epoch != login_epoch {
+                                return;
+                            }
                             // 先记原文、先取文案：下面要对 root.login 取可变借用。
                             root.log_failure("登录轮询异常", &err);
                             let status_text = root.tr(RETRY_TEXT).to_string();
@@ -1371,6 +1423,9 @@ impl Root {
                         )],
                     );
                     let _ = this.update(cx, |root, cx| {
+                        if root.login_epoch != login_epoch {
+                            return;
+                        }
                         // 先同步写盘，写成功了才算登录：写盘失败时 Cookie 不进内存，
                         // 界面不会一边显示已登录、一边重启又掉线。这枚 Cookie 必须
                         // 当场落盘——用户可能登录成功三秒内就退出应用。
@@ -1424,6 +1479,9 @@ impl Root {
                         cx.notify();
                     });
                     let _ = this.update(cx, |root, cx| {
+                        if root.login_epoch != login_epoch {
+                            return;
+                        }
                         root.refresh_account(cx);
                         root.load_liked_ids(cx);
                     });
@@ -1440,6 +1498,14 @@ impl Root {
                 // （`start_login` 会重新建一份 NotRequested 的状态）。
                 let step = verify_window_step(verify_window, result.need_second_verify);
                 if step == VerifyWindowStep::Open {
+                    // 这张码已经被新一轮登录顶掉就别再拉窗口：轮询在飞时重开登录，
+                    // 旧码不该再有任何副作用（#353）。
+                    let stale = this
+                        .update(cx, |root, _| root.login_epoch != login_epoch)
+                        .unwrap_or(true);
+                    if stale {
+                        return;
+                    }
                     // 自动拉起验证窗口（libresoda 会经签名页桥接官方验证组件）；
                     // 用户在窗口里完成验证后，下一次轮询会拿到登录成功
                     let open_settings = settings.clone();
@@ -1484,6 +1550,9 @@ impl Root {
                     // 也不会把错误文案换成「已打开」。
                     verify_window = window_state;
                     let _ = this.update(cx, |root, cx| {
+                        if root.login_epoch != login_epoch {
+                            return;
+                        }
                         root.set_status_text(message.clone());
                         if let LoginState::Waiting {
                             status: slot,
@@ -1500,6 +1569,9 @@ impl Root {
                     });
                 }
                 let _ = this.update(cx, |root, cx| {
+                    if root.login_epoch != login_epoch {
+                        return;
+                    }
                     if let LoginState::Waiting {
                         status: slot,
                         need_second_verify: flag,
@@ -1519,9 +1591,51 @@ impl Root {
                     cx.notify();
                 });
                 if expired {
-                    // 过期就自动换一张新码（会话只有 3 分钟，用户常常来不及扫/确认）
-                    log_event(LogLevel::Warn, LogTopic::App, "login_qr_expired", &[]);
+                    // 过期就自动换一张新码（会话只有 3 分钟，用户常常来不及扫/确认）。
+                    // 只对开着的弹层生效：关着窗还一直建码，等于背着用户打网络（#353）。
                     let _ = this.update(cx, |root, cx| {
+                        if root.login_epoch != login_epoch || !root.login_modal_visible() {
+                            return;
+                        }
+                        // 新码刚到又判过期（服务端抖动/风控）就别一路换下去：
+                        // 30 秒内连着换，说明不是用户没来得及扫（#353）。
+                        let now = std::time::Instant::now();
+                        let churning = root.login_refreshed_at.is_some_and(|at| {
+                            now.saturating_duration_since(at) < Self::LOGIN_REFRESH_MIN_GAP
+                        });
+                        if churning {
+                            log_event(
+                                LogLevel::Warn,
+                                LogTopic::App,
+                                "login_qr_renew_blocked",
+                                &[("reason", "churning")],
+                            );
+                            let message = language.text("二维码反复过期，请稍后重试").to_string();
+                            root.login = LoginState::Failed(message.clone());
+                            root.set_status_text(message);
+                            cx.notify();
+                            return;
+                        }
+                        let Some(renewals) = Self::take_renewal(root.login_renewals) else {
+                            log_event(
+                                LogLevel::Warn,
+                                LogTopic::App,
+                                "login_qr_renew_blocked",
+                                &[("reason", "renewals")],
+                            );
+                            let message = language
+                                .text("二维码多次过期，请重新获取二维码")
+                                .to_string();
+                            root.login = LoginState::Failed(message.clone());
+                            root.set_status_text(message);
+                            cx.notify();
+                            return;
+                        };
+                        root.login_renewals = renewals;
+                        // 只有真的往下建码才记这条：它是「过期分支走没走」的验收证据，
+                        // 记在判断之前就等于把作废的码、关掉的弹层也算进来。
+                        log_event(LogLevel::Warn, LogTopic::App, "login_qr_expired", &[]);
+                        root.login_refreshed_at = Some(now);
                         root.set_status_text(
                             language.text("二维码已过期，正在自动换新码…").to_string(),
                         );
@@ -1530,6 +1644,44 @@ impl Root {
                     return;
                 }
             }
+            // 80 轮跑完还没有结果：落到失败态，别把弹层停在一屏不再刷新的旧内容上（#353）。
+            // 弹层已经关掉就不写这条——用户看不见，写了只是脏数据。
+            let _ = this.update(cx, |root, cx| {
+                if root.login_epoch != login_epoch || !root.login_modal_visible() {
+                    return;
+                }
+                let message = language
+                    .text("二维码登录超时，请重新获取二维码")
+                    .to_string();
+                root.login = LoginState::Failed(message.clone());
+                root.set_status_text(message);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// 二维码倒计时的 1 秒重绘。
+    ///
+    /// 剩余时间是渲染那一刻按钟表现算的，而界面只在被 `cx.notify()` 之后才重画；
+    /// 等待扫码这条路上唯一的周期重绘来自 6 秒一次的轮询，秒数于是 6 秒才跳一格（#353）。
+    /// 这里补一个只重绘、不查网络的计时器：触发后放下标记，下一次渲染再挂上；
+    /// 离开等待态或关掉弹层后没人再挂，它自己就停了。
+    pub(crate) fn schedule_login_tick(&mut self, cx: &mut Context<Self>) {
+        if self.login_tick_armed {
+            return;
+        }
+        self.login_tick_armed = true;
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(std::time::Duration::from_secs(1))
+                .await;
+            let _ = this.update(cx, |root, cx| {
+                root.login_tick_armed = false;
+                root.login_tick_probe.tick();
+                root.login_tick_probe.app_entry();
+                cx.notify();
+            });
         })
         .detach();
     }
@@ -6397,6 +6549,106 @@ mod view_takeover_tests {
                 "activate_recommended_queue 里 queue.replace 必须在确认之后"
             );
         }
+    }
+
+    /// 旧轮询任务靠代际作废：忘了发新代际、或者漏了回写前的校验，守卫等于没有（#353）。
+    ///
+    /// 这些都在异步回调里，没有真机跑不出来；退一步守住"结构性"的那几行。
+    #[test]
+    fn start_login_retires_the_previous_poll_task() {
+        let body = body_of(include_str!("app_actions.rs"), "fn start_login");
+        assert!(
+            body.contains("self.login_epoch = self.login_epoch.wrapping_add(1);"),
+            "每次发起登录都要换代"
+        );
+        assert!(
+            body.contains("!root.login_modal_visible()"),
+            "关着弹层不该再自动换码，否则会背着用户一直建码"
+        );
+        assert!(
+            body.contains("LoginState::Failed(message.clone());"),
+            "轮次跑完要落到失败态，不能停在等待态"
+        );
+        // 判额度、自增是两个动作，只做前一个的话计数永远推不动，额度形同虚设（#353）。
+        assert!(
+            body.contains("let Some(renewals) = Self::take_renewal(root.login_renewals) else {"),
+            "过期换码要先领额度"
+        );
+        assert!(
+            body.contains("root.login_renewals = renewals;"),
+            "领到的额度要记回 Root，否则下一次还在原地"
+        );
+
+        // 守卫必须写在回写之前：写在后头等于没守，光看 contains 看不出来。
+        // 用 rfind 定位同一次回写，别拿固定字节窗口去切——源码里全是中文，切在多字节边界会 panic。
+        let assert_guarded = |needle: &str, why: &str| {
+            let at = body
+                .find(needle)
+                .unwrap_or_else(|| panic!("{why}：找不到 {needle}"));
+            let update_at = body[..at]
+                .rfind("this.update(cx")
+                .unwrap_or_else(|| panic!("{why}：{needle} 前面没有回写"));
+            assert!(
+                body[update_at..at].contains("root.login_epoch != login_epoch"),
+                "{why}：{needle} 那次回写没按代际校验"
+            );
+        };
+        assert_guarded("root.login = LoginState::Waiting {", "写 Waiting");
+        assert_guarded("root.settings.apply_login_cookie(&cookie)", "登录成功落库");
+
+        // 光守两处不够：`start_login` 里每处回写都手抄了一遍代际判断，漏掉第 N 处
+        // 就是旧码把结果写进新码。按 `this.update(cx` 切段，一段只放一次回写，
+        // 逐段要求守卫在位。别用固定字节数切：切短了冤枉、切长了会捞到下一段的守卫。
+        let mut checked = 0;
+        let mut cursor = 0;
+        while let Some(offset) = body[cursor..].find("this.update(cx") {
+            let at = cursor + offset;
+            let end = body[at + 1..]
+                .find("this.update(cx")
+                .map_or(body.len(), |next| at + 1 + next);
+            assert!(
+                body[at..end].contains("root.login_epoch != login_epoch"),
+                "start_login 第 {} 处回写没按代际校验",
+                checked + 1
+            );
+            checked += 1;
+            cursor = at + 1;
+        }
+        assert!(checked >= 8, "start_login 的回写点不该少于 8 处");
+    }
+
+    /// 换码额度是 3 张：前 3 次拿得走，第 4 次起返回 `None`。
+    ///
+    /// 上限写死 3：改常数这条会红。
+    #[test]
+    fn login_renewal_budget_runs_out_at_the_cap() {
+        use super::Root;
+        assert_eq!(
+            Root::take_renewal(0),
+            Some(1),
+            "第一张要放行，并记下用过一张"
+        );
+        assert_eq!(Root::take_renewal(1), Some(2), "第二张要放行");
+        assert_eq!(Root::take_renewal(2), Some(3), "第三张要放行");
+        assert_eq!(Root::take_renewal(3), None, "第 4 张要收手");
+        assert_eq!(Root::take_renewal(4), None, "越过上限只会更该收手");
+    }
+
+    /// 用户主动重开要把额度和刹车一起清零，否则新弹层还卡在上一轮的账上（#353）。
+    #[test]
+    fn restart_login_resets_budget_before_starting() {
+        let body = body_of(include_str!("app_actions.rs"), "fn restart_login");
+        let start_at = body
+            .find("self.start_login(cx);")
+            .expect("重开登录最终要发起登录");
+        let renew_at = body
+            .find("self.login_renewals = 0;")
+            .expect("重开登录要清零换码额度");
+        assert!(renew_at < start_at, "额度必须在新一轮开始之前清零");
+        let brake_at = body
+            .find("self.login_refreshed_at = None;")
+            .expect("重开登录要清掉上一次的换码时间");
+        assert!(brake_at < start_at, "刹车必须在新一轮开始之前清掉");
     }
 
     /// 听歌模式接管加载态时，在飞的推荐装载必须一起作废。
