@@ -8,7 +8,7 @@ use crate::ui::middle_drag::DragTarget;
 use crate::ui::theme::{self, ThemeKind};
 use futures_lite::StreamExt;
 use gpui::prelude::*;
-use gpui::{Context, Window};
+use gpui::Context;
 use sodam_core::audio::PlaybackSnapshot;
 use sodam_core::cache_check::{Blockers, MaintenanceAsk, MaintenanceDecision, MaintenanceTrigger};
 use sodam_core::config::EnvCookieFill;
@@ -175,6 +175,37 @@ struct RecommendationLoadTicket {
     switch_seq: u64,
 }
 
+/// 测速与后台计时器赛跑（PR #348 二轮审查）：ureq 的超时管不住 DNS 解析
+/// （解析发生在超时生效之前），慢解析会拖住「测速中…」的行乃至整条顺序
+/// 「全部测速」队列。测速任务与 `MEASURE_TIMEOUT` 计时器赛跑，计时器先到
+/// 就记超时失败并继续；被卡住的后台线程直到解析返回才结束，结果弃掉
+/// （只能放弃 UI 等待，阻塞解析本身需要自定义 resolver，超出本次改动）。
+async fn measure_with_ui_timeout<F>(cx: &mut gpui::AsyncApp, probe: F) -> Result<u128, String>
+where
+    F: FnOnce() -> Result<u128, String> + Send + 'static,
+{
+    let probe_task = cx.background_executor().spawn(async move { probe() });
+    let timeout_task = cx
+        .background_executor()
+        .timer(sodam_core::signers::MEASURE_TIMEOUT);
+    // 手写竞速（crate 里的 futures-lite 是 Linux 目标专属依赖）：先探测速，
+    // 再探计时器，两边都没好就 Pending；先完成的一方胜出。
+    let mut probe_task = std::pin::pin!(probe_task);
+    let mut timeout_task = std::pin::pin!(timeout_task);
+    use std::future::Future as _;
+    std::future::poll_fn(|task_cx| {
+        use std::task::Poll;
+        if let Poll::Ready(result) = probe_task.as_mut().poll(task_cx) {
+            return Poll::Ready(result);
+        }
+        if let Poll::Ready(()) = timeout_task.as_mut().poll(task_cx) {
+            return Poll::Ready(Err("测速超时：DNS 解析或网络长时间无响应".to_string()));
+        }
+        Poll::Pending
+    })
+    .await
+}
+
 impl Root {
     /// 只收自己那一次切换态，并回答「这次装载还在台上吗」。
     ///
@@ -299,8 +330,313 @@ impl Root {
         .detach();
     }
 
-    pub(crate) fn search_input_focused(&self, window: &Window) -> bool {
-        self.search_focus.is_focused(window)
+    // -------------------------------------------------------------------
+    // 签名服务面板（#321）：列表维护、测延时与切换。
+    // 红线：token 只写本地配置文件；状态行、日志、错误提示里一律不出现。
+    // -------------------------------------------------------------------
+
+    /// 一次签名动作的收尾（PR #348 四审：并入 main 的 settings_writer 队列）。
+    ///
+    /// 旧的三轮/四审保存队列（signer_save_tail / signer_save_seq /
+    /// save_signer_fields / 回滚快照）全部删掉，改由 `settings_writer` 统一负责：
+    /// * 只有最新意图落盘：队列同批只留最后一份快照，后到盖先到；快照都在
+    ///   界面线程按操作顺序拍，乱序写盘不可能发生；
+    /// * 登出后不写回 Cookie：队列写快照时 Cookie 一律取盘上那份（#259），
+    ///   登出摘 Cookie 的回执还排在所有已到达的快照之后（#197）；
+    /// * 退出刷尾：`flush()` 会等到包括签名改动在内的所有排队写入落盘。
+    ///
+    /// 因此这里只做两件事：签名输入变了就重建会话并同步上报器；然后把内存
+    /// 设置排进队列。`before` 是动作前的镜像（地址, token），用来判断会话
+    /// 要不要重建（只加/删非激活服务时不用）。
+    fn finish_signer_action(&mut self, before: (&str, &str), cx: &mut Context<Self>) {
+        let changed =
+            self.settings.signer_url != before.0 || self.settings.signer_token != before.1;
+        if changed {
+            match self.session.as_mut() {
+                Some(session) => session.adopt(&self.settings),
+                None => self.session = Some(Session::new(&self.settings)),
+            }
+            // PlayReporter 持有自己的设置副本、上报时用它重建会话：换服务后
+            // 不同步，上报会继续指向旧服务。
+            self.play_reporter.apply_settings(self.settings.clone());
+        }
+        self.settings_writer.schedule(&self.settings);
+        cx.notify();
+    }
+
+    /// 切换激活签名服务（#321）：改下标 → 归一化（镜像同步）→ 后台落盘 →
+    /// 重建会话。切换不强制重登，只在状态行提示一句。点击时按地址解析
+    /// （PR #348 二轮审查）：不捕获渲染时下标，外部重载后不会点错服务。
+    pub fn set_active_signer(&mut self, url: String, cx: &mut Context<Self>) {
+        let Some(index) = self
+            .settings
+            .signers
+            .iter()
+            .position(|service| service.url.trim() == url.trim())
+        else {
+            return;
+        };
+        // 已经是**运行时实际服务**（镜像字段）就不用切：env 覆盖生效时镜像
+        // 可能指向别的服务，这时把保存行选回来是合法操作（PR #348 三轮审查）
+        // ——选中即撤销 env 覆盖，env 凭据只在内存、落盘前会被归一化剥掉。
+        if url.trim() == self.settings.signer_url.trim() {
+            return;
+        }
+        let before = (
+            self.settings.signer_url.clone(),
+            self.settings.signer_token.clone(),
+        );
+        self.settings.active_signer = index;
+        // 面板里的显式选择是最高优先级（PR #348 三轮审查）：撤销 env 覆盖
+        // 的资格标记与 token 绑定地址（四审 L189），之后的启动/热重载不再拿
+        // 环境变量覆盖镜像。切换不强制重登，只在状态行提示一句。
+        self.settings.clear_signer_env_selection();
+        self.settings.normalize_signers();
+        self.finish_signer_action((&before.0, &before.1), cx);
+        self.set_status_text(self.tr("签名服务已切换，若播放异常请检查登录状态与设备指纹"));
+        cx.notify();
+    }
+
+    /// 删除一条签名服务（#321）。内置公共项不可删除。删除会移动下标，
+    /// 先按规则调整激活下标再归一化（PR #348 审查意见）：删激活项之前的项
+    /// 减一、删的就是激活项回 0、删激活项之后的项保持——否则归一化按移动后
+    /// 的下标会把别的服务当成激活项。按地址解析（见 `set_active_signer`）。
+    pub fn remove_signer(&mut self, url: String, cx: &mut Context<Self>) {
+        let Some(index) = self
+            .settings
+            .signers
+            .iter()
+            .position(|service| service.url.trim() == url.trim())
+        else {
+            return;
+        };
+        let Some(service) = self.settings.signers.get(index) else {
+            return;
+        };
+        if sodam_core::Settings::is_builtin_signer(&service.url) {
+            return;
+        }
+        let removed_name = sodam_core::signers::signer_display_name(&service.url);
+        let removed_url = service.url.trim().to_string();
+        // 编辑前的运行时镜像：归一化不能替用户换掉正在用的服务（四审 L335）。
+        let effective = (
+            self.settings.signer_url.clone(),
+            self.settings.signer_token.clone(),
+        );
+        // 删除 + 下标重映射收口在 core 纯函数里（PR #348 三轮审查）：规则
+        // 单点维护、场景矩阵有单测，归一化按地址重定位激活项。
+        let (signers, active) = sodam_core::signers::remove_signer_entry(
+            self.settings.signers.clone(),
+            self.settings.active_signer,
+            index,
+        );
+        self.settings.signers = signers;
+        self.settings.active_signer = active;
+        self.settings
+            .normalize_signers_after_edit((&effective.0, &effective.1), Some(removed_url.as_str()));
+        self.finish_signer_action((&effective.0, &effective.1), cx);
+        self.set_status("已删除签名服务 {}", &[removed_name]);
+        cx.notify();
+    }
+
+    /// 添加（或为同址服务补填）token（#321）。地址经共享校验（https 任意主机、
+    /// http 仅环回，与 `HttpSignature::sign` 的拒绝语义一致）；校验与保存失败的
+    /// 情况都不清表单（PR #348 二轮审查），成功后才清。
+    pub fn add_signer(
+        &mut self,
+        url: String,
+        token: String,
+        form_seq: u64,
+        cx: &mut Context<Self>,
+    ) {
+        let url = url.trim().to_string();
+        let token = token.trim().to_string();
+        if let Err(key) = sodam_core::signers::validate_signer_url(&url) {
+            self.set_status_text(self.tr(key));
+            cx.notify();
+            return;
+        }
+        let name = sodam_core::signers::signer_display_name(&url);
+        // 编辑前的运行时镜像：加一条服务不该把 env 选中的生效服务换掉（四审 L335）。
+        let effective = (
+            self.settings.signer_url.clone(),
+            self.settings.signer_token.clone(),
+        );
+        // 改的正是**正在用的那台**（含 env 接管时）：显式凭据修改，env 覆盖
+        // 到此为止（四审 L1218）。在移动 `url` 之前判定。
+        let edits_effective = effective.0.trim() == url;
+        // 同址只更新 token，但**空白 token 绝不静默覆盖已保存的 token**（PR #348
+        // 五轮 L2210）：正在生效的服务若需鉴权，清空等于当场掉凭据。同址 + 空
+        // token 直接拒绝，让用户显式填写新 token；新地址的 token 仍可为空。
+        let existed = match sodam_core::signers::upsert_signer_entry(
+            &mut self.settings.signers,
+            &url,
+            &token,
+        ) {
+            Ok(sodam_core::signers::UpsertOutcome::Updated) => true,
+            Ok(sodam_core::signers::UpsertOutcome::Appended) => false,
+            Err(key) => {
+                self.set_status_text(self.tr(key));
+                cx.notify();
+                return;
+            }
+        };
+        // 改的正是**正在用的那台**（含 env 接管时）：这是显式的凭据修改，env
+        // 覆盖到此为止（四审 L1218）——否则新 token 永远不生效，用户以为改了
+        // 却没换成。其余情况照旧保留 env 覆盖（四审 L335）。
+        if edits_effective && !token.is_empty() {
+            // env 生效但不在列表、或改的正是运行中的那台：先把激活项指到这条，
+            // 再撤销 env 资格并归一化——否则归一化按旧激活下标切回旧服务，新
+            // token 不生效（PR #348 五轮 L491）。
+            if let Some(index) = self
+                .settings
+                .signers
+                .iter()
+                .position(|service| service.url.trim() == url)
+            {
+                self.settings.active_signer = index;
+            }
+            self.settings.clear_signer_env_selection();
+            self.settings.normalize_signers();
+        } else {
+            self.settings
+                .normalize_signers_after_edit((&effective.0, &effective.1), None);
+        }
+        // 写队列没有逐笔回执（并入 settings_writer 后：失败走状态行、下次保存
+        // 自动重试），表单在校验通过且已进内存后就清，只清**自己这代提交**
+        // 的草稿：A 提交后用户已开始输 B 时不清掉 B 的输入。
+        if self.signer_form_seq == form_seq {
+            self.signer_url_field.clear();
+            self.signer_token_field.clear();
+        }
+        self.finish_signer_action((&effective.0, &effective.1), cx);
+        if existed {
+            self.set_status("已更新签名服务 {}", &[name]);
+        } else {
+            self.set_status("已添加签名服务 {}", &[name]);
+        }
+        cx.notify();
+    }
+
+    /// 「添加服务」表单提交（Enter 或「添加」按钮，#321）：校验失败保留输入
+    /// 让用户改；清空表单推迟到保存成功（见 `add_signer`）。
+    pub(crate) fn submit_signer_form(&mut self, cx: &mut Context<Self>) {
+        let url = self.signer_url_field.text().trim().to_string();
+        let token = self.signer_token_field.text().trim().to_string();
+        if let Err(key) = sodam_core::signers::validate_signer_url(&url) {
+            self.set_status_text(self.tr(key));
+            cx.notify();
+            return;
+        }
+        // 提交即占一代：保存成功回调清表单前先核对代际，避免清掉用户
+        // 在等待期间开始输入的新草稿（PR #348 三轮审查）。
+        self.signer_form_seq = self.signer_form_seq.wrapping_add(1);
+        let form_seq = self.signer_form_seq;
+        self.add_signer(url, token, form_seq, cx);
+    }
+
+    /// 「全部测速」（#321）：手动触发，按列表顺序逐个测，服务之间留 300ms 间隔，
+    /// 避免并发轰炸别人的服务。每个服务各自走 `signer_latency` 的在测去重
+    /// （在测中不重复发起），失败的行标「失败」但不中断其余服务；
+    /// 全部结束后解除进行中，期间再次点击直接忽略。
+    ///
+    /// UI 等待有独立的 MEASURE_TIMEOUT 上限（PR #348 二轮审查）：ureq 的超时
+    /// 管不住 DNS 解析，慢解析会拖住整条顺序队列——每条测速与后台计时器
+    /// 赛跑，计时器先到就记失败并继续；被卡住的后台线程直到解析返回才结束，
+    /// 结果弃掉。
+    pub fn measure_all_signers(&mut self, cx: &mut Context<Self>) {
+        if self.signer_bulk_testing {
+            return;
+        }
+        let urls: Vec<String> = self
+            .settings
+            .signers
+            .iter()
+            .map(|service| service.url.trim().to_string())
+            .collect();
+        if urls.is_empty() {
+            return;
+        }
+        self.signer_bulk_testing = true;
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            for url in urls {
+                // 该服务的行先进入「测速中…」，测完一拍回写；已在测的跳过。
+                let skip = this
+                    .update(cx, |root, cx| {
+                        let in_flight = matches!(root.signer_latency.get(&url), Some(None));
+                        if !in_flight {
+                            root.signer_latency.insert(url.clone(), None);
+                            cx.notify();
+                        }
+                        in_flight
+                    })
+                    .unwrap_or(true);
+                if skip {
+                    continue;
+                }
+                let latency_url = url.clone();
+                let result = measure_with_ui_timeout(cx, move || {
+                    sodam_core::signers::measure_signer_latency(&latency_url)
+                })
+                .await;
+                let result = result.map(|ms| ms as u64);
+                let _ = this.update(cx, |root, cx| {
+                    root.signer_latency.insert(url.clone(), Some(result));
+                    cx.notify();
+                });
+                // 服务之间留一拍间隔：测的是别人的公共服务，别按着打。
+                cx.background_executor()
+                    .timer(std::time::Duration::from_millis(300))
+                    .await;
+            }
+            let _ = this.update(cx, |root, cx| {
+                root.signer_bulk_testing = false;
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// 测一条签名服务的延时（#321）：手动触发，同一地址在测中不重复发起，
+    /// 不自动轮询、不并发轰炸。结果缓存在会话内（`signer_latency`），不落盘。
+    /// UI 等待与后台计时器赛跑（见 `measure_all_signers` 注释）。
+    pub fn measure_signer_latency(&mut self, url: String, cx: &mut Context<Self>) {
+        let url = url.trim().to_string();
+        if url.is_empty() || matches!(self.signer_latency.get(&url), Some(None)) {
+            return;
+        }
+        self.signer_latency.insert(url.clone(), None);
+        cx.notify();
+        let latency_url = url.clone();
+        cx.spawn(async move |this, cx| {
+            let result = measure_with_ui_timeout(cx, move || {
+                sodam_core::signers::measure_signer_latency(&latency_url)
+            })
+            .await;
+            let result = result.map(|ms| ms as u64);
+            let _ = this.update(cx, |root, cx| {
+                root.signer_latency.insert(url.clone(), Some(result));
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// 一键恢复内置公共签名服务（#321）：两台内置项（默认服务、社区公共服务）
+    /// 都重置为出厂地址与内置 token；不改变激活项，除非内置项本来不在场
+    /// （归一化会补回）。
+    pub fn restore_builtin_signer(&mut self, cx: &mut Context<Self>) {
+        let before = (
+            self.settings.signer_url.clone(),
+            self.settings.signer_token.clone(),
+        );
+        // 恢复内置（PR #348 五轮 L652）：core 方法先用改前状态判定 env override，
+        // 避免把本动作刚替换掉的旧镜像 token 当成 override 还原回去。
+        self.settings.restore_builtin_signers();
+        self.finish_signer_action((&before.0, &before.1), cx);
+        self.set_status_text(self.tr("已恢复内置签名服务"));
+        cx.notify();
     }
 
     /// 预取队列接下来几首到本地缓存（只落盘，不动界面状态）。
@@ -326,6 +662,12 @@ impl Root {
         // 这次请求属于哪一份登录凭据：回来时若已经换过（重新登录 / 退出），
         // 失败结论属于旧身份，不能用来挂起刚恢复的管线。
         let auth_epoch = self.auth_epoch;
+        // 这一轮预取用的是哪台签名服务（四审 diff 外 Major）：旧服务回来的失败
+        // 不能挂起刚恢复的管线，也不能把签名错误挂到界面上。
+        let request_signer = (
+            self.settings.signer_url.clone(),
+            self.settings.signer_token.clone(),
+        );
         let ahead = prefetch_ahead_count();
         let max_inflight = prefetch_concurrency().max(1);
         let account_is_vip = self.account.as_ref().map(|a| a.vip);
@@ -411,6 +753,8 @@ impl Root {
             }
             self.prefetch_inflight.insert(next.id.clone());
             let settings = self.settings.clone();
+            // 每首各带一份发起时的签名身份（下面的闭包按值捕获）。
+            let request_signer = request_signer.clone();
             let track = next.clone();
             let work_track = track.clone();
             let result = cx.background_spawn(async move {
@@ -451,7 +795,10 @@ impl Root {
                         Err(failure) => {
                             // 这次请求跨过一次登录变更：结论属于旧身份，既不挂起
                             // 已经恢复的管线，也不写回已作废的不可播集合。
-                            if root.auth_epoch != auth_epoch {
+                            if root.auth_epoch != auth_epoch
+                                || root.settings.signer_url != request_signer.0
+                                || root.settings.signer_token != request_signer.1
+                            {
                                 if log {
                                     log_event(
                                         LogLevel::Debug,
@@ -1865,6 +2212,11 @@ impl Root {
                 let _ = this.update(cx, |root, cx| {
                     // 和缩略图一样在回调里复核文件在不在：清缓存的清表也是
                     // 同一线程的 update，后清表会把这次抢先写进去的死路径一起扫掉。
+                    // 重新下好的路径先清失败缓存（PR #348 二轮/三轮审查）。
+                    if let Some(path) = path.as_ref() {
+                        crate::ui::cover_cache::CoverImageCache::entity(cx)
+                            .update(cx, |cache, cx| cache.invalidate_failed(path, cx));
+                    }
                     let outcome = settle_original_cover(path, |file| file.exists());
                     let retryable =
                         matches!(outcome, CoverOutcome::Vanished | CoverOutcome::Failed);
@@ -2374,6 +2726,9 @@ impl Root {
         let account_is_vip = self.account.as_ref().map(|a| a.vip);
         // 这次装载属于哪一份登录身份：回来时若已经换过，结论不成立。
         let auth_epoch = self.auth_epoch;
+        // 这次装载用的是哪台签名服务（四审 diff 外 Major）：旧服务回来的失败
+        // 不能挂预取、不能替用户换歌、也不该把签名错误留在界面上。
+        let request_signer = (settings.signer_url.clone(), settings.signer_token.clone());
         let work_track = track.clone();
         let work = cx.background_spawn(async move {
             Session::new(settings).download_to_cache(&work_track, account_is_vip)
@@ -2402,6 +2757,13 @@ impl Root {
                 if let Err(err) = result {
                     let context = load_failure_context(err.stage, root.language);
                     root.log_failure(&context, &err);
+                    // 旧签名服务出发的失败（四审 diff 外 Major）：用户已经换走，
+                    // 不挂预取、不记不可播、不替用户跳歌，提示交给切换流程。
+                    if root.settings.signer_url != request_signer.0
+                        || root.settings.signer_token != request_signer.1
+                    {
+                        return;
+                    }
                     // 全局故障同样挂起预取：这条路先看见了故障，预取没理由继续重打。
                     root.suspend_prefetch(&err);
                     // 换不换歌只看失败的结论是关于这一首还是关于整个账号 / 环境，
@@ -3191,6 +3553,9 @@ impl Root {
         if self.logout_in_flight || self.quit_gate.is_saving() {
             return;
         }
+        // 登出不再需要单独作废「签名保存队列」：所有保存已并入 settings_writer，
+        // 登出摘 Cookie 的回执排在已到达的快照之后，且排队快照写盘时 Cookie
+        // 一律取盘上那份（#259）——登出后再慢一拍落盘的旧快照也带不回旧身份。
         // 点登出时拍一份快照：盘上读不出来时拿它兜底（真正写盘时会摘掉 Cookie）。
         let logout_snapshot = self.settings.clone();
         // 结果回来时对一下 Cookie：期间登录成功、换了账号或被热重载清掉，
@@ -4165,7 +4530,14 @@ impl Root {
                     // 已经没了，按 Vanished 处理，让它退回可重排，而不是把空路径
                     // 发布出去。拿不到路径则记一次失败，两次之后才放弃。
                     let outcome = match path {
-                        Some(path) if path.exists() => CoverOutcome::Ready { path, color },
+                        Some(path) if path.exists() => {
+                            // 同一路径重新下好：清掉之前留下的失败缓存与 gpui
+                            // asset 条目（PR #348 二轮/三轮审查）——否则那次读
+                            // 错误会永久滞留，同一尺寸上再也拿不回来。
+                            crate::ui::cover_cache::CoverImageCache::entity(cx)
+                                .update(cx, |cache, cx| cache.invalidate_failed(&path, cx));
+                            CoverOutcome::Ready { path, color }
+                        }
                         Some(_) => CoverOutcome::Vanished,
                         None => CoverOutcome::Failed,
                     };
@@ -4901,6 +5273,11 @@ impl Root {
         let account_is_vip = self.account.as_ref().map(|a| a.vip);
         // 这次尝试属于哪一份登录身份：回来时若已经换过，结论不成立。
         let auth_epoch = self.auth_epoch;
+        // 这次尝试用的是哪台签名服务（PR #348 四审 L4460）：按**请求发起时的
+        // 签名身份**判定，而不是只看纪元——面板改完设置、保存回调还没推进纪元
+        // 的那段窗口里，失败其实来自新服务，按纪元会把它当过期结论丢掉，
+        // 用户看到「已切换签名服务，点播放重试」但其实什么都没换成。
+        let request_signer = (settings.signer_url.clone(), settings.signer_token.clone());
         let work_track = track.clone();
         // 单层预算：还要不要再来一次由**这次失败的分类**决定。
         // 之前是无条件 3 次线性退避，于是「这首已下架」「签名服务要求鉴权」这类
@@ -5020,6 +5397,19 @@ impl Root {
                         );
                         // 尝试跨过一次登录 / 账号身份变更：结论属于旧身份，别用它
                         // 落闸、挂预取、写不可播集合，也别替用户跳歌。
+                        // 旧签名服务出发的失败（PR #348 二/三/四审）：用户已经换走，
+                        // 这次失败不能落闸、挂预取、写签名错误。**不恢复 pending_track**
+                        // ——它已随失败清掉、也没有引擎装载在途，放回去会让 heartbeat
+                        // 清不掉、toggle_play 见到 pending_track 就空转。
+                        // 队列选中项保持不变，用户点播放即用新服务重新装载。
+                        let signer_stale = root.settings.signer_url != request_signer.0
+                            || root.settings.signer_token != request_signer.1;
+                        if identity_current && signer_stale {
+                            root.set_status_text(
+                                root.tr("已切换签名服务；点播放即可用新服务装载这首歌"),
+                            );
+                            return;
+                        }
                         root.handle_play_failure(
                             identity_current,
                             PlayIntent::Now,
@@ -5293,6 +5683,9 @@ impl Root {
             old.quality != incoming.quality || old.quality_source != incoming.quality_source;
         let session_changed = incoming.session_inputs_differ(&old);
         let cookie_changed = incoming.cookie != old.cookie;
+        // 签名服务在热重载里被换（PR #348 三轮审查，diff 外 Major）：在途装载
+        // 失败回来时按「请求发起时的签名身份」比对（四审 L4460），换过就只能
+        // 当过期结论丢掉——这里不需要额外的纪元计数。
         self.settings = incoming.clone();
 
         // 主题：与 `set_ui_theme*` 同一套应用逻辑（认不得的值回到跟随系统），不落盘。
