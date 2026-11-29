@@ -1,0 +1,15 @@
+# cargo-audit 配置。CI 入口见 .github/workflows/audit.yml；本地跑 `cargo audit` 也读这份。
+#
+# 忽略名单只放「想升但升不动」的条目，每条写清理由和解除条件。
+# 注意：当前最新发布 cargo-audit 0.23.0 还不支持配置里的 warn_unused_ignores
+# （主分支 0.24 才加，见 rustsec/rustsec@0435124），所以「忽略项失效」的提醒
+# 由 workflow 里的 Check stale audit ignores 一步代做，0.24 发布后换回原生开关。
+[advisories]
+ignore = [
+  # glib 0.18.5 unsound（VariantStrIter 的迭代器实现，RUSTSEC-2024-0429，0.20 起修复）。
+  # 链路：tray-icon 0.25 -> libappindicator 0.9 / muda 0.20 -> gtk 0.18 -> glib 0.18.5。
+  # gtk-rs 0.18 把 glib 钉在 0.18；要上 glib 0.20，得整条托盘 GTK 绑定先升到 gtk-rs 0.20，
+  # 上游目前没有对应版本。仓库不直接用 VariantStrIter。
+  # 等托盘栈升到 gtk-rs 0.20 后删掉这条。
+  "RUSTSEC-2024-0429",
+]
