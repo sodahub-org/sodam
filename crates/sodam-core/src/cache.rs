@@ -858,6 +858,94 @@ pub struct ClearReport {
     pub removed: usize,
     /// 这一轮有没有地方没读到（目录、条目或元数据）：读不全时，没看到的那几个文件清不掉。
     pub incomplete: bool,
+    /// 这一轮被拒绝、没动的目标数。具体原因见 `clear_subdir` 那几条 Warn 日志。
+    /// 界面要说出来，不能当成「清干净了」。
+    pub refused: usize,
+}
+
+/// 清空缓存根下的一个直接子目录（公开入口，给 [`crate::audio::clear_cache`] 用）。
+///
+/// 只认缓存根的直接子目录：按组件判，`..`、`.`、再往下一层都拒绝。目标本身还得是
+/// 真目录——`<缓存根>/audio` 若是指向别处的符号链接，跟进去的递归删除就成了删别人的树。
+///
+/// 目录不存在按「没东西可删」处理，不算拒绝；被拒的目标记进 [`ClearReport::refused`]，
+/// 界面据此告诉用户「这部分没清」。
+///
+/// 递归删除在私有的 `clear_in` 里；根下的 `contributors.svg` 走
+/// [`crate::contributors::remove_contributors_svg`]，不经这个入口。
+pub fn clear_subdir(dir: &Path) -> ClearReport {
+    let root = root_dir();
+    if !is_one_level_below(&root, dir) {
+        return refuse(dir, "cache_clear_refused_outside_root");
+    }
+    let meta = match std::fs::symlink_metadata(dir) {
+        // 目录还不存在（首次启动、没下过歌）：没有东西可删，不算拒绝。
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return ClearReport::default(),
+        Ok(meta) => meta,
+        // 读不出元数据：拒绝，但别记成「超出缓存根」——路径就在根下面，方向不一样。
+        Err(error) => return refuse_with_error(dir, "cache_clear_metadata_failed", &error),
+    };
+    // 解析到底再核前缀：软链、Windows 的目录 junction 都会在这里露出来——落在缓存根
+    // 之外的，`read_dir` 跟过去删的就是别人的树。
+    match std::fs::canonicalize(dir)
+        .and_then(|real| std::fs::canonicalize(&root).map(|root_real| real.starts_with(root_real)))
+    {
+        Ok(true) => {}
+        Ok(false) => return refuse(dir, "cache_clear_refused_outside_root"),
+        // 解析不出来（刚被删掉、权限不够）：不给它删的机会，也别报成「超出缓存根」。
+        Err(error) => return refuse_with_error(dir, "cache_clear_resolution_failed", &error),
+    }
+    // 解析之后确实在根里面，但不是目录（一个普通文件占着这个名字）。
+    if !meta.is_dir() {
+        return refuse(dir, "cache_clear_refused_not_directory");
+    }
+    clear_in(dir)
+}
+
+/// 拒绝清这个目录：记一条 Warn，报告里标成「跳过」。
+fn refuse(dir: &Path, event: &str) -> ClearReport {
+    log_event(
+        LogLevel::Warn,
+        LogTopic::App,
+        event,
+        &[("target", dir.display().to_string().as_str())],
+    );
+    refused_report()
+}
+
+/// 同上，额外带上失败原因（读不出来、解析不出来）。
+fn refuse_with_error(dir: &Path, event: &str, error: &std::io::Error) -> ClearReport {
+    log_event(
+        LogLevel::Warn,
+        LogTopic::App,
+        event,
+        &[
+            ("target", dir.display().to_string().as_str()),
+            ("error", error.to_string().as_str()),
+        ],
+    );
+    refused_report()
+}
+
+fn refused_report() -> ClearReport {
+    ClearReport {
+        refused: 1,
+        ..ClearReport::default()
+    }
+}
+
+/// `dir` 是不是正好 `root` 底下那一层普通目录。
+///
+/// 按路径组件比，不按字符串也不算 `parent()`：`Path::new("<root>/..").parent()` 是 `<root>`
+/// （`parent()` 只剥最后一段，不解释 `..`），拿它当校验就等于放行「清缓存根的上一层」。
+/// 这里要求 `root` 之后**恰好一个** `Normal` 组件：`<root>` 自己、`<root>/..`、`<root>/.`、
+/// `<root>/a/b` 全部拒绝。
+fn is_one_level_below(root: &Path, dir: &Path) -> bool {
+    let Ok(rest) = dir.strip_prefix(root) else {
+        return false;
+    };
+    let mut parts = rest.components();
+    matches!(parts.next(), Some(std::path::Component::Normal(_))) && parts.next().is_none()
 }
 
 /// 递归清理缓存，保留正在使用的音频和近期临时文件。
@@ -868,7 +956,10 @@ pub struct ClearReport {
 ///
 /// 清空不靠扫描结果决定「删不删」（看到就照常清），但要把这一轮读没读全交回去，
 /// 好在提示里说清有没有留下没清到的文件。
-pub fn clear_in(root: &Path) -> ClearReport {
+///
+/// 不对外：清空入口只有 [`clear_subdir`]，它先核缓存根。本函数自己不看路径，
+/// 谁拿到都能删任意目录，所以留成 `pub(crate)` 的测试接缝。
+pub(crate) fn clear_in(root: &Path) -> ClearReport {
     clear_with(root, list_dir)
 }
 
@@ -886,6 +977,7 @@ where
     ClearReport {
         removed,
         incomplete: scan.incomplete,
+        refused: 0,
     }
 }
 
@@ -2411,6 +2503,61 @@ mod tests {
             .set_modified(SystemTime::now() - Duration::from_secs(age_seconds))
             .unwrap();
         path
+    }
+
+    /// 清空只认缓存根的直接子目录：别处的目录、缓存根本身都不许删。
+    #[test]
+    fn clearing_cache_refuses_a_target_outside_the_cache_root() {
+        let _lock = crate::env_test_lock();
+        // 缓存根故意放在临时目录里再下一层：下面「缓存根的上一层」那条断言
+        // 只碰到我们自己的目录，不会去动系统临时目录里别人的东西。
+        let outer = tempfile::tempdir().unwrap();
+        let root = outer.path().join("cache");
+        std::fs::create_dir_all(&root).unwrap();
+        let _guard = crate::EnvGuard::set(CACHE_DIR_ENV_KEY, root.as_os_str());
+
+        // 缓存根自己的子目录：照清，不算拒绝。
+        let inside = file(&root, "audio/song.m4a", 0);
+        let cleared = clear_subdir(&root.join("audio"));
+        assert_eq!(cleared.removed, 1);
+        assert_eq!(cleared.refused, 0);
+        assert!(!inside.exists());
+
+        // 缓存根之外（另一处目录）：一个文件都不删，报告里记成「被拒」。
+        let outside = tempfile::tempdir().unwrap();
+        let keep = file(outside.path(), "song.m4a", 0);
+        assert_eq!(clear_subdir(outside.path()).refused, 1);
+        assert_eq!(clear_subdir(outside.path()).removed, 0);
+        assert!(keep.exists(), "缓存根之外的文件不许被当成缓存删掉");
+
+        // 缓存根本身也不行：清空只往下走一层，不整根铲。
+        let top = file(&root, "song.m4a", 0);
+        assert_eq!(clear_subdir(&root).refused, 1);
+        assert!(top.exists(), "清空缓存不许把缓存根自己清掉");
+
+        // `<缓存根>/..` 也不行：`Path::parent()` 只剥最后一段、不解释 `..`，
+        // 按它校验等于放行「清缓存根的上一层」。这里真跑一遍确认被挡住。
+        let sibling = file(outer.path(), "keep.m4a", 0);
+        assert_eq!(clear_subdir(&root.join("..")).refused, 1);
+        assert!(sibling.exists(), "缓存根的上一层不许被清掉");
+    }
+
+    /// 目标本身是符号链接时也不清：`read_dir` 会跟进去，删的是它指向的地方。
+    #[cfg(unix)]
+    #[test]
+    fn clearing_cache_refuses_a_symlinked_target() {
+        let _lock = crate::env_test_lock();
+        let root = tempfile::tempdir().unwrap();
+        let _guard = crate::EnvGuard::set(CACHE_DIR_ENV_KEY, root.path().as_os_str());
+
+        let outside = tempfile::tempdir().unwrap();
+        let keep = file(outside.path(), "keep.m4a", 0);
+        std::os::unix::fs::symlink(outside.path(), root.path().join("audio")).unwrap();
+
+        let refused = clear_subdir(&root.path().join("audio"));
+        assert_eq!(refused.removed, 0);
+        assert_eq!(refused.refused, 1, "被拒要说出来，不能当成「清干净了」");
+        assert!(keep.exists(), "不许顺着符号链接删到别的树");
     }
 
     #[test]

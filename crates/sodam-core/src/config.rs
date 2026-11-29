@@ -150,6 +150,12 @@ pub struct Settings {
     /// 配到别的服务上。显式选择服务时清空。
     #[serde(default)]
     pub signer_env_url: String,
+    /// 这枚 Cookie 是 `SODA_COOKIE` 补进来的：落盘前会被清掉，不写进配置文件。
+    ///
+    /// 仅运行期标记，不落盘（`serde(skip)`）。扫码登录写入真 Cookie 时由
+    /// [`Self::apply_login_cookie_to`] 清掉，那枚该存。
+    #[serde(skip)]
+    pub cookie_from_env: bool,
     /// 登录 Cookie（扫码登录成功后写入）。
     pub cookie: String,
     /// 设备指纹：必须与签名器一致（签名器 `/config` 可查）。
@@ -785,7 +791,10 @@ pub struct StartupWriteBack {
 }
 
 impl StartupWriteBack {
-    /// 首启时把补过环境变量的内存设置作为落盘内容：旧行为首启保存的就是合并后的这份。
+    /// 首启时把合并过环境变量的这份内存设置登记为落盘内容。
+    ///
+    /// 里面带着 env 来源的 Cookie 与签名 token——落盘前 [`Settings::persisted_snapshot`]
+    /// 会把它们剥掉，写进文件的只有设备身份、音量这些该留的字段。
     pub fn adopt_settings(&mut self, settings: Settings) {
         self.settings = settings;
     }
@@ -820,7 +829,13 @@ impl StartupWriteBack {
             }
         }
         if self.save_main {
-            if let Err(err) = self.settings.save_to_locked(&self.path) {
+            // 取快照，不写内存那份：首启这里登记的正是合并过环境变量的设置，
+            // 直接写会把 `SODA_COOKIE` 的 Cookie 落进配置文件。
+            if let Err(err) = self
+                .settings
+                .persisted_snapshot()
+                .save_to_locked(&self.path)
+            {
                 first_error.get_or_insert_with(|| format!("回存配置失败：{err}"));
             }
         }
@@ -938,6 +953,7 @@ impl Default for Settings {
             signer_env_url: String::new(),
             signer_env_selected: false,
             signer_env_destination_unknown: false,
+            cookie_from_env: false,
             cookie: String::new(),
             device_id: String::new(),
             iid: String::new(),
@@ -1252,9 +1268,15 @@ impl Settings {
         snapshot.save_to_locked(path)
     }
 
-    /// 落盘用的快照：归一化后的副本。内存里的 env 覆盖（镜像字段）不进盘。
+    /// 落盘用的副本：环境变量来的凭据在这里剥掉，六条写盘入口都从这里取内容。
+    ///
+    /// - `SODA_COOKIE` 补进来的 Cookie 置空；
+    /// - 签名镜像同步回激活条目，env 覆盖因此回到文件里保存的那份 token。
     fn persisted_snapshot(&self) -> Settings {
         let mut snapshot = self.clone();
+        if snapshot.cookie_from_env {
+            snapshot.cookie.clear();
+        }
         snapshot.normalize_signers();
         snapshot
     }
@@ -1330,8 +1352,9 @@ impl Settings {
                 return Ok(false);
             }
             // 用盘上最新配置写回，只摘 Cookie：保存期间改过的主题、音量等不会被旧快照盖掉。
+            // 同样取快照：主文件写入只有这一个口径。
             current.cookie.clear();
-            current.save_to_locked(path)?;
+            current.persisted_snapshot().save_to_locked(path)?;
             // 备份写入在 `save_to_locked` 里是尽力而为：没刷成的话，这里把带 Cookie 的旧备份清掉。
             Self::drop_stale_backup_cookie(path);
             Ok(true)
@@ -1341,7 +1364,8 @@ impl Settings {
         }
         let mut fallback = self.clone();
         fallback.cookie.clear();
-        fallback.save_to_locked(path)?;
+        // 兜底也是主文件写入，同样取快照。
+        fallback.persisted_snapshot().save_to_locked(path)?;
         Self::drop_stale_backup_cookie(path);
         Ok(true)
     }
@@ -1411,7 +1435,14 @@ impl Settings {
         Some(std::time::Duration::from_millis(ms))
     }
 
-    pub(crate) fn save_to_locked(&self, path: &Path) -> anyhow::Result<()> {
+    /// 真正写主文件的那个函数：**不做任何归一化**，进来什么写什么。
+    ///
+    /// 收成私有只是把范围关在 `config` 模块里：别的模块想写配置，只能走
+    /// [`Self::save_to`]、[`Self::save_queued_to`]、[`Self::save_signed_out_to`]、
+    /// [`Self::apply_login_cookie_to`]、启动回存和 [`write_settings_backup`]，
+    /// 这几条都先取 [`Self::persisted_snapshot`]。同模块内新写的函数仍然可以直接调它，
+    /// 所以往这里传的必须是快照，不是内存里那份。
+    fn save_to_locked(&self, path: &Path) -> anyhow::Result<()> {
         let parent = path
             .parent()
             .filter(|path| !path.as_os_str().is_empty())
@@ -2093,8 +2124,12 @@ impl Settings {
     /// 重启后仍按环境变量启动，启动期契约不变。
     pub(crate) fn fill_empty_from_env(mut self, cookie_fill: EnvCookieFill) -> Self {
         self.fill_login_device_from_env();
-        if cookie_fill == EnvCookieFill::Allow {
-            Self::fill_slot_from_env(&mut self.cookie, ENV_COOKIE_KEY);
+        if cookie_fill == EnvCookieFill::Allow
+            && Self::fill_slot_from_env(&mut self.cookie, ENV_COOKIE_KEY)
+        {
+            // 这枚 Cookie 是环境变量补的：只在内存里当身份用，落盘前归一化会清掉
+            // 真登录写回时由 `apply_login_cookie_to` 摘掉标记。
+            self.cookie_from_env = true;
         }
         // 签名服务的环境变量补全单独走 [`Self::apply_signer_env`]：凭据只能
         // 流向环境变量指向的那个服务，且只在内存生效（见该函数注释）。
@@ -2120,14 +2155,18 @@ impl Settings {
     }
 
     /// 字段为空时用同名环境变量补上；文件里已有的值优先。
-    fn fill_slot_from_env(slot: &mut String, key: &str) {
+    ///
+    /// 返回是否真的补了（调用方据此区分「这枚值来自环境变量」和「本来就有」）。
+    fn fill_slot_from_env(slot: &mut String, key: &str) -> bool {
         if slot.trim().is_empty() {
             if let Ok(value) = std::env::var(key) {
                 if !value.trim().is_empty() {
                     *slot = value.trim().to_string();
+                    return true;
                 }
             }
         }
+        false
     }
 
     /// 启动期只补登录设备身份的两个环境变量，且必须跑在
@@ -2158,6 +2197,8 @@ impl Settings {
             signer_env_selected: _,
             signer_env_url: _,
             signer_env_destination_unknown: _,
+            // Cookie 是不是环境变量补的，只影响「能不能落盘」；会话拿到的还是那枚 Cookie。
+            cookie_from_env: _,
             device_id,
             iid,
             fp,
@@ -2217,6 +2258,9 @@ impl Settings {
     pub fn apply_login_cookie_to(&mut self, path: &Path, cookie: &str) -> anyhow::Result<()> {
         let mut next = self.clone();
         next.cookie = cookie.trim().to_string();
+        // 这枚是真登录来的，不是环境变量补的：摘掉标记，否则落盘前归一化会把它
+        // 当成 env 凭据清掉，用户下次开程序又得重新登录。
+        next.cookie_from_env = false;
         next.save_to(path).context("保存登录 Cookie 失败")?;
         *self = next;
         Ok(())
@@ -4458,6 +4502,7 @@ mod tests {
             signer_env_selected: _,
             signer_env_url: _,
             signer_env_destination_unknown: _,
+            cookie_from_env,
         } = &base;
 
         // 拿默认设置、只改一处；另外确认「这个字段改完设置真的变了」，
@@ -4530,6 +4575,9 @@ mod tests {
             }),
             changed("detailed_logs", |s| {
                 s.detailed_logs = !*detailed_logs;
+            }),
+            changed("cookie_from_env", |s| {
+                s.cookie_from_env = !*cookie_from_env;
             }),
         ];
 
@@ -4675,6 +4723,223 @@ mod tests {
         let reloaded = settings_on_disk(&path);
         assert_eq!(reloaded.cookie, "sessionid_ss=new");
         assert!((reloaded.volume - 0.25).abs() < f32::EPSILON);
+    }
+
+    /// 环境变量来的 Cookie 与签名密码（用例常量）。
+    const ENV_COOKIE_VALUE: &str = "sessionid_ss=from-env-file";
+    const ENV_SIGNER_TOKEN_VALUE: &str = "token-from-env-file";
+    /// 扫码登录真拿到的 Cookie：这个该存。
+    const LOGIN_COOKIE: &str = "sessionid_ss=real-login";
+
+    /// 一份「凭据全来自环境变量」的设置：Cookie 由 `SODA_COOKIE` 补，签名 token 由
+    /// `QISHUI_SIGNER_TOKEN` 补。
+    ///
+    /// 先用一份旧扁平配置喂 `try_load_from`：只有这种文件才认 `QISHUI_SIGNER_TOKEN`
+    /// （见 [`Settings::apply_signer_env`] 的资格门禁），跟真机上的老配置一样。
+    fn settings_with_credentials_from_env(dir: &Path) -> Settings {
+        let sample = dir.join("config.sample.json");
+        std::fs::write(
+            &sample,
+            r#"{
+                "signer_url": "https://signer.example/sign",
+                "signer_token": "",
+                "device_id": "dev",
+                "iid": "iid",
+                "fp": "fp"
+            }"#,
+        )
+        .unwrap();
+        let settings = match Settings::try_load_from(&sample) {
+            LoadOutcome::Loaded { settings, .. } => settings,
+            other => panic!("样例配置应当能正常读出来，实际是 {other:?}"),
+        };
+        let mut settings = settings.fill_empty_from_env(EnvCookieFill::Allow);
+        settings.apply_signer_env();
+        assert_eq!(
+            settings.cookie, ENV_COOKIE_VALUE,
+            "前提：Cookie 确实是从环境变量补进来的"
+        );
+        assert!(
+            settings.cookie_from_env,
+            "前提：补进来的 Cookie 要带上「来自环境变量」的标记"
+        );
+        assert_eq!(
+            settings.signer_token, ENV_SIGNER_TOKEN_VALUE,
+            "前提：签名 token 确实是从环境变量补进来的"
+        );
+        settings
+    }
+
+    /// 存配置文件的六个入口：每个写一次临时文件，读回来断言三件事。
+    ///
+    /// 数的是「内容进配置文件」的路，不是函数个数：排队写、登出、首启回存、
+    /// 备份、登录写回各算一条，`save_to` 自己一条。
+    #[derive(Clone, Copy)]
+    enum SaveEntry {
+        SaveTo,
+        SaveQueued,
+        /// 登出：先往盘上放一份再摘 Cookie。
+        ///
+        /// 已登录那份走「盘上有身份」的主路（真去清 Cookie、重写主文件）；
+        /// 凭据来自环境变量那份的盘上本来就没 Cookie，走早退分支，只刷备份。
+        SignedOut,
+        StartupWriteBack,
+        SettingsBackup,
+        LoginCookie,
+    }
+
+    impl SaveEntry {
+        const ALL: [Self; 6] = [
+            Self::SaveTo,
+            Self::SaveQueued,
+            Self::SignedOut,
+            Self::StartupWriteBack,
+            Self::SettingsBackup,
+            Self::LoginCookie,
+        ];
+
+        fn label(self) -> &'static str {
+            match self {
+                Self::SaveTo => "save_to",
+                Self::SaveQueued => "save_queued_to",
+                Self::SignedOut => "save_signed_out_to",
+                Self::StartupWriteBack => "启动回存 persist",
+                Self::SettingsBackup => "write_settings_backup",
+                Self::LoginCookie => "apply_login_cookie_to",
+            }
+        }
+
+        /// 走这个入口写一次。
+        fn write(self, settings: &Settings, path: &Path) {
+            match self {
+                Self::SaveTo => settings.save_to(path).unwrap(),
+                Self::SaveQueued => settings.save_queued_to(path).unwrap(),
+                Self::SignedOut => {
+                    // 登出按「盘上那份」摘 Cookie，先让盘上有份配置。
+                    settings.save_to(path).unwrap();
+                    settings.save_signed_out_to(path, &settings.cookie).unwrap();
+                }
+                Self::StartupWriteBack => StartupWriteBack {
+                    path: path.to_path_buf(),
+                    settings: settings.clone(),
+                    quarantine_to: None,
+                    save_main: true,
+                    expected: crate::config_watch::fingerprint(path),
+                }
+                .persist()
+                .unwrap(),
+                Self::SettingsBackup => write_settings_backup(path, settings).unwrap(),
+                Self::LoginCookie => {
+                    let mut copy = settings.clone();
+                    copy.apply_login_cookie_to(path, LOGIN_COOKIE).unwrap();
+                }
+            }
+        }
+
+        /// 这个入口往哪个文件里写（备份入口写的是 `.json.bak`）。
+        fn written(self, path: &Path) -> PathBuf {
+            match self {
+                Self::SettingsBackup => settings_backup_path(path),
+                _ => path.to_path_buf(),
+            }
+        }
+
+        /// 这个入口写完之后，正常登录的那枚 Cookie 还在不在。
+        ///
+        /// 登出那条就是来摘 Cookie 的，它清掉才是对的。
+        fn keeps_login_cookie(self) -> bool {
+            !matches!(self, Self::SignedOut)
+        }
+    }
+
+    /// 六个存文件入口各写一次临时文件，读回来断言三件事：
+    /// 没有环境变量来的 Cookie、没有环境变量来的签名密码、正常登录的 Cookie 还在。
+    #[test]
+    fn every_save_entry_keeps_env_credentials_off_disk() {
+        let _lock = crate::env_test_lock();
+        let _cookie_guard = crate::EnvGuard::set(ENV_COOKIE_KEY, ENV_COOKIE_VALUE);
+        let _token_guard = crate::EnvGuard::set("QISHUI_SIGNER_TOKEN", ENV_SIGNER_TOKEN_VALUE);
+
+        let seed = tempfile::tempdir().unwrap();
+        let from_env = settings_with_credentials_from_env(seed.path());
+        let logged_in = Settings {
+            cookie: LOGIN_COOKIE.to_string(),
+            ..Settings::default()
+        };
+
+        for entry in SaveEntry::ALL {
+            // ① 凭据来自环境变量：一个都不许落盘。
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("config.json");
+            entry.write(&from_env, &path);
+            let raw = std::fs::read_to_string(entry.written(&path)).unwrap();
+            assert!(
+                !raw.contains(ENV_COOKIE_VALUE),
+                "{}：环境变量来的 Cookie 写进文件了",
+                entry.label()
+            );
+            assert!(
+                !raw.contains(ENV_SIGNER_TOKEN_VALUE),
+                "{}：环境变量来的签名密码写进文件了",
+                entry.label()
+            );
+            // 标记本身也不落盘：下次启动重新按环境变量补。
+            assert!(
+                !raw.contains("cookie_from_env"),
+                "{}：「Cookie 来自环境变量」这个标记不该进文件",
+                entry.label()
+            );
+
+            // ② 扫码登录真拿到的 Cookie：该存的要存下来。
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("config.json");
+            entry.write(&logged_in, &path);
+            let on_disk = settings_on_disk(&entry.written(&path));
+            if entry.keeps_login_cookie() {
+                assert_eq!(
+                    on_disk.cookie,
+                    LOGIN_COOKIE,
+                    "{}：正常登录的 Cookie 被误清了",
+                    entry.label()
+                );
+            } else {
+                assert!(
+                    on_disk.cookie.is_empty(),
+                    "{}：登出这条路本来就该把 Cookie 摘掉",
+                    entry.label()
+                );
+            }
+        }
+    }
+
+    /// 首启现场：`SODA_COOKIE=... sodam` 启动、配置文件还不存在，第一次运行
+    /// 就要回存——回存的内容不能带上这枚 Cookie。
+    #[test]
+    fn first_run_write_back_keeps_env_cookie_out_of_the_file() {
+        let _lock = crate::env_test_lock();
+        let _guard = crate::EnvGuard::set(ENV_COOKIE_KEY, ENV_COOKIE_VALUE);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+
+        let startup = load_for_startup(&path);
+        assert!(startup.first_run, "配置文件不存在就是首次运行");
+        // 界面线程这一步：`Root::new` 拿合并过环境变量的这份设置。
+        let merged = startup.settings.clone().merged_with_env();
+        assert_eq!(
+            merged.cookie, ENV_COOKIE_VALUE,
+            "内存里的身份确实来自环境变量"
+        );
+
+        let mut write_back = startup.write_back.expect("首启要回存主文件");
+        // 旧行为就是把合并后的这份设置原样写出去。
+        write_back.adopt_settings(merged);
+        write_back.persist().unwrap();
+
+        let on_disk = settings_on_disk(&path);
+        assert!(
+            on_disk.cookie.is_empty(),
+            "首启回存不许把环境变量来的 Cookie 写进配置文件"
+        );
     }
 
     /// 直接读盘上 JSON，绕开环境变量补全，免得用例受外部影响。
