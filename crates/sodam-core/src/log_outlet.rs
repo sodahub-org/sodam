@@ -562,10 +562,16 @@ pub fn redact_sensitive_credentials(text: &str) -> String {
                         let ch = url_redacted[j..].chars().next().unwrap();
                         j += ch.len_utf8();
                     } else if b == b'\\' {
-                        // \" 是转义后的收尾引号，不再往后扫，免得把指纹漏出去。
+                        // \" 后面紧跟收尾引号或字段边界时才算值结束。值内部的 \" 要跳过，
+                        // 否则 token:"a\"b" 只遮住前半截，后半截还会落盘（本轮审查）。
                         if j + 1 < len && bytes[j + 1] == quote {
-                            j += 2;
-                            break;
+                            let after = j + 2;
+                            if after >= len
+                                || matches!(bytes[after], b' ' | b'\t' | b'"' | b';' | b',')
+                            {
+                                j += 2;
+                                break;
+                            }
                         }
                         escaped = true;
                         j += 1;
@@ -1995,6 +2001,13 @@ mod tests {
         let content = fs::read_to_string(outlet.log_file_path()).unwrap();
         assert!(!content.contains("FP-SHOULD-NOT-LEAK"));
         assert!(!content.contains("device_id="));
+    }
+
+    #[test]
+    fn test_escaped_quote_inside_value_does_not_cut_redaction_short() {
+        let redacted = redact_sensitive_credentials(r#"token:"SHARED_A\"SHARED_B""#);
+        assert!(!redacted.contains("SHARED_A"));
+        assert!(!redacted.contains("SHARED_B"));
     }
 
     #[test]
