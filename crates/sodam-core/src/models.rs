@@ -194,6 +194,9 @@ pub struct LyricWord {
 }
 
 /// 一行歌词；有逐字数据时 `words` 与 `text` 顺序一致。
+///
+/// **字段是只读的**：时间轴按 `text` / `words` 算一次就存住，解析完再改这两个
+/// 字段会拿到过期的时间轴。要改就重新构造一行（`LyricLine::new`）。
 #[derive(Debug, Clone)]
 pub struct LyricLine {
     pub start_seconds: f64,

@@ -672,8 +672,13 @@ fn is_truncated_download(declared: i64, written: u64) -> bool {
 
 /// 单曲音频的绝对体积上限：500 MiB。
 ///
-/// 一首歌到这个量级已经不是歌了（无损整曲通常 20–60 MB）。服务端对
-/// `size` 说什么都不当真，盘上实际落了这么多也算超。
+/// 一首歌到这个量级已经不是歌了（无损整曲通常 20–60 MB）。声明值和盘上实际
+/// 字节数都看：声明值可能是假的，盘上字节是硬的。
+///
+/// 这道闸只能事后判：音频体是 libresoda 的 `download_resumable` 拷进暂存的，
+/// 它没有「最多写多少字节」的参数，所以拦不住「先把盘写满」。能拦住的是
+/// 「超大文件进缓存、之后每次播放都撞上它」。要真做到边写边停，得先在
+/// libresoda 里加这个能力（AGENTS.md 第 8 条：接口能力先在那边打通）。
 const MAX_AUDIO_BYTES: u64 = 500 * 1024 * 1024;
 
 /// 这次下载是不是大得离谱。
@@ -1563,8 +1568,9 @@ impl Session {
             .map_err(|err| anyhow::anyhow!("获取歌词失败: {err}"))?;
         let raw = &response.lyric.content;
         let lines = crate::models::parse_lrc(raw);
+        // 判定用原文，不用裁完的行数：正好 2000 行的歌词没被裁，不该报「裁过」。
         if raw.len() > crate::models::LYRICS_MAX_BYTES
-            || lines.len() >= crate::models::LYRICS_MAX_LINES
+            || raw.lines().count() > crate::models::LYRICS_MAX_LINES
         {
             use crate::log_outlet::{log_event, LogLevel, LogTopic};
             let bytes = raw.len().to_string();
@@ -2129,6 +2135,9 @@ mod tests {
     }
 
     /// 体积上限看两条：服务端声明超了、盘上实际超了，都当这份缓存不要（#357）。
+    ///
+    /// 判定发生在传输之后（声明值由 libresoda 随下载报告一起给），所以它挡的是
+    /// 「超大文件进缓存」，不是传输本身占的那点盘。
     #[test]
     fn audio_cap_rejects_declared_or_actual_oversize() {
         assert!(
@@ -2141,7 +2150,7 @@ mod tests {
         );
         assert!(
             exceeds_audio_cap(MAX_AUDIO_BYTES as i64 + 1, 1024),
-            "声明值就超过上限：不必等它写满盘"
+            "声明值就超过上限：照样不认这份字节"
         );
         assert!(
             exceeds_audio_cap(0, MAX_AUDIO_BYTES + 1),

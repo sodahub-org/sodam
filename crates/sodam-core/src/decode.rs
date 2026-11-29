@@ -10,7 +10,8 @@
 //!
 //! 别绕过这里直接调 `image::load_from_memory` 一类函数：`clippy.toml` 把它们
 //! 列进了禁止项，仓库内置的图标、以及测试里读回自己编出来的字节，都在调用
-//! 点写了显式放行。
+//! 点写了显式放行。这道禁令只管自由函数；自己 `ImageReader::new(..).decode()`
+//! 拦不住，那种写法靠 review。
 
 use image::{DynamicImage, ImageError, ImageFormat};
 
@@ -19,8 +20,9 @@ pub const MAX_IMAGE_EDGE: u32 = 4096;
 
 /// 单次解码允许分配的上限：256 MiB。
 ///
-/// 4096×4096 的 8 位 RGBA 是 64 MiB，16 位图翻到 128 MiB，都在这条线内；
-/// 再往上就是解码器自己的中间缓冲失控了。
+/// 4096×4096 的 8 位 RGBA 是 64 MiB，16 位图翻到 128 MiB，都在这条线内。
+/// 注意这条在 `image` 里是「非严格」限制：只有 PNG 解码器真按它卡分配，
+/// JPEG / GIF / WebP 只吃尺寸检查。所以真正兜底的是 [`MAX_IMAGE_EDGE`]。
 pub const MAX_DECODE_BYTES: u64 = 256 * 1024 * 1024;
 
 /// 只读前这么多字节找 `<svg>` 标签：正常文档的开头就是它，
@@ -58,35 +60,38 @@ pub fn image_bytes_with_format(
 
 /// 矢量图声明的尺寸是否在上限内。
 ///
-/// 读 `width` / `height`，读不出（百分比、`em` 这类相对单位）就退回
-/// `viewBox` 的宽高。两者都没有的放行：尺寸交给渲染器按容器算，
-/// 这里只拦「明说了自己很大」的。
+/// 读 `width` / `height` / `viewBox`，只要**读得出的那几边**里有一条越线就丢，
+/// 不管另一边是不是百分比：`width="30000" height="100%"` 一样拦。
+/// 一条都读不出来的放行——尺寸交给渲染器按容器算，这里只拦「明说了自己很大」的。
 pub fn svg_within_limit(bytes: &[u8], max_edge: u32) -> bool {
-    match svg_declared_size(bytes) {
-        Some((width, height)) => width <= f64::from(max_edge) && height <= f64::from(max_edge),
+    match svg_largest_side(bytes) {
+        Some(side) => side <= f64::from(max_edge),
         None => true,
     }
 }
 
-/// 从 `<svg ...>` 开标签里读出声明的宽高（像素）；读不出来返回 `None`。
+/// 从 `<svg ...>` 开标签里读出声明的最大一边（像素）；读不出来返回 `None`。
 ///
 /// 只认 `width` / `height` / `viewBox` 三种写法（贡献者图和封面缓存里的矢量图
 /// 都是这三种）。`style="width:30000px"` 这类 CSS 写法这里不解析，读不出就
 /// 放行——这道闸的目标是拦住「明说了自己很大」的图，不是做完整的 SVG 解析器。
-fn svg_declared_size(bytes: &[u8]) -> Option<(f64, f64)> {
+fn svg_largest_side(bytes: &[u8]) -> Option<f64> {
     let head = &bytes[..bytes.len().min(SVG_HEAD_BYTES)];
     let text = String::from_utf8_lossy(head);
     let open = text.find("<svg")?;
     let rest = &text[open + "<svg".len()..];
     let tag = &rest[..rest.find('>')?];
 
-    let width = attr_value(tag, "width").and_then(absolute_length);
-    let height = attr_value(tag, "height").and_then(absolute_length);
-    if let (Some(width), Some(height)) = (width, height) {
-        return Some((width, height));
+    let mut sides: Vec<f64> = Vec::new();
+    for name in ["width", "height"] {
+        if let Some(side) = attr_value(tag, name).and_then(absolute_length) {
+            sides.push(side);
+        }
     }
-    // 有一边是百分比之类的相对长度，像素换算不出来，退回 viewBox。
-    attr_value(tag, "viewBox").and_then(view_box_size)
+    if let Some((width, height)) = attr_value(tag, "viewBox").and_then(view_box_size) {
+        sides.extend([width, height]);
+    }
+    sides.into_iter().max_by(f64::total_cmp)
 }
 
 /// 开标签里 `name="值"` / `name='值'` 的值。`name` 必须是完整属性名
@@ -217,10 +222,19 @@ mod tests {
         ));
     }
 
+    /// 一边说死、一边写百分比：说死的那边越线一样要拦，不能因为另一边算不出来就放行。
+    #[test]
+    fn one_absolute_side_over_the_cap_is_enough_to_reject() {
+        let svg = br#"<svg width="30000" height="100%"></svg>"#;
+        assert!(!svg_within_limit(svg, MAX_IMAGE_EDGE));
+        let svg = br#"<svg width="100%" height="30000"></svg>"#;
+        assert!(!svg_within_limit(svg, MAX_IMAGE_EDGE));
+    }
+
     /// `id="width"` 这种值里的字符串不能被当成属性名。
     #[test]
     fn attribute_lookup_needs_a_whole_name() {
         let svg = br#"<svg id="width" width="32" height="32"></svg>"#;
-        assert_eq!(svg_declared_size(svg), Some((32.0, 32.0)));
+        assert_eq!(svg_largest_side(svg), Some(32.0));
     }
 }
