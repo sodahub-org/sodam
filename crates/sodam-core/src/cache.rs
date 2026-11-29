@@ -1252,13 +1252,17 @@ pub(crate) fn staged_family_bytes(target: &Path) -> u64 {
 }
 
 /// 把一个暂存目标的整族文件删掉：交付目标自己，加上 libresoda 按同一目标
-/// 推导出来的那些名字（密文、记录、锁）。
+/// 推导出来的那些名字（密文、记录）。
 ///
-/// 只删这一族，不碰别的曲目。删不掉的（正被写、没有权限）当没删掉，返回值
-/// 只算真删掉的那部分。
+/// **锁文件不动**（同 [`remove_idle`] 那条规矩）：删掉正被挂着的锁，后到的
+/// 下载者会在同名位置另立一把新锁，两把锁罩同一个目标，互斥就破了。锁是
+/// 0 字节，留着不花钱。
 pub(crate) fn discard_staged_family(target: &Path) -> u64 {
     let mut freed = 0u64;
     for path in staged_family_paths(target) {
+        if is_lock(&path) {
+            continue;
+        }
         let size = std::fs::metadata(&path).map(|meta| meta.len()).unwrap_or(0);
         if std::fs::remove_file(&path).is_ok() {
             freed = freed.saturating_add(size);
@@ -4913,9 +4917,10 @@ mod tests {
         }
     }
 
-    /// 整族删干净：交付目标和它的密文、记录、锁一起没，不留半截续传起点。
+    /// 整族删干净：交付目标和它的密文、记录一起没，不留半截续传起点。
+    /// 锁文件按仓库的规矩不动。
     #[test]
-    fn discard_staged_family_removes_every_member() {
+    fn discard_staged_family_removes_every_member_but_the_lock() {
         let dir = tempfile::tempdir().unwrap();
         let target = dir.path().join("1-lossless-normal.m4a");
         let mut written = 0;
@@ -4929,15 +4934,18 @@ mod tests {
             written += 10;
         }
         let freed = discard_staged_family(&target);
-        assert_eq!(freed, written, "删掉的字节要如实报出来");
+        assert_eq!(freed, written - 10, "锁是 0 字节，不算删掉的量");
         for name in [
             "1-lossless-normal.m4a",
             "1-lossless-normal.m4a.part",
             "1-lossless-normal.m4a.part.meta",
-            "1-lossless-normal.m4a.part.lock",
         ] {
             assert!(!dir.path().join(name).exists(), "{name} 还在");
         }
+        assert!(
+            dir.path().join("1-lossless-normal.m4a.part.lock").exists(),
+            "锁文件永不删：删掉正被挂着的锁，互斥就破了"
+        );
     }
 
     /// 暂存族按盘上真实文件量字节：几份真文件相加，0 字节的锁不影响。

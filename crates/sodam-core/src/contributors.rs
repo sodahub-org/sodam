@@ -254,8 +254,8 @@ fn is_svg(bytes: &[u8]) -> bool {
 /// 组合图的声明尺寸在不在上限内。
 ///
 /// 这张图是 gpui 直接按矢量渲染的，像素量由文档自己声明：真给一张
-/// 30000×30000 的画布，渲染时就是几个 GB 的位图。读不出尺寸的放行，
-/// 交给渲染器按容器算（#357）。
+/// 30000×30000 的画布，渲染时就是几个 GB 的位图。开了标签却没声明尺寸的放行
+/// （交给渲染器按容器算）；连开标签都读不出来的按可疑拒绝（#357）。
 fn svg_fits_render_budget(bytes: &[u8]) -> bool {
     crate::decode::svg_within_limit(bytes, crate::decode::MAX_IMAGE_EDGE)
 }

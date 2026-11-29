@@ -211,9 +211,8 @@ pub struct LyricLine {
     pub has_word_timeline: bool,
     /// 逐字时间轴的惰性缓存：每个字符一段 `(起, 止)`，长度等于 `text` 的字符数。
     ///
-    /// 算出来的东西只跟 `text` / `words` 有关，而这两个字段构造完就不再变，所以
-    /// 算一次就够。歌词页 60fps 重绘，每帧重算一次（每行还要分配一个
-    /// `Vec<Option<_>>` 和若干 `Vec<char>`）是白烧 CPU（#357）。
+    /// 算出来的东西只跟 `text` / `words` 有关，而这两个字段构造完就不再变，
+    /// 所以算一次就够（#357）。
     timeline: OnceLock<Vec<(f64, f64)>>,
 }
 

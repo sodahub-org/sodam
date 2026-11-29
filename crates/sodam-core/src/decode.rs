@@ -157,13 +157,38 @@ fn probe_svg(bytes: &[u8]) -> SvgProbe {
 
 /// 找到 `<svg ...>` 开标签的内容（不含首尾）。
 ///
+/// 只认**第一个真正的元素**：注释、XML 声明、DOCTYPE 都先跳过去。直接搜
+/// `<svg` 会在注释里停下——`<!-- <svg width="24"> -->` 里的假标签会让人
+/// 读到一个漂亮的 24×24，真那张 30000×30000 的画布照旧送进渲染器。
+///
 /// 结束位置按 XML 的规矩找：**引号里的 `>` 不算标签结束**
 /// （`aria-label="a>b"` 是合法的），否则后面的宽高会被整段丢掉。
 fn find_open_tag(text: &str) -> Option<&str> {
-    let open = text.find("<svg")?;
-    let rest = &text[open + "<svg".len()..];
-    let end = find_tag_end(rest)?;
-    Some(&rest[..end])
+    let mut cursor = 0;
+    while let Some(offset) = text[cursor..].find('<') {
+        let start = cursor + offset;
+        let rest = &text[start..];
+        if rest.starts_with("<!--") {
+            // 注释：跳到 `-->`。没闭合的注释当没找到开标签。
+            let end = rest.find("-->")?;
+            cursor = start + end + "-->".len();
+            continue;
+        }
+        if rest.starts_with("<?") || rest.starts_with("<!") {
+            // XML 声明 / DOCTYPE：跳到下一个 `>`。
+            let end = rest.find('>')?;
+            cursor = start + end + 1;
+            continue;
+        }
+        if !rest.starts_with("<svg") {
+            // 第一个真正的元素不是 svg：这份字节不是我们要的矢量图。
+            return None;
+        }
+        let after = &rest["<svg".len()..];
+        let end = find_tag_end(after)?;
+        return Some(&after[..end]);
+    }
+    None
 }
 
 /// 开标签的结束位置：跳过引号里的内容，只认引号外的 `>`。
@@ -588,5 +613,15 @@ mod tests {
         let mut bytes = vec![b' '; 64 * 1024 + 16];
         bytes.extend_from_slice(b"<svg width=\"30000\" height=\"30000\"></svg>");
         assert!(!svg_within_limit(&bytes, MAX_IMAGE_EDGE));
+    }
+
+    /// 注释里写个漂亮的开标签不算数：真正的那张画布多大，按它算。
+    #[test]
+    fn an_open_tag_inside_a_comment_does_not_count() {
+        let svg =
+            br#"<!-- <svg width="24" height="24"> --><svg width="30000" height="30000"></svg>"#;
+        assert!(!svg_within_limit(svg, MAX_IMAGE_EDGE));
+        let svg = br#"<!-- <svg width="24" height="24"> --><svg width="32" height="32"></svg>"#;
+        assert!(svg_within_limit(svg, MAX_IMAGE_EDGE));
     }
 }
