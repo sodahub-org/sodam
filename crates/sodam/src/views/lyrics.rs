@@ -492,7 +492,7 @@ pub(crate) fn lyrics_view(root: &Root, window: &Window, cx: &mut Context<Root>) 
                         .text_size(theme::Text::Large.size())
                         .line_height(px(LYRIC_LINE_HEIGHT))
                         .child(highlighted_line(
-                            &line.text,
+                            line.text(),
                             reveal,
                             theme::lyric_dim(),
                             theme::accent(),

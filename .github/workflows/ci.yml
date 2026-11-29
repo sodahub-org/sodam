@@ -10,6 +10,43 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  decode-guard:
+    name: 解码禁令自检
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      # clippy 对「写错但解析得到」的禁令路径不吭声：路径名拼错，这道禁令就
+      # 静默变成空文，而仓库里的解码调用一个都不会被拦。这里造一个必犯的
+      # 探针，证明 clippy.toml 真的拦得住。
+      - name: clippy.toml 的禁令必须真的拦得住
+        run: |
+          set -euo pipefail
+          probe="$(mktemp -d)"
+          {
+            echo '[package]'
+            echo 'name = "decode-guard-probe"'
+            echo 'version = "0.1.0"'
+            echo 'edition = "2021"'
+            echo ''
+            echo '[dependencies]'
+            echo 'image = { version = "0.25", default-features = false, features = ["bmp"] }'
+          } > "$probe/Cargo.toml"
+          cp clippy.toml "$probe/clippy.toml"
+          mkdir -p "$probe/src"
+          printf 'pub fn probe() {\n    let _ = image::load_from_memory(&[]);\n}\n' > "$probe/src/lib.rs"
+          cd "$probe"
+          output="$(cargo clippy 2>&1 || true)"
+          echo "$output"
+          if ! grep -q 'disallowed method' <<<"$output"; then
+            echo "::error::clippy.toml 的解码禁令没拦下来：路径写法不对（clippy 对命不中的路径不吭声）"
+            exit 1
+          fi
+
   test:
     name: Linux ${{ matrix.arch }}
     runs-on: ${{ matrix.runner }}

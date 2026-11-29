@@ -1251,6 +1251,22 @@ pub(crate) fn staged_family_bytes(target: &Path) -> u64 {
         .fold(0u64, |sum, meta| sum.saturating_add(meta.len()))
 }
 
+/// 把一个暂存目标的整族文件删掉：交付目标自己，加上 libresoda 按同一目标
+/// 推导出来的那些名字（密文、记录、锁）。
+///
+/// 只删这一族，不碰别的曲目。删不掉的（正被写、没有权限）当没删掉，返回值
+/// 只算真删掉的那部分。
+pub(crate) fn discard_staged_family(target: &Path) -> u64 {
+    let mut freed = 0u64;
+    for path in staged_family_paths(target) {
+        let size = std::fs::metadata(&path).map(|meta| meta.len()).unwrap_or(0);
+        if std::fs::remove_file(&path).is_ok() {
+            freed = freed.saturating_add(size);
+        }
+    }
+    freed
+}
+
 /// 一次尝试结束（失败、取消、重试、没换成更好流）：只把暂存族这次的差额记进账。
 ///
 /// 不能把整族再加一遍——跨过一次看盘之后，`before` 那部分已经在扫描结论里了。
@@ -4894,6 +4910,33 @@ mod tests {
             "audio/staging/1-lossless-normal.m4a.dec.tmp",
         ] {
             assert!(paths.contains(&PathBuf::from(expected)), "缺少 {expected}");
+        }
+    }
+
+    /// 整族删干净：交付目标和它的密文、记录、锁一起没，不留半截续传起点。
+    #[test]
+    fn discard_staged_family_removes_every_member() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("1-lossless-normal.m4a");
+        let mut written = 0;
+        for name in [
+            "1-lossless-normal.m4a",
+            "1-lossless-normal.m4a.part",
+            "1-lossless-normal.m4a.part.meta",
+            "1-lossless-normal.m4a.part.lock",
+        ] {
+            std::fs::write(dir.path().join(name), b"0123456789").unwrap();
+            written += 10;
+        }
+        let freed = discard_staged_family(&target);
+        assert_eq!(freed, written, "删掉的字节要如实报出来");
+        for name in [
+            "1-lossless-normal.m4a",
+            "1-lossless-normal.m4a.part",
+            "1-lossless-normal.m4a.part.meta",
+            "1-lossless-normal.m4a.part.lock",
+        ] {
+            assert!(!dir.path().join(name).exists(), "{name} 还在");
         }
     }
 

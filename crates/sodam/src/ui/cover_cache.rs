@@ -88,8 +88,11 @@ impl Asset for CoverLoader {
                         "矢量图声明尺寸超过上限，已跳过渲染".into(),
                     ));
                 }
+                // 按显示尺寸渲染：声明画布比目标边长大就按比例缩小，
+                // 否则一张 4096×4096 的矢量图会渲出 64 MiB 的纹理。
+                let scale = svg_render_scale(&bytes, source.edge);
                 return svg_renderer
-                    .render_single_frame(&bytes, 1.0)
+                    .render_single_frame(&bytes, scale)
                     .map_err(|err| {
                         ImageCacheError::Asset(format!("渲染矢量图失败：{err}").into())
                     });
@@ -109,6 +112,25 @@ fn decode_resized(
     let image = sodam_core::decode::image_bytes_with_format(bytes, format)
         .map_err(|err| ImageCacheError::Image(Arc::new(err)))?;
     Ok(artwork_frame(image, edge))
+}
+
+/// 矢量图按目标边长渲染的比例。
+///
+/// 声明画布比目标边长小就按原尺寸渲（`edge` 是 0 表示不缩）；大就按比例缩，
+/// 让渲出来的纹理跟栅格那条路一样是「按显示尺寸解码」。
+fn svg_render_scale(bytes: &[u8], edge: u32) -> f32 {
+    if edge == 0 {
+        return 1.0;
+    }
+    let Some(declared) =
+        sodam_core::decode::svg_declared_size(bytes).and_then(|size| size.largest())
+    else {
+        return 1.0;
+    };
+    if declared <= 0.0 {
+        return 1.0;
+    }
+    (edge as f64 / declared).clamp(0.0, 1.0) as f32
 }
 
 /// 裁成中心正方形并缩到 `edge`；原图不大于 `edge`（或 `edge == 0`）时保持原样。
@@ -457,6 +479,20 @@ mod tests {
             DynamicImage::ImageRgba8(RgbaImage::from_pixel(32, 32, image::Rgba([1, 2, 3, 255])));
         let out = artwork_frame(image, 128);
         assert_eq!((out.width(), out.height()), (32, 32));
+    }
+
+    /// 矢量图按目标边长缩着渲：声明画布比目标大就按比例缩，
+    /// 小于等于目标就按原尺寸渲。
+    #[test]
+    fn svg_render_scale_follows_the_requested_edge() {
+        let big = br#"<svg xmlns="http://www.w3.org/2000/svg" width="4096" height="4096"></svg>"#;
+        assert!((svg_render_scale(big, 256) - 0.0625).abs() < 1e-6);
+        let small = br#"<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64"></svg>"#;
+        assert_eq!(svg_render_scale(small, 256), 1.0);
+        // edge = 0 是「不缩」的兜底调用。
+        assert_eq!(svg_render_scale(big, 0), 1.0);
+        // 没有声明尺寸就不知道该缩多少，按原尺寸渲。
+        assert_eq!(svg_render_scale(br#"<svg><g/></svg>"#, 256), 1.0);
     }
 
     fn decoded_1x1() -> Result<Arc<RenderImage>, ImageCacheError> {

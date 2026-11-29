@@ -1,17 +1,14 @@
 //! 远端字节的解码闸门：解码只有这一个入口，上限也只有这一份。
 //!
-//! 一张图解出多少像素由服务端说了算，用户没法预防。封面缓存、托盘图标、
-//! 取主色原先各解各的，谁也管不住对方；这里把宽高上限
-//! （[`MAX_IMAGE_EDGE`]）和单次分配上限（[`MAX_DECODE_BYTES`]）收成一份，
-//! 超限的字节一律当解码失败，界面显示占位图，不会把内存吃满。
+//! 宽高上限（[`MAX_IMAGE_EDGE`]）和单次分配上限（[`MAX_DECODE_BYTES`]）收在
+//! 一起，超限的字节一律当解码失败，界面显示占位图，不会把内存吃满。
 //!
-//! 矢量图没有像素，只能先读它声明的尺寸（[`svg_within_limit`]）：真按
-//! 30000×30000 去渲就是几个 GB，宁可这张图不显示。
+//! 矢量图没有像素，先读它声明的尺寸（[`svg_within_limit`]）：真按 30000×30000
+//! 去渲就是几个 GB，宁可这张图不显示。
 //!
 //! 别绕过这里直接调 `image::load_from_memory` 一类函数：`clippy.toml` 把它们
-//! 列进了禁止项，仓库内置的图标、以及测试里读回自己编出来的字节，都在调用
-//! 点写了显式放行。这道禁令只管自由函数；自己 `ImageReader::new(..).decode()`
-//! 拦不住，那种写法靠 review。
+//! 列成了禁止项，仓库内置的图标与测试里读回自己编的字节在调用点显式放行。
+//! 这道禁令只管自由函数；自己 `ImageReader::new(..).decode()` 拦不住，靠 review。
 
 use image::{DynamicImage, ImageError, ImageFormat};
 
@@ -25,9 +22,9 @@ pub const MAX_IMAGE_EDGE: u32 = 4096;
 /// JPEG / GIF / WebP 只吃尺寸检查。所以真正兜底的是 [`MAX_IMAGE_EDGE`]。
 pub const MAX_DECODE_BYTES: u64 = 256 * 1024 * 1024;
 
-/// 只读前这么多字节找 `<svg>` 标签：正常文档的开头就是它，
-/// 没有的话说明这份字节本来也不是能用的矢量图。
-const SVG_HEAD_BYTES: usize = 8 * 1024;
+/// 只读前这么多字节找 `<svg>` 标签。正常文档的开头就是它；再往前是
+/// XML 声明和注释，超过这个窗口还找不到开标签的，按可疑处理（不放行）。
+const SVG_HEAD_BYTES: usize = 64 * 1024;
 
 fn limits() -> image::Limits {
     let mut limits = image::Limits::default();
@@ -58,65 +55,141 @@ pub fn image_bytes_with_format(
     reader.decode()
 }
 
-/// 矢量图声明的尺寸是否在上限内。
-///
-/// 读 `width` / `height` / `viewBox`，只要**读得出的那几边**里有一条越线就丢，
-/// 不管另一边是不是百分比：`width="30000" height="100%"` 一样拦。
-/// 一条都读不出来的放行——尺寸交给渲染器按容器算，这里只拦「明说了自己很大」的。
-pub fn svg_within_limit(bytes: &[u8], max_edge: u32) -> bool {
-    match svg_largest_side(bytes) {
-        Some(side) => side <= f64::from(max_edge),
-        None => true,
+/// 矢量图声明的尺寸。某一维读不出来（相对单位、没写）是 `None`。
+#[derive(Debug, Clone, Copy, Default)]
+pub struct SvgSize {
+    pub width: Option<f64>,
+    pub height: Option<f64>,
+}
+
+impl SvgSize {
+    /// 读得出的那几边里最大的一条。
+    pub fn largest(&self) -> Option<f64> {
+        match (self.width, self.height) {
+            (Some(width), Some(height)) => Some(width.max(height)),
+            (Some(width), None) => Some(width),
+            (None, Some(height)) => Some(height),
+            (None, None) => None,
+        }
     }
 }
 
-/// 从 `<svg ...>` 开标签里读出它会导致多大的位图；读不出来返回 `None`。
+/// 矢量图能读出什么。
+enum SvgProbe {
+    /// 至少读出了一维。
+    Declared(SvgSize),
+    /// 找到了开标签，但没声明任何可读的长度。
+    Undeclared,
+    /// 连开标签都没找到：这份字节要么不是矢量图，要么把声明藏得太深。
+    NotSvg,
+}
+
+/// 矢量图声明的尺寸；读不出来返回 `None`。
+///
+/// 调用方要按显示尺寸渲染时用它算缩放比例。
+pub fn svg_declared_size(bytes: &[u8]) -> Option<SvgSize> {
+    match probe_svg(bytes) {
+        SvgProbe::Declared(size) => Some(size),
+        SvgProbe::Undeclared | SvgProbe::NotSvg => None,
+    }
+}
+
+/// 矢量图声明的尺寸是否在上限内。
+///
+/// 读 `width` / `height` / `viewBox`，读得出的那几边里有一条越线就丢，
+/// 不管另一边是不是百分比：`width="30000" height="100%"` 一样拦。
+/// 开了标签却没声明尺寸的放行（尺寸交给渲染器按容器算）；连开标签都找不到的
+/// 按可疑拒绝——这份字节是要交给矢量渲染器的，尺寸读不出来就不能默认没事。
+pub fn svg_within_limit(bytes: &[u8], max_edge: u32) -> bool {
+    match probe_svg(bytes) {
+        SvgProbe::Declared(size) => {
+            let cap = f64::from(max_edge);
+            size.width.is_none_or(|width| width <= cap)
+                && size.height.is_none_or(|height| height <= cap)
+        }
+        SvgProbe::Undeclared => true,
+        SvgProbe::NotSvg => false,
+    }
+}
+
+/// 读一份矢量图声明了什么。
 ///
 /// 规则：
 /// * 宽高都给了绝对长度 → 那就是渲染尺寸，`viewBox` 只是坐标系，不参与判断
 ///   （小图标配一个大坐标系很常见，按 viewBox 拒会误伤）；
-/// * 有一边是百分比或干脆没给 → 渲染尺寸算不出来，把读得出的边和 `viewBox`
-///   一起看，取其中最大的那条。百分比按 `viewBox` 的对应边折算（`3000%` 配
-///   1000 的 `viewBox` 就是 30000），`width="30000" height="100%"` 也要拦住。
+/// * 有一边是百分比 → 按 `viewBox` 的对应边折算（`3000%` 配 1000 的 `viewBox`
+///   就是 30000）；`viewBox` 也没有就算不出这一维；
+/// * 有一边是相对单位（em / ex）→ 算不出像素，这一维退回 `viewBox` 的对应边
+///   （不精确，但比放行安全）。
 ///
 /// 只认 `width` / `height` / `viewBox` 三种属性。`style="width:30000px"` 这类
-/// CSS 写法这里不解析，读不出就放行——这道闸的目标是拦住「明说了自己很大」的
-/// 图，不是做完整的 SVG 解析器。
-fn svg_largest_side(bytes: &[u8]) -> Option<f64> {
+/// CSS 写法这里不解析——这道闸的目标是拦住「明说了自己很大」的图，不是做完整
+/// 的 SVG 解析器。
+fn probe_svg(bytes: &[u8]) -> SvgProbe {
     let head = &bytes[..bytes.len().min(SVG_HEAD_BYTES)];
     let text = String::from_utf8_lossy(head);
-    let open = text.find("<svg")?;
-    let rest = &text[open + "<svg".len()..];
-    let tag = &rest[..rest.find('>')?];
+    let Some(tag) = find_open_tag(&text) else {
+        return SvgProbe::NotSvg;
+    };
 
     let attrs = parse_attrs(tag);
     let width = attr(&attrs, "width").map_or(Length::Unknown, parse_length);
     let height = attr(&attrs, "height").map_or(Length::Unknown, parse_length);
-    if let (Length::Px(width), Length::Px(height)) = (width, height) {
-        return Some(width.max(height));
-    }
     let view_box = attr(&attrs, "viewBox").and_then(view_box_size);
 
-    // 每一维单独算：绝对长度直接用，百分比接 viewBox 的对应边折算；
-    // 真解不出来（em / ex / 没写）才退回 viewBox 的原始边长当上限。
-    // 已经解出来的那一维不再拿 viewBox 兜底，否则 `width="1%" viewBox="9000"`
-    // 这种小图会被 9000 误拒。
-    let mut sides: Vec<f64> = Vec::new();
-    for (length, basis) in [
-        (width, view_box.map(|(width, _)| width)),
-        (height, view_box.map(|(_, height)| height)),
-    ] {
-        match length {
-            Length::Px(pixels) => sides.push(pixels),
-            Length::Percent(percent) => {
-                if let Some(basis) = basis {
-                    sides.push(percent / 100.0 * basis);
+    // 百分比接 viewBox 的对应边折算；相对单位（em / ex）算不出像素，当没写。
+    let resolve = |length: Length, basis: Option<f64>| match length {
+        Length::Px(pixels) => Some(pixels),
+        Length::Percent(percent) => basis.map(|basis| percent / 100.0 * basis),
+        Length::Unknown => None,
+    };
+    // 解不出来的那一维退回 viewBox 的对应边：它不精确，但比放行安全。
+    let width =
+        resolve(width, view_box.map(|(width, _)| width)).or(view_box.map(|(width, _)| width));
+    let height =
+        resolve(height, view_box.map(|(_, height)| height)).or(view_box.map(|(_, height)| height));
+
+    if width.is_none() && height.is_none() {
+        return SvgProbe::Undeclared;
+    }
+    SvgProbe::Declared(SvgSize { width, height })
+}
+
+/// 找到 `<svg ...>` 开标签的内容（不含首尾）。
+///
+/// 结束位置按 XML 的规矩找：**引号里的 `>` 不算标签结束**
+/// （`aria-label="a>b"` 是合法的），否则后面的宽高会被整段丢掉。
+fn find_open_tag(text: &str) -> Option<&str> {
+    let open = text.find("<svg")?;
+    let rest = &text[open + "<svg".len()..];
+    let end = find_tag_end(rest)?;
+    Some(&rest[..end])
+}
+
+/// 开标签的结束位置：跳过引号里的内容，只认引号外的 `>`。
+fn find_tag_end(text: &str) -> Option<usize> {
+    let bytes = text.as_bytes();
+    let mut index = 0;
+    let mut quote: Option<u8> = None;
+    while index < bytes.len() {
+        let byte = bytes[index];
+        match quote {
+            Some(open) => {
+                if byte == open {
+                    quote = None;
                 }
             }
-            Length::Unknown => sides.extend(basis),
+            None => {
+                if byte == b'"' || byte == b'\'' {
+                    quote = Some(byte);
+                } else if byte == b'>' {
+                    return Some(index);
+                }
+            }
         }
+        index += 1;
     }
-    sides.into_iter().max_by(f64::total_cmp)
+    None
 }
 
 /// 开标签的属性表，按 XML 的规矩读：**引号里的内容不算属性名**。
@@ -141,7 +214,8 @@ fn parse_attrs(tag: &str) -> Vec<(&str, &str)> {
         }
         let name = &rest[..name_end];
         rest = &rest[name_end..];
-        let Some(after_eq) = rest.strip_prefix('=') else {
+        // `width = "30000"` 这种等号前后带空格的写法 XML 允许，一样要认。
+        let Some(after_eq) = rest.trim_start().strip_prefix('=') else {
             continue;
         };
         let (value, tail) = read_value(after_eq.trim_start());
@@ -475,13 +549,44 @@ mod tests {
     fn attribute_names_inside_quoted_values_are_ignored() {
         let svg = br#"<svg data-note='width="30000"' width="32" height="32"></svg>"#;
         assert!(svg_within_limit(svg, MAX_IMAGE_EDGE));
-        assert_eq!(svg_largest_side(svg), Some(32.0));
+        let size = svg_declared_size(svg).expect("应读出尺寸");
+        assert_eq!(size.width, Some(32.0));
     }
 
     /// `id="width"` 这种值里的字符串不能被当成属性名。
     #[test]
     fn attribute_lookup_needs_a_whole_name() {
         let svg = br#"<svg id="width" width="32" height="32"></svg>"#;
-        assert_eq!(svg_largest_side(svg), Some(32.0));
+        let size = svg_declared_size(svg).expect("应读出尺寸");
+        assert_eq!(size.width, Some(32.0));
+        assert_eq!(size.height, Some(32.0));
+    }
+
+    /// 属性值里带 `>` 是合法的：标签结束位置必须跳过引号里的内容，
+    /// 否则后面的宽高整段丢掉，30000×30000 就这样绕过去了。
+    #[test]
+    fn a_greater_than_sign_inside_a_value_does_not_end_the_tag() {
+        let svg = br#"<svg aria-label="a>b" width="30000" height="30000"></svg>"#;
+        assert!(!svg_within_limit(svg, MAX_IMAGE_EDGE));
+        let svg = br#"<svg aria-label="a>b" width="32" height="32"></svg>"#;
+        assert!(svg_within_limit(svg, MAX_IMAGE_EDGE));
+    }
+
+    /// 等号前后带空格是 XML 允许的写法，一样要读出来。
+    #[test]
+    fn spaces_around_the_equals_sign_are_allowed() {
+        let svg = br#"<svg width = "30000" height = "30000"></svg>"#;
+        assert!(!svg_within_limit(svg, MAX_IMAGE_EDGE));
+        let svg = br#"<svg width = "32" height = "32"></svg>"#;
+        assert!(svg_within_limit(svg, MAX_IMAGE_EDGE));
+    }
+
+    /// 看着是矢量图却找不到开标签：尺寸无从判断，按可疑拒绝，不默认放行。
+    #[test]
+    fn an_svg_without_a_readable_open_tag_is_rejected() {
+        // 开标签被推到读取窗口之外：找不到就是找不到，不当「没声明尺寸」。
+        let mut bytes = vec![b' '; 64 * 1024 + 16];
+        bytes.extend_from_slice(b"<svg width=\"30000\" height=\"30000\"></svg>");
+        assert!(!svg_within_limit(&bytes, MAX_IMAGE_EDGE));
     }
 }

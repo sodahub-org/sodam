@@ -233,8 +233,10 @@ TrackItem + cache path
     缓存根目录存在，再走 `cache::write_cache_file_atomic`；写失败只记 Warn 日志
     `contributors_cache_write_failed`，内存里的图照常显示。读盘与拉取共用同一门槛：非空、
     不超过 4 MiB（恰好 4 MiB 放行），且以 `<svg` 或 `<?xml` 开头、以 `</svg>` 结尾（截断
-    文档当没图）；读盘拒收记 Warn `contributors_disk_rejected`（`empty` / `oversize` /
-    `read_error` / `no_mtime` / `not_svg`）。
+    文档当没图）；声明的画布还要在 4096 以内（`decode::svg_within_limit`），超限的图读盘
+    拒收时顺手删掉，免得每次进设置页都读满再拒一次。读盘拒收记 Warn
+    `contributors_disk_rejected`（`empty` / `oversize` / `read_error` / `no_mtime` /
+    `not_svg` / `svg_too_large`）。
   - **过期时间（TTL）与清理**：TTL 为 86400 秒（24 小时，`CONTRIBUTORS_TTL`），年龄取文件
     `mtime` 且读盘不刷新它，新鲜度复用 `cache::aged_out`（时钟回拨按未过期算）。启动时不
     预取；手头没图进入设置页先读盘，未满 86400 秒直接显示不出网，满 86400 秒先挂旧图再出网
@@ -247,7 +249,8 @@ TrackItem + cache path
     辅助线程再用 `recv_timeout(3s)` 兜底）、TCP 建连 3 秒（`CONNECT_TIMEOUT`）、整体请求
     10 秒（`TOTAL_TIMEOUT`，不单设 `timeout_read`，读响应体跟随整体截止时间）；拉取失败按
     原因记 Warn（`contributors_fetch_failed` / `contributors_read_failed` /
-    `contributors_read_over_cap` / `contributors_body_rejected`）。自动刷新只在设置页渲染时
+    `contributors_read_over_cap` / `contributors_body_rejected` /
+    `contributors_svg_too_large`）。自动刷新只在设置页渲染时
     问 `should_fetch(now, false)`，判定优先级为「在飞不叠加 → 用户点重试 → 一轮三次用完停
     手 → 退避截止时刻 → 无图或满 86400 秒」。一轮最多自动试 3 次（`MAX_ATTEMPTS`），第 1、
     2 次失败后分别等 10 秒、30 秒（`RETRY_DELAYS`），到点后的下一次设置页重绘才继续（不另

@@ -1,11 +1,11 @@
 //! UI 友好的数据模型（把 libresoda 的类型转成界面直接用得上的形状）。
 
-use std::sync::{Arc, OnceLock};
+use std::sync::OnceLock;
 
 use libresoda::Song;
 use serde::{Deserialize, Serialize};
 
-/// 歌词原文的字节上限（#357）：512 KiB。
+/// 歌词原文的字节上限：512 KiB。
 ///
 /// 歌词页整块滚动、不虚拟化，一句多长就生成多长的一段文本。服务端给一首
 /// 十万行的歌词，这里不裁就会在渲染时把窗口拖死。
@@ -195,14 +195,15 @@ pub struct LyricWord {
 
 /// 一行歌词；有逐字数据时 `words` 与 `text` 顺序一致。
 ///
-/// **字段是只读的**：时间轴按 `text` / `words` 算一次就存住，解析完再改这两个
-/// 字段会拿到过期的时间轴。要改就重新构造一行（`LyricLine::new`）。
+/// `text` 与 `words` 是只读的（只能通过 [`LyricLine::new`] 构造）：逐字时间轴按
+/// 这两个字段算一次就存住，构造完再改就会拿到过期的时间轴——亮光位置慢慢偏，
+/// 最后又变成「最后一个字不亮就切走」，这种 bug 很难查。
 #[derive(Debug, Clone)]
 pub struct LyricLine {
     pub start_seconds: f64,
     pub end_seconds: f64,
-    pub text: String,
-    pub words: Vec<LyricWord>,
+    text: String,
+    words: Vec<LyricWord>,
     /// 这行是否来自增强 LRC 的逐字标签（`<start,end>字`）。
     ///
     /// 不能用 `words.len() > 1` 推断：普通 LRC 会被补一个覆盖整行的伪词，
@@ -210,13 +211,10 @@ pub struct LyricLine {
     pub has_word_timeline: bool,
     /// 逐字时间轴的惰性缓存：每个字符一段 `(起, 止)`，长度等于 `text` 的字符数。
     ///
-    /// 算出来的东西只跟 `text` / `words` 有关，而这俩构造完就不再变，所以算一次
-    /// 就够了。歌词页 60fps 重绘，每帧给一行重算一次（每行还要分配一个
+    /// 算出来的东西只跟 `text` / `words` 有关，而这两个字段构造完就不再变，所以
+    /// 算一次就够。歌词页 60fps 重绘，每帧重算一次（每行还要分配一个
     /// `Vec<Option<_>>` 和若干 `Vec<char>`）是白烧 CPU（#357）。
-    ///
-    /// 用 `Arc` 包一层是为了万一 `LyricLine` 被整个 clone（歌词页每帧都 clone
-    /// 一次整份歌词）时只拷指针，不把时间轴再铺一遍。
-    timeline: OnceLock<Arc<[(f64, f64)]>>,
+    timeline: OnceLock<Vec<(f64, f64)>>,
 }
 
 /// 判等只看歌词本身，不算那份缓存：同一行算没算过时间轴都是同一行。
@@ -249,13 +247,16 @@ impl LyricLine {
         }
     }
 
+    /// 这一行的歌词文本。
+    pub fn text(&self) -> &str {
+        &self.text
+    }
+
     /// 逐字时间轴：每个字符一段 `(起, 止)`，长度恒等于 `text` 的字符数。
     ///
     /// 第一次调用算出来存住，之后每次拿到的都是同一块内存。
     pub fn char_timeline(&self) -> &[(f64, f64)] {
-        let timeline = self
-            .timeline
-            .get_or_init(|| Arc::from(self.build_char_timeline()));
+        let timeline = self.timeline.get_or_init(|| self.build_char_timeline());
         &timeline[..]
     }
 

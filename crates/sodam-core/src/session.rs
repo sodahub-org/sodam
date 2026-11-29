@@ -670,21 +670,16 @@ fn is_truncated_download(declared: i64, written: u64) -> bool {
     declared > 0 && written < declared as u64
 }
 
-/// 单曲音频的绝对体积上限：500 MiB。
+/// 单曲音频的绝对体积上限：500 MiB（无损整曲通常 20–60 MB）。
 ///
-/// 一首歌到这个量级已经不是歌了（无损整曲通常 20–60 MB）。声明值和盘上实际
-/// 字节数都看：声明值可能是假的，盘上字节是硬的。
-///
-/// 这道闸只能事后判：音频体是 libresoda 的 `download_resumable` 拷进暂存的，
-/// 它没有「最多写多少字节」的参数，所以拦不住「先把盘写满」。能拦住的是
-/// 「超大文件进缓存、之后每次播放都撞上它」。要真做到边写边停，得先在
-/// libresoda 里加这个能力（AGENTS.md 第 8 条：接口能力先在那边打通）。
+/// 这道闸只能事后判：字节是 libresoda 的 `download_resumable` 拷进暂存的，
+/// 它没有写入上限参数，拦不住「传输时把盘写满」，只能拦住超大文件进缓存。
 const MAX_AUDIO_BYTES: u64 = 500 * 1024 * 1024;
 
 /// 这次下载是不是大得离谱。
 ///
-/// 两条都看：声明值可以是假的（本仓实测有声明偏小的、也可能有声明偏大的），
-/// 盘上实际字节数是硬的。任一条越线都按「这份缓存不要」处理。
+/// 声明值和盘上实际字节数都看：声明值可能是假的（本仓实测有声明偏小的），
+/// 盘上字节是硬的。
 fn exceeds_audio_cap(declared: i64, written: u64) -> bool {
     written > MAX_AUDIO_BYTES || (declared > 0 && declared as u64 > MAX_AUDIO_BYTES)
 }
@@ -1225,18 +1220,8 @@ impl Session {
         // 完整可播文件），等值校验会误杀。此时暂存对已被交付作废，删的是
         // 交付出来的成品，不是续传数据。
         let written = std::fs::metadata(&part).map(|meta| meta.len()).unwrap_or(0);
-        // 体积上限：声明值和盘上实际值任一条越线，这份字节就不进缓存。
-        // 删掉暂存，不给一份超大的续传起点。结论按「这首取不到」处理：
-        // 同一首再下一遍还是这么大，跳过比反复重试有用。
-        if exceeds_audio_cap(info.size, written) {
-            let _ = std::fs::remove_file(&part);
-            return Err(oversized_audio(
-                "音频体积",
-                info.size,
-                written,
-                RecoveryAction::PickAnother,
-            ));
-        }
+        // 先看完整性，再看体积上限：服务端声明 600 MB、实际只落 100 MB 的中断
+        // 传输是「没传完」，不是「太大」——判成超限会把可重试的失败说成永久跳过。
         if written == 0 || is_truncated_download(info.size, written) {
             let _ = std::fs::remove_file(&part);
             // 截断就是「传输没跑完」，属于典型的可重试；报成 Unpack 会把人引向磁盘问题。
@@ -1248,6 +1233,18 @@ impl Session {
                     "音频体传输不完整（至少需要 {} 字节，实际 {written} 字节）",
                     info.size
                 ),
+            ));
+        }
+        // 体积上限：传到完的这份还超上限，就不是这份字节能进缓存的事。
+        // 整族暂存一起删，别留一份超大的续传起点在那儿躺着。
+        // 结论按「这首取不到」处理：同一首再下一遍还是这么大，跳过比反复重试有用。
+        if exceeds_audio_cap(info.size, written) {
+            crate::cache::discard_staged_family(&part);
+            return Err(oversized_audio(
+                "音频体积",
+                info.size,
+                written,
+                RecoveryAction::PickAnother,
             ));
         }
 
@@ -1431,19 +1428,7 @@ impl Session {
         let info = report.stream_info;
 
         let written = std::fs::metadata(&part).map(|meta| meta.len()).unwrap_or(0);
-        // 与点播同一条体积上限：升级拿回来的东西太大，同样不进缓存。
-        if exceeds_audio_cap(info.size, written) {
-            let _ = std::fs::remove_file(&part);
-            if current.preview {
-                record_preview_upgrade_attempt(&quality_path, &path, current.quality_rank);
-            }
-            return Err(oversized_audio(
-                "升级音频体积",
-                info.size,
-                written,
-                RecoveryAction::Nothing,
-            ));
-        }
+        // 先看完整性，再看体积上限：与点播同一条顺序。
         if written == 0 || is_truncated_download(info.size, written) {
             let _ = std::fs::remove_file(&part);
             if current.preview {
@@ -1457,6 +1442,25 @@ impl Session {
                     "升级音频体传输不完整（至少需要 {} 字节，实际 {written} 字节）",
                     info.size
                 ),
+            ));
+        }
+
+        // 体积上限：与点播同一条上限，升级拿回来的东西太大同样不进缓存。
+        // 整族暂存一起删，不留超大的续传起点。
+        //
+        // 结论用 `Nothing` 而不是「按曲目不可播」：这份流太大，但本地那份旧缓存
+        // 还能播，按曲目判会让整首歌被当成不可播。升级失败只进日志
+        // （`cache_upgrade_failed`），不走播放失败那套文案。
+        if exceeds_audio_cap(info.size, written) {
+            crate::cache::discard_staged_family(&part);
+            if current.preview {
+                record_preview_upgrade_attempt(&quality_path, &path, current.quality_rank);
+            }
+            return Err(oversized_audio(
+                "升级音频体积",
+                info.size,
+                written,
+                RecoveryAction::Nothing,
             ));
         }
 
@@ -1570,12 +1574,13 @@ impl Session {
         let lines = crate::models::parse_lrc(raw);
         // 记的是**原文**的规模：行数里可能混着解析不了的行，所以不保证一定被裁过；
         // 但「这份歌词大得离谱」这件事本身值得留痕。
+        let raw_lines = raw.lines().count();
         if raw.len() > crate::models::LYRICS_MAX_BYTES
-            || raw.lines().count() > crate::models::LYRICS_MAX_LINES
+            || raw_lines > crate::models::LYRICS_MAX_LINES
         {
             use crate::log_outlet::{log_event, LogLevel, LogTopic};
             let bytes = raw.len().to_string();
-            let raw_line_count = raw.lines().count().to_string();
+            let raw_line_count = raw_lines.to_string();
             log_event(
                 LogLevel::Warn,
                 LogTopic::App,

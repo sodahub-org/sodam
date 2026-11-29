@@ -220,6 +220,9 @@ fn read_cached_svg(path: &Path) -> Option<(Vec<u8>, SystemTime)> {
     }
     if !svg_fits_render_budget(&bytes) {
         contributors_disk_rejected("svg_too_large", None);
+        // 判定它不能用了，就别让它一直躺在缓存根里：留着的话每次进设置页都要
+        // 读满再拒一次，然后回回出网重拉，永远清不掉。
+        let _ = std::fs::remove_file(path);
         return None;
     }
     Some((bytes, modified))
@@ -337,13 +340,28 @@ fn read_capped(reader: impl Read) -> Option<Vec<u8>> {
     Some(bytes)
 }
 
+/// 拉取失败各记一条 Warn，形状一样：内容类型 + 读到的字节数。
+fn log_fetch_rejected(event: &str, content_type: &str, bytes: usize) {
+    let content_type = content_type.to_owned();
+    let read_bytes = bytes.to_string();
+    log_event(
+        LogLevel::Warn,
+        LogTopic::App,
+        event,
+        &[
+            ("content_type", content_type.as_str()),
+            ("read_bytes", read_bytes.as_str()),
+        ],
+    );
+}
+
 /// 下载 contrib.rocks 动态生成的 SVG；返回原始矢量字节。
 ///
 /// 三段超时各自生效（#336）：DNS [`DNS_TIMEOUT`]（解析自己兜，见
 /// `DeadlineResolver`）、TCP 建连 [`CONNECT_TIMEOUT`]、整体
 /// [`TOTAL_TIMEOUT`]；读不单独设，响应体跟着整体截止时间走。
-/// 四种失败各记一条 Warn：请求失败、读出错、超限、拿到的东西不是 SVG
-/// （服务端给错误页、提前断流最常见的坏法），退避节奏下不会刷屏。
+/// 五种失败各记一条 Warn：请求失败、读出错、超限、拿到的东西不是 SVG
+/// （服务端给错误页、提前断流最常见的坏法）、声明尺寸超限，退避节奏下不会刷屏。
 pub fn fetch_contributors_svg() -> Option<Vec<u8>> {
     let agent = ureq::AgentBuilder::new()
         .resolver(DeadlineResolver)
@@ -372,30 +390,12 @@ pub fn fetch_contributors_svg() -> Option<Vec<u8>> {
         .to_owned();
     let bytes = read_capped(response.into_reader())?;
     if !is_svg(&bytes) {
-        let read_bytes = bytes.len().to_string();
-        log_event(
-            LogLevel::Warn,
-            LogTopic::App,
-            "contributors_body_rejected",
-            &[
-                ("content_type", content_type.as_str()),
-                ("read_bytes", read_bytes.as_str()),
-            ],
-        );
+        log_fetch_rejected("contributors_body_rejected", &content_type, bytes.len());
         return None;
     }
     // 尺寸超限的图不落盘也不显示：渲染成本按声明画布算，不值得为它赌内存。
     if !svg_fits_render_budget(&bytes) {
-        let read_bytes = bytes.len().to_string();
-        log_event(
-            LogLevel::Warn,
-            LogTopic::App,
-            "contributors_svg_too_large",
-            &[
-                ("content_type", content_type.as_str()),
-                ("read_bytes", read_bytes.as_str()),
-            ],
-        );
+        log_fetch_rejected("contributors_svg_too_large", &content_type, bytes.len());
         return None;
     }
     Some(bytes)
