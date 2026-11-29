@@ -284,11 +284,7 @@ impl PlaybackEngine {
     ///   Load 会把旧曲目写回快照，只有队列里这一次清才挡得住。
     pub fn stop_and_forget(&self) {
         if let Ok(mut snap) = self.snapshot.lock() {
-            forget_current_track(&mut snap);
-            snap.playing = false;
-            snap.finished = false;
-            snap.seek_pending = false;
-            snap.position_seconds = 0.0;
+            clear_playback_state(&mut snap);
         }
         self.send(Command::Stop { forget: true });
     }
@@ -371,6 +367,23 @@ fn forget_current_track(snap: &mut PlaybackSnapshot) {
     snap.quality_rank = None;
     snap.preview = false;
     snap.duration_seconds = 0.0;
+}
+
+/// 停止时的播放态归零（曲目身份保留——普通 `stop` 后界面还要显示这首歌）。
+fn stop_playback_state(snap: &mut PlaybackSnapshot) {
+    snap.playing = false;
+    snap.finished = false;
+    snap.seek_pending = false;
+    snap.position_seconds = 0.0;
+}
+
+/// 停止 + 连曲目身份一起忘掉：换账号 / 登出的那份终态。
+///
+/// UI 线程（`stop_and_forget`）和音频线程（`Stop { forget: true }`）都调它，
+/// 同一个不变量只此一份——以后加字段改这一处就行，不会出现两遍清对不齐。
+fn clear_playback_state(snap: &mut PlaybackSnapshot) {
+    stop_playback_state(snap);
+    forget_current_track(snap);
 }
 
 fn load_failed(
@@ -774,14 +787,12 @@ fn audio_thread(
                 _current_lease = None;
                 current_path = None;
                 if let Ok(mut snap) = state.lock() {
-                    snap.playing = false;
-                    snap.finished = false;
-                    snap.seek_pending = false;
-                    snap.position_seconds = 0.0;
                     if forget {
                         // 连曲目身份一起清：排在 Stop 之前的 Load 可能刚把旧曲目
                         // 写回快照，这里在音频线程同一把锁里统一收掉。
-                        forget_current_track(&mut snap);
+                        clear_playback_state(&mut snap);
+                    } else {
+                        stop_playback_state(&mut snap);
                     }
                 }
             }
@@ -1397,6 +1408,59 @@ mod tests {
         assert!(!snap.playing && !snap.finished);
         assert!(!snap.error.is_empty());
         assert_eq!(snap.error_seq, 1);
+    }
+
+    #[test]
+    fn stop_and_forget_clears_the_snapshot_immediately() {
+        // 回归：命令是异步的，音频线程处理 Stop 之前心跳就可能跑一拍。
+        // 同步那遍清空必须在 stop_and_forget 返回时就已经生效——否则旧曲目
+        // 会带着旧 track_id 被按新账号重新起报。
+        let engine =
+            PlaybackEngine::with_output(1.0, |_| Err(rodio::DeviceSinkError::NoDevice), || None);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("loaded.m4a");
+        std::fs::write(&path, b"loaded").unwrap();
+        let cached = CachedTrack {
+            path: path.clone(),
+            quality: "lossless".into(),
+            preview: false,
+            quality_rank: None,
+            checked_rank: None,
+            unknown_probe: None,
+            preview_retry_blocked: false,
+            lease: crate::cache::CacheLease::acquire(&path),
+        };
+        engine.load(
+            TrackItem {
+                id: "old-account".into(),
+                ..Default::default()
+            },
+            cached,
+        );
+        // 先让 Load 真正写进快照，待清对象得先在场，断言才有牙。
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            let snap = engine.snapshot();
+            if (snap.load_seq >= 1 && !snap.track_id.is_empty())
+                || std::time::Instant::now() > deadline
+            {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(
+            engine.snapshot().track_id == "old-account",
+            "前置：旧曲目要先写进快照，断言才有意义"
+        );
+        engine.stop_and_forget();
+        // 不等音频线程：返回的这一刻快照就必须已经是空的。
+        let soon = engine.snapshot();
+        assert!(
+            soon.track_id.is_empty(),
+            "发命令之前快照就必须清掉曲目身份，音频线程还没处理 Stop 也算数"
+        );
+        assert!(!soon.playing, "播放态同步归零");
+        assert_eq!(soon.position_seconds, 0.0);
     }
 
     #[test]
