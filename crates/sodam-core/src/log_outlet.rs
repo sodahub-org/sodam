@@ -9,7 +9,7 @@
 //! - 首版六个话题：player / prefetch / audio / report / media / app；
 //! - 旧的环境变量开关（`SODAM_*_LOG`）只决定「写到多细」，把所属话题提到 DEBUG；
 //! - 写盘前切断 URL 查询串，抹去 Cookie、Authorization、x-helios、x-medusa、签名 token 与设备指纹（device_id）；
-//! - 账号 user_id 任何级别都不写进日志（#359）；
+//! - 账号 user_id 任何级别都不写进日志，日志可以放心贴给别人；
 //! - 连续重复的行折叠并附计数，避免错误风暴把日志撑爆。
 
 use std::collections::VecDeque;
@@ -56,7 +56,7 @@ pub enum Platform {
 /// 约束规则：
 /// - 仅支持 ERROR / WARN / INFO / DEBUG 四种级别；
 /// - 不提供「完全关闭日志」的选项，至少 ERROR 级不可关闭；
-/// - 账号 user_id 任何级别都不输出（#359）。
+/// - 账号 user_id 任何级别都不输出。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum LogLevel {
     Debug = 1,
@@ -400,12 +400,16 @@ pub fn format_field(key: &str, value: &str) -> String {
 /// 判断是否为凭据 / 设备身份类敏感字段键。
 pub fn is_sensitive_credential_key(key: &str) -> bool {
     let lower = key.to_ascii_lowercase();
-    // 账号 ID 与设备指纹都属于敏感身份，一律不进日志（#359）。
-    if is_user_id_key(&lower)
-        || lower == "device_id"
-        || lower.ends_with("_device_id")
+    // 签名设备身份是一整套：device_id / iid / fp / install_id，账号 ID 也一样。
+    // 只挡其中一个，剩下的参数哪天被拼进日志就漏了。
+    let is_device_identity = matches!(
+        lower.as_str(),
+        "device_id" | "iid" | "fp" | "login_install_id"
+    ) || lower.ends_with("_device_id")
         || lower.ends_with("-device_id")
-    {
+        || lower.ends_with("_install_id")
+        || lower.ends_with("-install_id");
+    if is_user_id_key(&lower) || is_device_identity {
         return true;
     }
     lower == "cookie"
@@ -446,6 +450,9 @@ pub fn redact_sensitive_credentials(text: &str) -> String {
         || lower.contains("x-medusa")
         || lower.contains("token")
         || lower.contains("device_id")
+        || lower.contains("iid")
+        || lower.contains("fp")
+        || lower.contains("install_id")
         || lower.contains("user_id")
         || lower.contains("uid")
         || lower.contains("account_id");
@@ -553,8 +560,8 @@ pub fn redact_sensitive_credentials(text: &str) -> String {
             }
 
             // 2. 处理引号包裹的值（支持转义字符）。
-            //    日志字段值经过 escape_field_value，里面的引号写成 \"；
-            //    这里也要认，否则脱敏会把指纹留在 [REDACTED] 后面（#359 审查）。
+            // 日志字段值里的引号经过 escape_field_value 会写成 \"，
+            // 不认它就会被脱敏成半截，指纹留在 [REDACTED] 后面。
             let escaped_quote =
                 j + 1 < len && bytes[j] == b'\\' && (bytes[j + 1] == b'"' || bytes[j + 1] == b'\'');
             if escaped_quote || (j < len && (bytes[j] == b'"' || bytes[j] == b'\'')) {
@@ -572,12 +579,15 @@ pub fn redact_sensitive_credentials(text: &str) -> String {
                         let ch = url_redacted[j..].chars().next().unwrap();
                         j += ch.len_utf8();
                     } else if b == b'\\' {
-                        // \" 后面紧跟收尾引号或字段边界时才算值结束。值内部的 \" 要跳过，
-                        // 否则 token:"a\"b" 只遮住前半截，后半截还会落盘（本轮审查）。
+                        // 只有值边界上的 \" 才算收尾：内部的 \" 要跳过，否则 token:"a\"b"
+                        // 只遮住半截。嵌套 JSON 的值后面常跟 } ] :，也算边界。
                         if j + 1 < len && bytes[j + 1] == quote {
                             let after = j + 2;
                             if after >= len
-                                || matches!(bytes[after], b' ' | b'\t' | b'"' | b';' | b',')
+                                || matches!(
+                                    bytes[after],
+                                    b' ' | b'\t' | b'"' | b';' | b',' | b'}' | b']' | b':'
+                                )
                             {
                                 j += 2;
                                 break;
@@ -689,7 +699,7 @@ pub fn redact_sensitive_credentials(text: &str) -> String {
     out
 }
 
-/// 抹掉独立的账号 ID 字段（user_id / uid / account_id），#359。
+/// 抹掉独立的账号 ID 字段（user_id / uid / account_id）。
 /// 嵌在 JSON 或复合字段里的由 `redact_sensitive_credentials` 负责。
 fn scrub_user_id(line: &str) -> String {
     let mut out = String::with_capacity(line.len());
@@ -1983,6 +1993,9 @@ mod tests {
         assert!(is_sensitive_credential_key("device_id"));
         assert!(is_sensitive_credential_key("DEVICE_ID"));
         assert!(is_sensitive_credential_key("login_device_id"));
+        assert!(is_sensitive_credential_key("iid"));
+        assert!(is_sensitive_credential_key("fp"));
+        assert!(is_sensitive_credential_key("login_install_id"));
         assert!(!is_sensitive_credential_key("device"));
 
         let redacted = redact_sensitive_credentials("device_id=FP-SHOULD-NOT-LEAK");
@@ -2039,6 +2052,23 @@ mod tests {
         let content = fs::read_to_string(outlet.log_file_path()).unwrap();
         assert!(!content.contains("FP-INSIDE-FIELD"));
         assert!(!content.contains("FP-IN-JSON"));
+    }
+
+    #[test]
+    fn test_nested_json_redaction_keeps_the_rest_of_the_field() {
+        // describe() 把回包塞进 result 时，JSON 里的引号会被转义成 \"。
+        let raw = r#"result="{\"data\":{\"device_id\":\"SECRET_FP\"},\"code\":0}""#;
+        let redacted = redact_sensitive_credentials(raw);
+        assert!(!redacted.contains("SECRET_FP"));
+        assert!(
+            redacted.contains("code"),
+            "回包后面的字段不能被吃掉: {redacted}"
+        );
+        assert!(
+            redacted.contains(r#"[REDACTED]}"#),
+            "嵌套结构的收尾括号要留下: {redacted}"
+        );
+        assert!(redacted.ends_with('"'), "字段收尾引号要留下: {redacted}");
     }
 
     #[test]

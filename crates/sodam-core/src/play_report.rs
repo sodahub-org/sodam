@@ -377,7 +377,7 @@ fn describe(result: libresoda::Result<serde_json::Value>) -> String {
     }
 }
 
-/// 身份日志不记账号 ID 和设备指纹（#359），只留非敏感的运行环境信息。
+/// 身份日志不记账号 ID 和设备指纹，只留非敏感的运行环境信息。
 fn identity_log_text(identity: &ApplogIdentity) -> String {
     format!("os={:?} app={:?}", identity.os_name, identity.app_version)
 }
