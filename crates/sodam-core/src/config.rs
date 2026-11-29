@@ -110,6 +110,11 @@ pub struct Settings {
     /// 环境变量凭据，详见 [`Self::apply_signer_env`]）。
     #[serde(skip)]
     pub flat_signer_config: bool,
+    /// 原来激活的那条服务被丢掉了（地址非法）：镜像随之落到兜底的内置服务上，
+    /// 「用户本来用哪台」这件事要单独记着，否则 env 的 token 会绑到兜底服务上。
+    /// 仅运行期标记，不落盘。
+    #[serde(skip)]
+    pub signer_active_dropped: bool,
     /// 加载时文件里的 `signer_token` 是否**显式为空**（PR #348 三轮审查）：
     /// 归一化会先给缺 token 的默认条目补上出厂值，env token 的「补空」判定
     /// 要看加载时的原始状态，否则用户「URL 用默认、token 用 env」的用法失效。
@@ -126,6 +131,11 @@ pub struct Settings {
     /// 继续生效）；面板里的显式选择会清掉它（显式选择优先于 env）。
     #[serde(default)]
     pub signer_env_selected: bool,
+    /// 落盘时记不住 env token 的目的地：env 指向的是没保存过的外部服务，或用户
+    /// 配置里的地址被拒 / 被丢（镜像落到兜底的内置服务上）。目的地不明就不能把
+    /// 凭据发出去——绑定地址留空本身挡不住（落盘后就没有可比的东西了）。
+    #[serde(default)]
+    pub signer_env_destination_unknown: bool,
     /// 环境变量 token 只给 token、没给 URL 时，它绑定的那个服务地址
     /// （PR #348 四审审查）：只记**目的地**，不记凭据。`QISHUI_SIGNER_TOKEN`
     /// 单独存在时无法从环境里看出它是给哪台服务配的，只能按首次生效时的
@@ -914,9 +924,11 @@ impl Default for Settings {
             active_signer: 0,
             flat_signer_config: false,
             flat_signer_token_was_empty: false,
+            signer_active_dropped: false,
             flat_signer_url_rejected: false,
             signer_env_url: String::new(),
             signer_env_selected: false,
+            signer_env_destination_unknown: false,
             cookie: String::new(),
             device_id: String::new(),
             iid: String::new(),
@@ -1064,13 +1076,6 @@ impl Settings {
                 // 免得「只给 token」的环境变量把凭据绑到兜底的内置服务上。
                 settings.flat_signer_url_rejected = !settings.signer_url.trim().is_empty()
                     && crate::signers::validate_signer_url(settings.signer_url.trim()).is_err();
-                // 被拒的那条地址要留下来：它就是用户本来想用的服务。归一化会把它
-                // 丢掉，镜像随之变成兜底的内置服务。
-                let rejected_url = if settings.flat_signer_url_rejected {
-                    Some(settings.signer_url.trim().to_string())
-                } else {
-                    None
-                };
                 let (env_url, env_url_rejected) = env_signer_url();
                 let env_url_present = env_url.is_some();
                 let env_token_present = std::env::var("QISHUI_SIGNER_TOKEN")
@@ -1097,13 +1102,31 @@ impl Settings {
                 // 新默认值，事先记下会与运行时镜像对不上、token 就补不进去了。
                 // 存的是剥掉 userinfo/query 的端点，可能真的进盘，不带凭据。
                 if settings.signer_env_selected && settings.signer_env_url.trim().is_empty() {
-                    // 绑定目的地 = 「env 的 token 是给哪台服务的」。用户配置里的地址
-                    // 被拒时记那条被拒的地址（脱敏后），不记镜像：镜像是兜底的内置
-                    // 服务，记它的话下次启动只给 token 时凭据就落到那台公共服务上。
-                    let binding = rejected_url
-                        .as_deref()
-                        .unwrap_or(settings.signer_url.as_str());
-                    settings.signer_env_url = crate::signers::display_endpoint(binding);
+                    // 绑定目的地 = 「env 的 token 是给哪台服务的」。
+                    // 能落盘的只有用户自己配的服务：env 指向没保存过的外部服务时，
+                    // 地址不该写进配置文件；用户配置里的地址被拒或被丢时，镜像是兜底
+                    // 的内置服务，记它等于下次启动只给 token 时把凭据发给那台公共服务。
+                    // 这两种情况都记不下目的地，改记「目的地不明」，凭据一律不发。
+                    let env_service_saved = env_url.as_deref().is_some_and(|url| {
+                        settings
+                            .signers
+                            .iter()
+                            .any(|service| service.url.trim() == url.trim())
+                    });
+                    let (target, known) = if env_url_present {
+                        (env_url.as_deref().unwrap_or_default(), env_service_saved)
+                    } else {
+                        (
+                            settings.signer_url.as_str(),
+                            !settings.flat_signer_url_rejected && !settings.signer_active_dropped,
+                        )
+                    };
+                    if known {
+                        settings.signer_env_url = crate::signers::display_endpoint(target);
+                        settings.signer_env_destination_unknown = false;
+                    } else {
+                        settings.signer_env_destination_unknown = true;
+                    }
                 }
                 LoadOutcome::Loaded {
                     settings,
@@ -1511,15 +1534,29 @@ impl Settings {
             // 目的地核对（PR #348 四审）：token 只属于它当初绑定的那台服务。
             // 用户切到别的保存条目后，环境里的 token 绝不能跟着配过去。
             let destination = self.signer_env_url.trim();
-            if !destination.is_empty()
-                && crate::signers::display_endpoint(self.signer_url.as_str()) != destination
-            {
-                // 记录的绑定目的地和当前服务对不上：token 是给那台服务的，不发。
+            if self.signer_env_destination_unknown || destination.is_empty() {
+                // 目的地未知（或没记下来）：token 是给某台服务配的，发到别处就是泄露。
                 log_event(
                     LogLevel::Warn,
                     LogTopic::App,
                     "env_signer_token_unbound",
-                    &[("reason", "destination_mismatch")],
+                    &[("reason", "destination_unknown")],
+                );
+                return;
+            }
+            let current = crate::signers::display_endpoint(self.signer_url.as_str());
+            if current != destination {
+                // 记录的绑定目的地和当前服务对不上：用户可能切过服务。token 是给
+                // 原来那台的，不发。两个端点都是脱敏后的，可以进日志。
+                log_event(
+                    LogLevel::Warn,
+                    LogTopic::App,
+                    "env_signer_token_unbound",
+                    &[
+                        ("reason", "destination_mismatch"),
+                        ("destination", destination),
+                        ("current", current),
+                    ],
                 );
                 return;
             }
@@ -1696,6 +1733,11 @@ impl Settings {
                 .iter()
                 .position(|service| service.url.trim() == url)
         });
+        // 原来激活的那条不在最终列表里了（地址非法被丢）：镜像是兜底的内置服务，
+        // 「用户本来用哪台」要单独记着。
+        if lookup_url.is_some() && resolved.is_none() {
+            self.signer_active_dropped = true;
+        }
         let target = resolved.unwrap_or(0);
         if self.active_signer != target {
             self.active_signer = target;
@@ -1717,6 +1759,7 @@ impl Settings {
     pub fn clear_signer_env_selection(&mut self) {
         self.signer_env_selected = false;
         self.signer_env_url.clear();
+        self.signer_env_destination_unknown = false;
         // 本次运行里也不再让环境变量接管：`flat_signer_config` 是加载时的
         // 「文件没有服务列表」标记，留着它会让下一次热重载又把 env 覆盖装回去。
         self.flat_signer_config = false;
@@ -2039,9 +2082,11 @@ impl Settings {
             active_signer: _,
             flat_signer_config: _,
             flat_signer_token_was_empty: _,
+            signer_active_dropped: _,
             flat_signer_url_rejected: _,
             signer_env_selected: _,
             signer_env_url: _,
+            signer_env_destination_unknown: _,
             device_id,
             iid,
             fp,
@@ -2657,17 +2702,76 @@ mod tests {
         let first = Settings::load_from(&path).merged_with_env();
         assert_eq!(first.signer_url, "https://env-signer.example/sign");
 
-        // 落盘的绑定目的地是用户被拒的那条地址，不是兜底的内置默认服务。
+        // 落盘记不下目的地（env 指向的是没保存过的服务），也不能拿兜底的内置
+        // 服务当目的地：留空 + 记「目的地不明」。
         let text = std::fs::read_to_string(&path).expect("read back");
         let value: serde_json::Value = serde_json::from_str(&text).expect("json");
-        let binding = value
-            .get("signer_env_url")
-            .and_then(|item| item.as_str())
-            .unwrap_or_default();
-        assert_ne!(binding, DEFAULT_SIGNER_URL, "{text}");
-        assert!(binding.contains("192.168"), "{binding}");
+        assert_eq!(
+            value
+                .get("signer_env_url")
+                .and_then(|item| item.as_str())
+                .unwrap_or_default(),
+            "",
+            "{text}"
+        );
+        assert!(
+            value
+                .get("signer_env_destination_unknown")
+                .and_then(|item| item.as_bool())
+                .unwrap_or(false),
+            "{text}"
+        );
 
         // 第二次启动：只给 token。目的地对不上，token 不落到内置服务上。
+        let _url = RestoredEnv::remove("QISHUI_SIGNER_URL");
+        let _token = RestoredEnv::set("QISHUI_SIGNER_TOKEN", "my-private-token");
+        let second = Settings::load_from(&path).merged_with_env();
+        assert_ne!(second.signer_token, "my-private-token");
+    }
+
+    /// 用户配置里的地址没有主机（`https://user:pass@`）时，落盘的绑定目的地不能
+    /// 是给用户看的占位串：那是文案，不是地址。记不下地址就记「目的地不明」，
+    /// 凭据只给 token 时靠这个标记挡住。
+    #[test]
+    fn env_binding_never_stores_a_display_placeholder() {
+        let _lock = crate::env_test_lock();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        std::fs::write(
+            &path,
+            r#"{"signer_url":"https://user:pass@","signer_token":""}"#,
+        )
+        .expect("write");
+
+        let _url = RestoredEnv::set("QISHUI_SIGNER_URL", "https://env-signer.example/sign");
+        let _token = RestoredEnv::remove("QISHUI_SIGNER_TOKEN");
+        let first = Settings::load_from(&path).merged_with_env();
+        assert_eq!(first.signer_url, "https://env-signer.example/sign");
+
+        // 配置文件里不能出现界面文案。
+        let text = std::fs::read_to_string(&path).expect("read back");
+        assert!(
+            !text.contains("无效地址"),
+            "配置文件里不能出现界面文案：{text}"
+        );
+        let value: serde_json::Value = serde_json::from_str(&text).expect("json");
+        assert_eq!(
+            value
+                .get("signer_env_url")
+                .and_then(|item| item.as_str())
+                .unwrap_or_default(),
+            "",
+            "{text}"
+        );
+        assert!(
+            value
+                .get("signer_env_destination_unknown")
+                .and_then(|item| item.as_bool())
+                .unwrap_or(false),
+            "{text}"
+        );
+
+        // 下次只给 token：目的地不明，凭据不发。
         let _url = RestoredEnv::remove("QISHUI_SIGNER_URL");
         let _token = RestoredEnv::set("QISHUI_SIGNER_TOKEN", "my-private-token");
         let second = Settings::load_from(&path).merged_with_env();
@@ -3285,9 +3389,6 @@ mod tests {
     /// 用户自己填的实例原样保留；旧地址配自定义 token 时只换地址，不动 token。
     #[test]
     fn keeps_user_supplied_signer() {
-        // 读配置会读环境变量（QISHUI_SIGNER_*）：与改环境变量的测试持同一把锁，
-        // 否则并行跑时可能读到别人正在改的值。
-        let _lock = crate::env_test_lock();
         let dir = std::env::temp_dir().join(format!("sodam-cfg-custom-{}", std::process::id()));
         let path = dir.join("config.json");
 
@@ -4109,9 +4210,11 @@ mod tests {
             active_signer: _,
             flat_signer_config: _,
             flat_signer_token_was_empty: _,
+            signer_active_dropped: _,
             flat_signer_url_rejected: _,
             signer_env_selected: _,
             signer_env_url: _,
+            signer_env_destination_unknown: _,
         } = &base;
 
         // 拿默认设置、只改一处；另外确认「这个字段改完设置真的变了」，
