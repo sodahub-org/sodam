@@ -1430,14 +1430,14 @@ mod tests {
         // 同步那遍清空必须在 stop_and_forget 返回时就已经生效——否则旧曲目
         // 会带着旧 track_id 被按新账号重新起报。
         //
-        // 没有音频线程：rx 绑给 `_`、活到测试结束，命令进缓冲区、send 成功，
-        // 但没人处理它——快照不会被任何别的路径改写，`playing` / `finished`
-        // 就只有 `clear_playback_state` 能清。（drop 掉 rx 的老写法不行：send
-        // 失败走 `record_error`，它自己就会把这两项写成 false，断言白测。）
+        // 没有音频线程：rx 绑给 `_rx`、活到测试结束，命令进缓冲区、send
+        // 成功，但没人处理它——快照不会被任何别的路径改写，`playing` /
+        // `finished` 就只有 `clear_playback_state` 能清。别图省事改成
+        // `let (tx, _)`：`_` 会立刻丢掉接收端，send 失败走 `record_error`，
+        // 它自己就会把这两项写成 false，断言白测。
         //
-        // 本测试 send 成功、不走 `record_error`（它恰恰会写 `error` /
-        // `error_seq`，顺带把 `playing` / `finished` 归零），`error` /
-        // `error_seq` 一直是默认值；`clear_playback_state` 也不清这两项，
+        // 本测试 send 成功、不走 `record_error`（它才会写 `error` /
+        // `error_seq`），这两项保持默认；`clear_playback_state` 也不清它们，
         // 所以不在断言范围。
         let (tx, _rx) = channel();
         let engine = PlaybackEngine {
