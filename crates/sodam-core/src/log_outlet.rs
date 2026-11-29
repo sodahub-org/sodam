@@ -2164,14 +2164,17 @@ mod tests {
         assert!(!lines[1].contains("user_10001"));
         assert!(lines[1].contains("track_id=song_999"));
 
+        // user_id 连键带值被替成 [REDACTED]，占位符会留在原位置。
         assert!(!lines[2].contains("user_id"));
         assert!(!lines[2].contains("123\""));
         assert!(!lines[2].contains("abc"));
-        assert!(lines[2].contains("INFO player play track=7"));
+        assert!(lines[2].contains("INFO player play"));
+        assert!(lines[2].contains("track=7"));
 
         assert!(!lines[3].contains("user_id"));
         assert!(!lines[3].contains("abc"));
-        assert!(lines[3].contains("DEBUG player play track=8"));
+        assert!(lines[3].contains("DEBUG player play"));
+        assert!(lines[3].contains("track=8"));
     }
 
     #[test]
