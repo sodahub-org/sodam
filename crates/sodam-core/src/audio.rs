@@ -1297,7 +1297,7 @@ mod tests {
         let seq_b = load("b", &path_b);
         let snap = wait_for(&engine, |snap| snap.load_seq == seq_b);
         assert_eq!(snap.track_id, "b");
-        assert!(!snap.error.is_empty(), "B 的文件不存在，应该装载失败");
+        assert!(!snap.error.is_empty(), "B 的文件解不开，应该装载失败");
         assert!(!snap.playing);
 
         engine.seek(1.0);
