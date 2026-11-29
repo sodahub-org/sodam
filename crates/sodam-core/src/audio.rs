@@ -1430,14 +1430,16 @@ mod tests {
         // 同步那遍清空必须在 stop_and_forget 返回时就已经生效——否则旧曲目
         // 会带着旧 track_id 被按新账号重新起报。
         //
-        // 没有音频线程：rx 留着不 drop，命令进缓冲区、send 成功，但没人会
-        // 处理它——快照不会被任何别的路径改写，`playing` / `finished` 就只有
-        // `clear_playback_state` 能清。（drop 掉 rx 的老写法不行：send 失败走
-        // `record_error`，它自己就会把这两项写成 false，断言白测。）
+        // 没有音频线程：rx 绑给 `_`、活到测试结束，命令进缓冲区、send 成功，
+        // 但没人处理它——快照不会被任何别的路径改写，`playing` / `finished`
+        // 就只有 `clear_playback_state` 能清。（drop 掉 rx 的老写法不行：send
+        // 失败走 `record_error`，它自己就会把这两项写成 false，断言白测。）
         //
-        // `record_error` / `clear_playback_state` 都不碰 error / error_seq，
-        // 这两项不在本测试的断言范围。
-        let (tx, rx) = channel();
+        // 本测试 send 成功、不走 `record_error`（它恰恰会写 `error` /
+        // `error_seq`，顺带把 `playing` / `finished` 归零），`error` /
+        // `error_seq` 一直是默认值；`clear_playback_state` 也不清这两项，
+        // 所以不在断言范围。
+        let (tx, _rx) = channel();
         let engine = PlaybackEngine {
             tx,
             snapshot: Arc::new(Mutex::new(PlaybackSnapshot {
@@ -1455,10 +1457,9 @@ mod tests {
             })),
             next_load: AtomicU64::new(1),
         };
+        // 不等任何人：返回的这一刻快照就必须已经是空的。种进去的每个字段
+        // 都带非默认值，清空的每一行被删这里都会红。
         engine.stop_and_forget();
-        drop(rx); // 命令永远没人处理，直接丢弃。
-                  // 不等任何人：返回的这一刻快照就必须已经是空的。种进去的每个字段
-                  // 都带非默认值，清空的每一行被删这里都会红。
         let soon = engine.snapshot();
         assert!(
             soon.track_id.is_empty(),
@@ -1473,6 +1474,32 @@ mod tests {
         assert!(!soon.finished, "完成标记同步归零");
         assert!(!soon.seek_pending, "跳转中标记同步归零");
         assert_eq!(soon.position_seconds, 0.0, "进度同步归零");
+    }
+
+    #[test]
+    fn stop_and_forget_clears_snapshot_when_worker_already_exited() {
+        // 回归：音频线程已退出时 send 失败（走 set_error / record_error，
+        // 只写 error 那几项、不碰 track_id），同步那遍清空就是唯一会生效的
+        // 清。UI 线程那截被删的话，没有音频线程兜底，这里立刻红。
+        let (tx, rx) = channel();
+        drop(rx);
+        let engine = PlaybackEngine {
+            tx,
+            snapshot: Arc::new(Mutex::new(PlaybackSnapshot {
+                track_id: "old-account".into(),
+                ..Default::default()
+            })),
+            next_load: AtomicU64::new(1),
+        };
+        engine.stop_and_forget();
+        let snap = engine.snapshot();
+        assert!(
+            snap.track_id.is_empty(),
+            "send 失败时同步那遍也要把曲目身份清掉"
+        );
+        // send 失败会走 set_error 记一条错误文案：这是既有的兜底行为，
+        // 不是这条路径的问题，这里只确认它确实发生（快照的 error 出口还活着）。
+        assert!(!snap.error.is_empty());
     }
 
     #[test]
