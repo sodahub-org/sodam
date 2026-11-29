@@ -22,4 +22,6 @@ futures-channel.workspace = true
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp", "gif"] }
 # 0.20 的 symphonia 解码器遇到「MP4 容器 + FLAC」会在初始化 seek 时报错并 panic
 # （rodio 内部 unreachable!()）；0.22 已修好，实测可直接解码 libresoda 解密后的文件
-rodio = { version = "0.22", default-features = false, features = ["playback", "flac", "mp3", "mp4"] }
+# wav 只给测试：装载成功/失败后的 seek 行为需要一个合法音频素材，测试运行期
+# 现造一小段 WAV，不往仓库里塞二进制（#360）。
+rodio = { version = "0.22", default-features = false, features = ["playback", "flac", "mp3", "mp4", "wav"] }
