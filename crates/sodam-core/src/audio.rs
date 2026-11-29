@@ -640,7 +640,7 @@ fn audio_thread(
                 }
                 _current_lease = None;
                 // 换了曲目就先断掉旧路径：装载失败时播放器已经没了，
-                // 但这条路径还指着上一首，拖进度条会拿它重建播放器（#360）。
+                // 但这条路径还指着上一首，拖进度条会拿它重建播放器。
                 current_path = None;
                 if output.is_none() {
                     match open_output(stream_error.clone()) {
@@ -1203,7 +1203,7 @@ mod tests {
 
     /// 一段能真正解码的 16-bit PCM 单声道 WAV。
     ///
-    /// 仓库里没有音频素材，测试运行期现造一段，避免提交二进制文件（#360）。
+    /// 仓库里没有音频素材，测试运行期现造一段，避免提交二进制文件。
     fn test_wav(seconds: u32) -> Vec<u8> {
         const RATE: u32 = 8_000;
         let frames = RATE * seconds;
@@ -1261,7 +1261,7 @@ mod tests {
         }
     }
 
-    /// #360：A 装载成功、B 装载失败后拖进度条，不能拿 A 的旧路径重建播放器。
+    /// A 装载成功后切到坏歌：装载失败，再拖进度条不能拿 A 的旧路径重建播放器。
     #[test]
     fn seek_after_failed_load_does_not_reopen_previous_track() {
         let dir = tempfile::tempdir().unwrap();
@@ -1321,16 +1321,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("cached.m4a");
         std::fs::write(&path, b"cached").unwrap();
-        let cached = CachedTrack {
-            lease: crate::cache::CacheLease::acquire(&path),
-            path,
-            quality: "test".into(),
-            preview: false,
-            quality_rank: None,
-            checked_rank: None,
-            unknown_probe: None,
-            preview_retry_blocked: false,
-        };
+        let cached = cached_track(&path);
         let seq = engine.load(
             TrackItem {
                 id: "failed".into(),

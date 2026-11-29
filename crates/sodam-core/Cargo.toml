@@ -23,6 +23,6 @@ image = { version = "0.25", default-features = false, features = ["jpeg", "png",
 rodio.workspace = true
 
 [dev-dependencies]
-# 测试要一段合法音频才能把「装载成功」跑到（#360）：运行期现造 WAV，
+# 测试要一段合法音频才能把「装载成功」跑到：运行期现造 WAV，
 # wav 解码只在测试构建里打开，正式产物不带。
 rodio = { workspace = true, features = ["wav"] }
