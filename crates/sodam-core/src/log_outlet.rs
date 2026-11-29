@@ -9,7 +9,7 @@
 //! - 首版六个话题：player / prefetch / audio / report / media / app；
 //! - 旧的环境变量开关（`SODAM_*_LOG`）只决定「写到多细」，把所属话题提到 DEBUG；
 //! - 写盘前切断 URL 查询串，抹去 Cookie、Authorization、x-helios、x-medusa、签名 token 与设备指纹（device_id）；
-//! - 账号 user_id 在 Info 级不写，只在 Debug 级写；
+//! - 账号 user_id 任何级别都不写进日志（#359）；
 //! - 连续重复的行折叠并附计数，避免错误风暴把日志撑爆。
 
 use std::collections::VecDeque;
@@ -56,7 +56,7 @@ pub enum Platform {
 /// 约束规则：
 /// - 仅支持 ERROR / WARN / INFO / DEBUG 四种级别；
 /// - 不提供「完全关闭日志」的选项，至少 ERROR 级不可关闭；
-/// - 账号 user_id 仅在 DEBUG 级输出，INFO/WARN/ERROR 级不输出。
+/// - 账号 user_id 任何级别都不输出（#359）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum LogLevel {
     Debug = 1,
@@ -679,11 +679,8 @@ pub fn redact_sensitive_credentials(text: &str) -> String {
     out
 }
 
-fn scrub_user_id_if_not_debug(line: &str) -> String {
-    if line.split(' ').nth(1) == Some("DEBUG") {
-        return line.to_string();
-    }
-
+/// 抹掉任意级别日志行里的账号 ID 字段（user_id / uid / account_id），#359。
+fn scrub_user_id(line: &str) -> String {
     let mut out = String::with_capacity(line.len());
     let bytes = line.as_bytes();
     let len = bytes.len();
@@ -767,7 +764,7 @@ impl<'a> LogRecord<'a> {
     }
 
     pub fn field(mut self, key: &'a str, value: impl ToString) -> Self {
-        if is_user_id_key(key) && self.level != LogLevel::Debug {
+        if is_user_id_key(key) {
             return self;
         }
         if is_sensitive_credential_key(key) {
@@ -1313,8 +1310,8 @@ impl LogOutlet {
             redacted
         };
 
-        // 3. user_id 在非 DEBUG 级别不写入
-        let sanitized = scrub_user_id_if_not_debug(&sanitized);
+        // 3. user_id 任何级别都不写入
+        let sanitized = scrub_user_id(&sanitized);
 
         // 4. 投递给写盘线程：重复行折叠与文件 IO 都在那边完成
         self.send_line(sanitized);
@@ -2080,52 +2077,54 @@ mod tests {
     }
 
     #[test]
-    fn test_user_id_omitted_in_info_and_included_in_debug() {
+    fn test_user_id_never_reaches_log_file() {
         let temp = tempfile::tempdir().unwrap();
         let outlet = LogOutlet::new(temp.path().to_path_buf());
         outlet.set_level(LogLevel::Debug);
 
-        // 1. INFO 级别：user_id 必须被剔除（即使内容中包含 "DEBUG" 文本）
+        // INFO 和 DEBUG 的字段里都不能有 user_id。
         let info_record = LogRecord::new(LogLevel::Info, LogTopic::Player, "start")
             .field("query", "DEBUG mode")
             .field("user_id", "user_10001")
             .field("track_id", "song_999");
         outlet.record(&info_record);
 
-        // 2. DEBUG 级别：user_id 允许输出
         let debug_record = LogRecord::new(LogLevel::Debug, LogTopic::Player, "debug_trace")
             .field("user_id", "user_10001")
             .field("track_id", "song_999");
         outlet.record(&debug_record);
 
-        // 3. user_id 带空格且引号包裹时必须被整段剔除，不能遗漏后半截
-        outlet.set_level(LogLevel::Info);
+        // 手写行里的 user_id 也要抹掉，带空格引号时不能漏后半截。
         outlet.write_line(
             r#"2026-10-25T12:00:00.000+08:00 INFO player play user_id="abc 123" track=7"#,
+        );
+        outlet.write_line(
+            r#"2026-10-25T12:00:00.000+08:00 DEBUG player play user_id="abc 123" track=8"#,
         );
 
         outlet.flush();
 
         let content = fs::read_to_string(outlet.log_file_path()).unwrap();
         let lines: Vec<&str> = content.lines().collect();
-        assert_eq!(lines.len(), 3);
+        assert_eq!(lines.len(), 4);
 
-        // 第一行 INFO：无 user_id
         assert!(lines[0].contains("INFO player start"));
         assert!(!lines[0].contains("user_10001"));
         assert!(lines[0].contains(r#"query="DEBUG mode""#));
         assert!(lines[0].contains("track_id=song_999"));
 
-        // 第二行 DEBUG：有 user_id
         assert!(lines[1].contains("DEBUG player debug_trace"));
-        assert!(lines[1].contains("user_id=user_10001"));
+        assert!(!lines[1].contains("user_10001"));
         assert!(lines[1].contains("track_id=song_999"));
 
-        // 第三行 INFO：带空格引号 user_id="abc 123" 整段剔除，不漏 123"
         assert!(!lines[2].contains("user_id"));
         assert!(!lines[2].contains("123\""));
         assert!(!lines[2].contains("abc"));
         assert!(lines[2].contains("INFO player play track=7"));
+
+        assert!(!lines[3].contains("user_id"));
+        assert!(!lines[3].contains("abc"));
+        assert!(lines[3].contains("DEBUG player play track=8"));
     }
 
     #[test]
@@ -2277,7 +2276,7 @@ mod tests {
     #[test]
     fn test_user_id_scrub_with_quotes() {
         let raw = r#"2026-10-25T12:00:00.000+08:00 INFO player play user_id="abc 123" track=7"#;
-        let scrubbed = scrub_user_id_if_not_debug(raw);
+        let scrubbed = scrub_user_id(raw);
         assert!(!scrubbed.contains("user_id"));
         assert!(!scrubbed.contains("123\""));
         assert!(!scrubbed.contains("abc"));
@@ -2287,7 +2286,7 @@ mod tests {
         );
 
         let raw_escaped = r#"2026-10-25T12:00:00.000+08:00 WARN player play user_id="user \"special\" 99" status=ok"#;
-        let scrubbed_escaped = scrub_user_id_if_not_debug(raw_escaped);
+        let scrubbed_escaped = scrub_user_id(raw_escaped);
         assert!(!scrubbed_escaped.contains("user_id"));
         assert!(!scrubbed_escaped.contains("special"));
         assert_eq!(

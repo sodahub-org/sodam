@@ -377,9 +377,9 @@ fn describe(result: libresoda::Result<serde_json::Value>) -> String {
     }
 }
 
-/// 身份日志只记 user_id：设备指纹属于敏感身份，一律不进日志（#359）。
+/// 身份日志不记账号 ID 和设备指纹（#359），只留非敏感的运行环境信息。
 fn identity_log_text(identity: &ApplogIdentity) -> String {
-    format!("user_id={:?}", identity.user_id)
+    format!("os={:?} app={:?}", identity.os_name, identity.app_version)
 }
 
 fn log_report(kind: &str, track_id: &str, result: &str) {
@@ -489,14 +489,17 @@ mod tests {
     }
 
     #[test]
-    fn identity_log_keeps_device_fingerprint_out() {
+    fn identity_log_keeps_ids_out() {
         let mut identity = ApplogIdentity::default();
         identity.user_id = "u-123".into();
         identity.device_id = "FP-MUST-NOT-LEAK".into();
+        identity.os_name = "test-os".into();
 
         let text = identity_log_text(&identity);
-        assert!(text.contains("u-123"));
+        assert!(text.contains("test-os"));
+        assert!(!text.contains("u-123"));
         assert!(!text.contains("FP-MUST-NOT-LEAK"));
+        assert!(!text.contains("user_id"));
         assert!(!text.contains("device_id"));
     }
 }
