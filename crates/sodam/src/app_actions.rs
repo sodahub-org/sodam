@@ -3636,10 +3636,10 @@ impl Root {
                     }
                 };
                 if done {
+                    // 播放、上报账本、队列与账号态在 clear_identity_state 里
+                    // 一并收掉（含 reset_playback_for_new_identity，换新身份
+                    // 的那套）。
                     root.clear_identity_state(cx);
-                    // 登出已经落盘：上报器也换回未登录身份，旧账号的曲目和历史
-                    // 不跟着下一个登录的人走。
-                    root.play_reporter.reset_identity(root.settings.clone());
                     // 备份不用在这里再写一次：保存本身在写锁内已经刷新过（#185）。
                     if sodam_core::config::env_cookie_present() {
                         root.set_status_text(root.tr(

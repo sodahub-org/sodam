@@ -556,9 +556,9 @@ mod tests {
         assert!(reporter.played_media().is_empty(), "空快照不能翻出旧历史");
         assert_eq!(reporter.played_ms(), 0, "空快照不能记出时长");
 
-        // 新账号开始听：上一账号的 a / b 都不许回来，新曲从这一拍重新计时，
-        // 之前攒的 3000ms 不能被带进新账号的账（track 变更那拍按 last_observe
-        // 起算，空档不会算进新账号）。
+        // 新账号开始听：上一账号的 a / b 都不许回来，之前攒的时长也不能带
+        // 过来。空档也算不进新账号——切曲那一拍的 delta 只记给上一首，而上一首
+        // 已被清空（没有落点），新曲从 0 起算；超长单拍另有 MAX_TICK_MS 截断。
         let t_new = t0 + Duration::from_millis(35_000);
         reporter.observe_at(&snapshot("c", 0.0, true), t_new);
         reporter.observe_at(

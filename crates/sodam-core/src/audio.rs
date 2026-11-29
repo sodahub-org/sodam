@@ -136,7 +136,10 @@ enum Command {
     Toggle,
     Play,
     Pause,
-    Stop,
+    /// 停止播放；`forget` 为 true 时连快照里的曲目身份一起清掉。
+    Stop {
+        forget: bool,
+    },
     SetVolume(f32),
     /// 跳转到指定秒数
     Seek {
@@ -265,27 +268,19 @@ impl PlaybackEngine {
     }
 
     pub fn stop(&self) {
-        self.send(Command::Stop);
+        self.send(Command::Stop { forget: false });
     }
 
     /// 连快照里的曲目身份一起清掉（`stop` 只停音频，`track_id` 还留着）。
     ///
     /// 退出登录 / 换号后走这里：UI 的下一拍心跳会拿空 `track_id` 喂播放上报，
     /// 上报器就不会把已经换过账号的旧曲目重新认成当前曲目、再发一轮 start。
+    ///
+    /// 清空动作在音频线程处理 Stop 的那把锁里做，不在 UI 线程抢着清：命令队列
+    /// 是 FIFO，UI 线程先清、音频线程后处理排在 Stop 之前的 Load，会把旧曲目
+    /// 原样写回快照——忘掉的动作必须排在所有更早的命令之后才作数。
     pub fn stop_and_forget(&self) {
-        if let Ok(mut snap) = self.snapshot.lock() {
-            snap.track_id.clear();
-            snap.title.clear();
-            snap.quality.clear();
-            snap.quality_rank = None;
-            snap.preview = false;
-            snap.playing = false;
-            snap.finished = false;
-            snap.seek_pending = false;
-            snap.position_seconds = 0.0;
-            snap.duration_seconds = 0.0;
-        }
-        self.send(Command::Stop);
+        self.send(Command::Stop { forget: true });
     }
 
     pub fn set_volume(&self, volume: f32) {
@@ -353,6 +348,19 @@ fn initial_volume(saved: f32, override_value: Option<&str>) -> f32 {
         .filter(|value| value.is_finite())
         .unwrap_or(if saved.is_finite() { saved } else { 1.0 })
         .clamp(0.0, 1.0)
+}
+
+/// 把快照里「这是哪首歌」的几个字段清掉（时长、进度一并归零）。
+///
+/// 换账号 / 登出后调用：曲目身份一空，UI 心跳喂给上报器的就是空曲目，
+/// 旧账号的歌不会再被认成当前曲目重新起报。
+fn forget_current_track(snap: &mut PlaybackSnapshot) {
+    snap.track_id.clear();
+    snap.title.clear();
+    snap.quality.clear();
+    snap.quality_rank = None;
+    snap.preview = false;
+    snap.duration_seconds = 0.0;
 }
 
 fn load_failed(
@@ -749,7 +757,7 @@ fn audio_thread(
                     sync_progress(&state, current);
                 }
             }
-            Command::Stop => {
+            Command::Stop { forget } => {
                 if let Some(current) = player.take() {
                     current.stop();
                 }
@@ -760,6 +768,11 @@ fn audio_thread(
                     snap.finished = false;
                     snap.seek_pending = false;
                     snap.position_seconds = 0.0;
+                    if forget {
+                        // 连曲目身份一起清：排在 Stop 之前的 Load 可能刚把旧曲目
+                        // 写回快照，这里在音频线程同一把锁里统一收掉。
+                        forget_current_track(&mut snap);
+                    }
                 }
             }
             Command::Seek { seconds, track_id } => {
@@ -1374,6 +1387,53 @@ mod tests {
         assert!(!snap.playing && !snap.finished);
         assert!(!snap.error.is_empty());
         assert_eq!(snap.error_seq, 1);
+    }
+
+    #[test]
+    fn stop_and_forget_beats_a_queued_load() {
+        // 回归：换号瞬间恰有一条已进队、未处理的 Load。忘掉的动作必须排在
+        // 它之后（音频线程同一把锁里清），否则旧曲目会被写回快照、按新账号
+        // 重新起报。
+        let engine =
+            PlaybackEngine::with_output(1.0, |_| Err(rodio::DeviceSinkError::NoDevice), || None);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("queued.m4a");
+        std::fs::write(&path, b"queued").unwrap();
+        let cached = CachedTrack {
+            path: path.clone(),
+            quality: "lossless".into(),
+            preview: false,
+            quality_rank: None,
+            checked_rank: None,
+            unknown_probe: None,
+            preview_retry_blocked: false,
+            lease: crate::cache::CacheLease::acquire(&path),
+        };
+        engine.load(
+            TrackItem {
+                id: "old-account".into(),
+                ..Default::default()
+            },
+            cached,
+        );
+        // Load 还在队列里就发忘掉：命令队列 FIFO，忘掉会排在 Load 之后处理。
+        engine.stop_and_forget();
+        // 等 Load 也被处理掉（load_seq 前进），此刻快照里不许再有旧曲目。
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            if engine.snapshot().load_seq >= 1 || std::time::Instant::now() > deadline {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let snap = engine.snapshot();
+        assert!(snap.load_seq >= 1, "排队的 Load 要先于断言被处理");
+        assert!(
+            snap.track_id.is_empty(),
+            "排队的旧装载不能在忘掉之后写回曲目身份"
+        );
+        assert!(snap.title.is_empty());
+        assert!(!snap.playing && !snap.finished);
     }
 
     #[test]
