@@ -1430,10 +1430,14 @@ mod tests {
         // 同步那遍清空必须在 stop_and_forget 返回时就已经生效——否则旧曲目
         // 会带着旧 track_id 被按新账号重新起报。
         //
-        // 音频线程直接不存在（rx 已 drop）：send 必失败，谁也不会替 UI 线程
-        // 收拾，这个测试只验同步那一遍，删了它必红。
+        // 没有音频线程：rx 留着不 drop，命令进缓冲区、send 成功，但没人会
+        // 处理它——快照不会被任何别的路径改写，`playing` / `finished` 就只有
+        // `clear_playback_state` 能清。（drop 掉 rx 的老写法不行：send 失败走
+        // `record_error`，它自己就会把这两项写成 false，断言白测。）
+        //
+        // `record_error` / `clear_playback_state` 都不碰 error / error_seq，
+        // 这两项不在本测试的断言范围。
         let (tx, rx) = channel();
-        drop(rx);
         let engine = PlaybackEngine {
             tx,
             snapshot: Arc::new(Mutex::new(PlaybackSnapshot {
@@ -1452,6 +1456,7 @@ mod tests {
             next_load: AtomicU64::new(1),
         };
         engine.stop_and_forget();
+        drop(rx); // 命令永远没人处理，直接丢弃。
         // 不等任何人：返回的这一刻快照就必须已经是空的。种进去的每个字段
         // 都带非默认值，清空的每一行被删这里都会红。
         let soon = engine.snapshot();
