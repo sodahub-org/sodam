@@ -1786,6 +1786,10 @@ impl Root {
                                         root.session = Some(Session::new(&root.settings));
                                     }
                                 }
+                                // 新账号的 Cookie 已经生效，上报器也得当场换人：
+                                // 旧账号的当前曲目、历史记录和 user_id 都清掉。
+                                // 不清的话，新账号的第一首歌会接着旧账号的账算（#355）。
+                                root.play_reporter.reset_identity(root.settings.clone());
                                 // 扫码登录成功：解除登出记号，环境变量补全恢复（#192）。
                                 root.env_cookie_opted_out = false;
                                 // 换了一份登录凭据：旧账号的不可播结论与逐曲冷却
@@ -3632,6 +3636,9 @@ impl Root {
                 };
                 if done {
                     root.clear_identity_state(cx);
+                    // 登出已经落盘：上报器也换回「没登录」的身份。这样旧账号的
+                    // 曲目和历史不会跟着下一个登录的人走（#355）。
+                    root.play_reporter.reset_identity(root.settings.clone());
                     // 备份不用在这里再写一次：保存本身在写锁内已经刷新过（#185）。
                     if sodam_core::config::env_cookie_present() {
                         root.set_status_text(root.tr(

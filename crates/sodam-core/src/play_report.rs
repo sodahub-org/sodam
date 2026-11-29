@@ -68,11 +68,7 @@ pub struct PlayReporter {
 
 impl PlayReporter {
     pub fn new(settings: Settings) -> Self {
-        let identity = ApplogIdentity {
-            device_id: settings.device_id.trim().to_string(),
-            os_name: std::env::consts::OS.to_string(),
-            ..Default::default()
-        };
+        let identity = identity_for(&settings);
         Self {
             settings,
             identity,
@@ -101,6 +97,21 @@ impl PlayReporter {
     pub fn apply_settings(&mut self, settings: Settings) {
         self.identity.device_id = settings.device_id.trim().to_string();
         self.settings = settings;
+    }
+
+    /// 换账号：把当前曲目、历史记录和播放状态全清掉，再换成新账号的设置。
+    ///
+    /// 上报器手里还攥着上一个账号的曲目、累计毫秒和 `user_id`。不清的话，
+    /// 新账号的第一首歌会接着旧账号的账算，旧账号的历史也会被抄进
+    /// `played_media`，等于把歌记到了别人头上。
+    pub fn reset_identity(&mut self, settings: Settings) {
+        self.identity = identity_for(&settings);
+        self.settings = settings;
+        self.current = None;
+        self.records.clear();
+        self.was_playing = false;
+        // 计时起点也跟着换：旧账号的上一拍不再参与新账号的计算。
+        self.last_observe = Instant::now();
     }
 
     /// 喂一拍播放快照（UI 心跳热档 200ms、空闲档 1s）。
@@ -355,6 +366,15 @@ impl PlayReporter {
     }
 }
 
+/// 从设置里取出上报用的初始身份（`user_id` 等账号信息要等账号信息读回来再补）。
+fn identity_for(settings: &Settings) -> ApplogIdentity {
+    ApplogIdentity {
+        device_id: settings.device_id.trim().to_string(),
+        os_name: std::env::consts::OS.to_string(),
+        ..Default::default()
+    }
+}
+
 /// 用 `Soda` 里的设备指纹补齐身份（调用方只保证 `device_id` / `user_id` 有值）。
 fn effective_identity(soda: &Soda, identity: &ApplogIdentity) -> ApplogIdentity {
     let mut effective = ApplogIdentity::from_soda(soda);
@@ -488,5 +508,40 @@ mod tests {
         assert_eq!(played[1].media_id, "a");
         assert_eq!(played[1].played_ms, 3000);
         assert_eq!(played[1].duration_seconds, 120);
+    }
+
+    #[test]
+    fn reset_identity_clears_current_and_history() {
+        let mut reporter = PlayReporter::silent(Settings::default());
+        let t0 = Instant::now();
+        reporter.observe_at(&snapshot("a", 0.0, true), t0);
+        reporter.observe_at(&snapshot("a", 1.0, true), t0 + Duration::from_millis(1000));
+        reporter.observe_at(&snapshot("a", 2.0, true), t0 + Duration::from_millis(2000));
+        // 换到 b：a 进历史，b 成为当前曲目。
+        reporter.observe_at(&snapshot("b", 0.0, true), t0 + Duration::from_millis(3000));
+        reporter.observe_at(&snapshot("b", 1.0, true), t0 + Duration::from_millis(4000));
+        assert_eq!(reporter.played_media().len(), 2, "换号前历史和当前曲目都在");
+        reporter.set_user_id("user-a");
+        assert_eq!(reporter.identity.user_id, "user-a");
+
+        let settings = Settings {
+            cookie: "sessionid_ss=b".to_string(),
+            device_id: "device-b".to_string(),
+            ..Default::default()
+        };
+        reporter.reset_identity(settings);
+
+        assert!(reporter.current.is_none(), "当前曲目要清掉");
+        assert!(reporter.records.is_empty(), "历史记录要清掉");
+        assert!(reporter.played_media().is_empty(), "上报用的播放列表也要空");
+        assert!(!reporter.was_playing, "旧账号的播放状态不能留下");
+        assert_eq!(reporter.played_ms(), 0);
+        assert!(!reporter.progress_reported());
+        assert_eq!(reporter.settings.cookie, "sessionid_ss=b", "要换上新设置");
+        assert_eq!(reporter.identity.device_id, "device-b");
+        assert!(
+            reporter.identity.user_id.is_empty(),
+            "旧账号的 user_id 不能留下"
+        );
     }
 }
