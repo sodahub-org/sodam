@@ -1205,6 +1205,20 @@ mod tests {
         assert_eq!(initial_volume(3.0, None), 1.0);
     }
 
+    /// 测试里到处要用的那份装载描述：档位未知、非试听、按路径拿租约。
+    fn cached_track(path: &std::path::Path) -> CachedTrack {
+        CachedTrack {
+            path: path.to_path_buf(),
+            quality: "test".into(),
+            preview: false,
+            quality_rank: None,
+            checked_rank: None,
+            unknown_probe: None,
+            preview_retry_blocked: false,
+            lease: crate::cache::CacheLease::acquire(path),
+        }
+    }
+
     #[test]
     fn audio_thread_acknowledges_failed_loads_and_accepts_retries() {
         let dir = tempfile::tempdir().unwrap();
@@ -1415,52 +1429,31 @@ mod tests {
         // 回归：命令是异步的，音频线程处理 Stop 之前心跳就可能跑一拍。
         // 同步那遍清空必须在 stop_and_forget 返回时就已经生效——否则旧曲目
         // 会带着旧 track_id 被按新账号重新起报。
-        let engine =
-            PlaybackEngine::with_output(1.0, |_| Err(rodio::DeviceSinkError::NoDevice), || None);
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("loaded.m4a");
-        std::fs::write(&path, b"loaded").unwrap();
-        let cached = CachedTrack {
-            path: path.clone(),
-            quality: "lossless".into(),
-            preview: false,
-            quality_rank: None,
-            checked_rank: None,
-            unknown_probe: None,
-            preview_retry_blocked: false,
-            lease: crate::cache::CacheLease::acquire(&path),
-        };
-        engine.load(
-            TrackItem {
-                id: "old-account".into(),
+        //
+        // 音频线程直接不存在（rx 已 drop）：send 必失败，谁也不会替 UI 线程
+        // 收拾，这个测试只验同步那一遍，删了它必红。
+        let (tx, rx) = channel();
+        drop(rx);
+        let engine = PlaybackEngine {
+            tx,
+            snapshot: Arc::new(Mutex::new(PlaybackSnapshot {
+                track_id: "old-account".into(),
+                playing: true,
+                position_seconds: 12.0,
                 ..Default::default()
-            },
-            cached,
-        );
-        // 先让 Load 真正写进快照，待清对象得先在场，断言才有牙。
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-        loop {
-            let snap = engine.snapshot();
-            if (snap.load_seq >= 1 && !snap.track_id.is_empty())
-                || std::time::Instant::now() > deadline
-            {
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(10));
-        }
-        assert!(
-            engine.snapshot().track_id == "old-account",
-            "前置：旧曲目要先写进快照，断言才有意义"
-        );
+            })),
+            next_load: AtomicU64::new(1),
+        };
         engine.stop_and_forget();
-        // 不等音频线程：返回的这一刻快照就必须已经是空的。
+        // 不等任何人：返回的这一刻快照就必须已经是空的。
         let soon = engine.snapshot();
         assert!(
             soon.track_id.is_empty(),
-            "发命令之前快照就必须清掉曲目身份，音频线程还没处理 Stop 也算数"
+            "发命令之前就要清掉曲目身份，音频线程收不到命令也算数"
         );
-        assert!(!soon.playing, "播放态同步归零");
-        assert_eq!(soon.position_seconds, 0.0);
+        assert!(!soon.playing, "在播状态同步归零");
+        assert!(!soon.finished, "完成标记同步归零");
+        assert_eq!(soon.position_seconds, 0.0, "进度同步归零");
     }
 
     #[test]
@@ -1473,16 +1466,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("queued.m4a");
         std::fs::write(&path, b"queued").unwrap();
-        let cached = CachedTrack {
-            path: path.clone(),
-            quality: "lossless".into(),
-            preview: false,
-            quality_rank: None,
-            checked_rank: None,
-            unknown_probe: None,
-            preview_retry_blocked: false,
-            lease: crate::cache::CacheLease::acquire(&path),
-        };
+        let cached = cached_track(&path);
         engine.load(
             TrackItem {
                 id: "old-account".into(),
