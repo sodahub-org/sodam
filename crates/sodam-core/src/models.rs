@@ -551,16 +551,15 @@ pub fn parse_lrc(raw: &str) -> Vec<LyricLine> {
                 text: text.clone(),
             });
         }
-        // 一行塞几千个逐字标签的脏数据：留前 500 个足够唱，剩下的不再算。
-        // 先按时间排再截：标签乱序时留下的是最早那 500 个，而不是文档里靠前的。
-        // 截断后 `text` 仍比词长，逐字轴按 `text` 的字符数铺，末尾几个字由
-        // `build_char_timeline` 的均分兜住，不会卡在最后一个亮不起来的字上。
+        // 先按时间排：截断要留最早的那 500 个，而不是文档里靠前的。
         words.sort_by(|a, b| a.start_seconds.total_cmp(&b.start_seconds));
-        words.truncate(LYRICS_MAX_WORDS);
         // 行结束时间：优先用行级时长（`[start,duration]` 里的 duration），
         // 没给时长时取逐字词里最晚的结束时间。
         // 不能直接取 `words.last().end_seconds`：按 start 排序不等于按 end 排序，
         // 末尾那个词的结束时间不一定最大。
+        //
+        // 必须在截断**之前**算：这一行的结束时间由整行决定，截掉尾巴不该把
+        // 行尾提前——否则最后几个字拿到零长度区间，永远亮不起来。
         let end_seconds = match line_duration {
             Some(duration) if duration > 0.0 => start_seconds + duration,
             _ => words
@@ -568,6 +567,10 @@ pub fn parse_lrc(raw: &str) -> Vec<LyricLine> {
                 .map(|word| word.end_seconds)
                 .fold(start_seconds, f64::max),
         };
+        // 一行塞几千个逐字标签的脏数据：留前 500 个足够唱，剩下的不再算。
+        // 截断后 `text` 仍比词长，逐字轴按 `text` 的字符数铺，末尾几个字由
+        // `build_char_timeline` 的均分兜住，不会卡在最后一个亮不起来的字上。
+        words.truncate(LYRICS_MAX_WORDS);
         lines.push(LyricLine::new(
             start_seconds,
             end_seconds,
@@ -1069,6 +1072,23 @@ mod tests {
             .chars_revealed(1.0)
             .expect("裁断之后逐字轴还得能用");
         assert!(done <= total);
+    }
+
+    /// 没有声明行时长时，行尾由**全部**逐字标签决定：截掉第 500 个之后的词
+    /// 不能让行提前结束，否则最后几个字拿到零长度区间，永远亮不起来。
+    #[test]
+    fn truncating_words_does_not_pull_the_line_end_earlier() {
+        let mut raw = String::from("[00:00.00]");
+        for index in 0..501 {
+            raw.push_str(&format!("<{},1000,0>字", index * 1000));
+        }
+        let lines = parse_lrc(&raw);
+        assert_eq!(lines[0].words.len(), LYRICS_MAX_WORDS);
+        assert!(
+            (lines[0].end_seconds - 501.0).abs() < 1e-6,
+            "行尾要按全部 501 个标签算，实际 {}",
+            lines[0].end_seconds
+        );
     }
 
     /// 外推：同一拍快照内按本地时钟连续推进，快照变化时重新锚定。

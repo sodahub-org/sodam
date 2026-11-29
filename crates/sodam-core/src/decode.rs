@@ -76,11 +76,12 @@ pub fn svg_within_limit(bytes: &[u8], max_edge: u32) -> bool {
 /// * 宽高都给了绝对长度 → 那就是渲染尺寸，`viewBox` 只是坐标系，不参与判断
 ///   （小图标配一个大坐标系很常见，按 viewBox 拒会误伤）；
 /// * 有一边是百分比或干脆没给 → 渲染尺寸算不出来，把读得出的边和 `viewBox`
-///   一起看，取其中最大的那条。`width="30000" height="100%"` 这样也要拦住。
+///   一起看，取其中最大的那条。百分比按 `viewBox` 的对应边折算（`3000%` 配
+///   1000 的 `viewBox` 就是 30000），`width="30000" height="100%"` 也要拦住。
 ///
-/// 只认 `width` / `height` / `viewBox` 三种写法（贡献者图和封面缓存里的矢量图
-/// 都是这三种）。`style="width:30000px"` 这类 CSS 写法这里不解析，读不出就
-/// 放行——这道闸的目标是拦住「明说了自己很大」的图，不是做完整的 SVG 解析器。
+/// 只认 `width` / `height` / `viewBox` 三种属性。`style="width:30000px"` 这类
+/// CSS 写法这里不解析，读不出就放行——这道闸的目标是拦住「明说了自己很大」的
+/// 图，不是做完整的 SVG 解析器。
 fn svg_largest_side(bytes: &[u8]) -> Option<f64> {
     let head = &bytes[..bytes.len().min(SVG_HEAD_BYTES)];
     let text = String::from_utf8_lossy(head);
@@ -88,68 +89,183 @@ fn svg_largest_side(bytes: &[u8]) -> Option<f64> {
     let rest = &text[open + "<svg".len()..];
     let tag = &rest[..rest.find('>')?];
 
-    let width = attr_value(tag, "width").and_then(absolute_length);
-    let height = attr_value(tag, "height").and_then(absolute_length);
-    if let (Some(width), Some(height)) = (width, height) {
+    let attrs = parse_attrs(tag);
+    let width = attr(&attrs, "width").map_or(Length::Unknown, parse_length);
+    let height = attr(&attrs, "height").map_or(Length::Unknown, parse_length);
+    if let (Length::Px(width), Length::Px(height)) = (width, height) {
         return Some(width.max(height));
     }
-    let mut sides: Vec<f64> = [width, height].into_iter().flatten().collect();
-    if let Some((width, height)) = attr_value(tag, "viewBox").and_then(view_box_size) {
+    let view_box = attr(&attrs, "viewBox").and_then(view_box_size);
+
+    // 百分比接着 viewBox 折算；相对单位（em / ex）算不出像素，当没写。
+    let resolved = [
+        (width, view_box.map(|(width, _)| width)),
+        (height, view_box.map(|(_, height)| height)),
+    ]
+    .into_iter()
+    .filter_map(|(length, basis)| match length {
+        Length::Px(px) => Some(px),
+        Length::Percent(percent) => basis.map(|basis| percent / 100.0 * basis),
+        Length::Unknown => None,
+    });
+    let mut sides: Vec<f64> = resolved.collect();
+    if let Some((width, height)) = view_box {
         sides.extend([width, height]);
     }
     sides.into_iter().max_by(f64::total_cmp)
 }
 
-/// 开标签里 `name="值"` / `name='值'` 的值。`name` 必须是完整属性名
-/// （`idwidth` 里的 `width` 不算）。
-fn attr_value<'a>(tag: &'a str, name: &str) -> Option<&'a str> {
+/// 开标签的属性表，按 XML 的规矩读：**引号里的内容不算属性名**。
+///
+/// 逐字符扫，不走「搜索属性名」那套：`data-note='width="30000"'` 里的 `width`
+/// 只是另一个属性的值，搜出来会误判成 `width="30000"`。
+fn parse_attrs(tag: &str) -> Vec<(&str, &str)> {
+    let mut attrs = Vec::new();
     let mut rest = tag;
-    while let Some(index) = rest.find(name) {
-        let head_ok = rest[..index]
-            .chars()
-            .next_back()
-            .is_none_or(|prev| !is_name_char(prev));
-        rest = &rest[index + name.len()..];
-        if !head_ok {
+    while !rest.is_empty() {
+        rest = rest.trim_start();
+        if rest.is_empty() || rest.starts_with('/') {
+            break;
+        }
+        let name_end = rest
+            .find(|character: char| character.is_whitespace() || character == '=')
+            .unwrap_or(rest.len());
+        if name_end == 0 {
+            // 既不是名字也不是分隔符（孤零零一个 `=` 之类）：吃掉一个字符往前走。
+            rest = &rest[rest.chars().next().map_or(1, char::len_utf8)..];
             continue;
         }
-        let Some(value) = rest.trim_start().strip_prefix('=') else {
+        let name = &rest[..name_end];
+        rest = &rest[name_end..];
+        let Some(after_eq) = rest.strip_prefix('=') else {
             continue;
         };
-        let value = value.trim_start();
-        let quote = value.chars().next()?;
-        if quote != '"' && quote != '\'' {
-            continue;
-        }
-        let body = &value[1..];
-        return body.find(quote).map(|end| &body[..end]);
+        let (value, tail) = read_value(after_eq.trim_start());
+        attrs.push((name, value));
+        rest = tail;
     }
-    None
+    attrs
 }
 
-fn is_name_char(character: char) -> bool {
-    character.is_ascii_alphanumeric() || character == '-' || character == '_'
+/// 读一个属性值：带引号的读到配对引号为止，裸值读到空白为止。
+fn read_value(text: &str) -> (&str, &str) {
+    let quote = text
+        .chars()
+        .next()
+        .filter(|character| *character == '"' || *character == '\'');
+    let Some(quote) = quote else {
+        let end = text.find(char::is_whitespace).unwrap_or(text.len());
+        return (&text[..end], &text[end..]);
+    };
+    let body = &text[quote.len_utf8()..];
+    match body.find(quote) {
+        Some(end) => (&body[..end], &body[end + quote.len_utf8()..]),
+        None => (body, ""),
+    }
 }
 
-/// `640` / `640px` 这类绝对长度；百分比、`em` 这类相对单位返回 `None`。
-fn absolute_length(value: &str) -> Option<f64> {
-    let value = value.trim();
+fn attr<'a>(attrs: &[(&'a str, &'a str)], name: &str) -> Option<&'a str> {
+    attrs
+        .iter()
+        .find(|(key, _)| *key == name)
+        .map(|(_, value)| *value)
+}
+
+/// 一个声明长度，读出来是什么量纲。
+#[derive(Clone, Copy)]
+enum Length {
+    /// 绝对长度，已换算成像素。
+    Px(f64),
+    /// 百分比：只有配上 `viewBox` 的对应边才算得出像素。
+    Percent(f64),
+    /// 读不出（相对单位、空值、非法数字）。
+    Unknown,
+}
+
+/// `640` / `24pt` 这类绝对长度换算成像素；百分比单独标出来；其余当读不出。
+///
+/// 单位换算按 CSS 的 96dpi 约定：`1in = 96px`、`1pt = 4/3 px`、`1pc = 16px`。
+/// 渲染器认这些单位，所以这里也得认，否则 `width="30000pt"` 会被当成读不出
+/// 而放行。
+fn parse_length(value: &str) -> Length {
+    let value = decode_char_refs(value.trim());
     let digits: String = value
         .chars()
         .take_while(|character| character.is_ascii_digit() || *character == '.')
         .collect();
-    let number: f64 = digits.parse().ok()?;
-    let unit = value[digits.len()..].trim();
-    if unit.is_empty() || unit.eq_ignore_ascii_case("px") {
-        Some(number)
-    } else {
-        None
+    let Ok(number) = digits.parse::<f64>() else {
+        return Length::Unknown;
+    };
+    let unit = value[digits.len()..].trim().to_ascii_lowercase();
+    match unit.as_str() {
+        "" | "px" => Length::Px(number),
+        "pt" => Length::Px(number * 4.0 / 3.0),
+        "pc" => Length::Px(number * 16.0),
+        "in" => Length::Px(number * 96.0),
+        "cm" => Length::Px(number * 96.0 / 2.54),
+        "mm" => Length::Px(number * 96.0 / 25.4),
+        "q" => Length::Px(number * 96.0 / 25.4 / 4.0),
+        "%" => Length::Percent(number),
+        _ => Length::Unknown,
+    }
+}
+
+/// 还原 XML 字符引用：`&#51;` / `&#x33;` / 五个预定义实体。
+///
+/// 渲染器读的是**解析后**的值，`width="&#51;0000"` 在它眼里就是 30000。
+/// 这里不还原，等于给这条上限留了个后门。
+fn decode_char_refs(value: &str) -> String {
+    if !value.contains('&') {
+        return value.to_string();
+    }
+    let mut out = String::with_capacity(value.len());
+    let mut rest = value;
+    while let Some(index) = rest.find('&') {
+        out.push_str(&rest[..index]);
+        let tail = &rest[index..];
+        let Some(end) = tail.find(';') else {
+            out.push_str(tail);
+            return out;
+        };
+        match decode_entity(&tail[1..end]) {
+            Some(decoded) => {
+                out.push(decoded);
+                rest = &tail[end + 1..];
+            }
+            None => {
+                out.push('&');
+                rest = &tail[1..];
+            }
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+fn decode_entity(entity: &str) -> Option<char> {
+    match entity {
+        "amp" => Some('&'),
+        "lt" => Some('<'),
+        "gt" => Some('>'),
+        "quot" => Some('"'),
+        "apos" => Some('\''),
+        _ => {
+            let number = entity.strip_prefix('#')?;
+            let code = match number
+                .strip_prefix('x')
+                .or_else(|| number.strip_prefix('X'))
+            {
+                Some(hex) => u32::from_str_radix(hex, 16).ok()?,
+                None => number.parse::<u32>().ok()?,
+            };
+            char::from_u32(code)
+        }
     }
 }
 
 /// `viewBox="0 0 30000 30000"` 的后两个数就是宽高。
 fn view_box_size(value: &str) -> Option<(f64, f64)> {
-    let numbers: Vec<f64> = value
+    let numbers: Vec<f64> = decode_char_refs(value)
         .split(|character: char| character == ',' || character.is_whitespace())
         .filter(|part| !part.is_empty())
         .filter_map(|part| part.parse::<f64>().ok())
@@ -246,6 +362,46 @@ mod tests {
         // 反过来，宽高自己超限照样拒，跟 viewBox 无关。
         let svg = br#"<svg width="9000" height="9000" viewBox="0 0 24 24"></svg>"#;
         assert!(!svg_within_limit(svg, MAX_IMAGE_EDGE));
+    }
+
+    /// 百分比按 viewBox 的对应边折算：`3000%` 配 1000 的坐标系就是 30000，
+    /// 不能因为「百分比算不出像素」就放行。
+    #[test]
+    fn percentage_sizes_resolve_against_the_viewbox() {
+        let svg = br#"<svg width="3000%" height="3000%" viewBox="0 0 1000 1000"></svg>"#;
+        assert!(!svg_within_limit(svg, MAX_IMAGE_EDGE));
+        let svg = br#"<svg width="100%" height="100%" viewBox="0 0 800 200"></svg>"#;
+        assert!(svg_within_limit(svg, MAX_IMAGE_EDGE));
+    }
+
+    /// 渲染器认 CSS 绝对单位：`30000pt` 是 40000px，不能当成「读不出」放行。
+    #[test]
+    fn absolute_units_are_converted_before_the_check() {
+        assert!(!svg_within_limit(
+            br#"<svg width="30000pt" height="1"></svg>"#,
+            MAX_IMAGE_EDGE
+        ));
+        assert!(svg_within_limit(
+            br#"<svg width="24pt" height="24pt"></svg>"#,
+            MAX_IMAGE_EDGE
+        ));
+    }
+
+    /// XML 字符引用要先还原：`&#51;0000` 在渲染器眼里就是 `30000`。
+    #[test]
+    fn character_references_are_decoded_before_the_check() {
+        let svg = br#"<svg width="&#51;0000" height="1"></svg>"#;
+        assert!(!svg_within_limit(svg, MAX_IMAGE_EDGE));
+        let svg = br#"<svg width="&#x33;0000" height="1"></svg>"#;
+        assert!(!svg_within_limit(svg, MAX_IMAGE_EDGE));
+    }
+
+    /// 别的属性值里写着 `width="30000"` 不算数：那是值，不是属性。
+    #[test]
+    fn attribute_names_inside_quoted_values_are_ignored() {
+        let svg = br#"<svg data-note='width="30000"' width="32" height="32"></svg>"#;
+        assert!(svg_within_limit(svg, MAX_IMAGE_EDGE));
+        assert_eq!(svg_largest_side(svg), Some(32.0));
     }
 
     /// `id="width"` 这种值里的字符串不能被当成属性名。
