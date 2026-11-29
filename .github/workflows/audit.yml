@@ -62,12 +62,13 @@ jobs:
               return str(text).replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
 
           def step_summary(line):
+              path = os.environ.get("GITHUB_STEP_SUMMARY")
+              if not path:
+                  return
               try:
-                  path = os.environ.get("GITHUB_STEP_SUMMARY")
-                  if path:
-                      with open(path, "a", encoding="utf-8") as handle:
-                          handle.write(f"- {line}\n")
-              except Exception:
+                  with open(path, "a", encoding="utf-8") as handle:
+                      handle.write(f"- {line}\n")
+              except OSError:
                   pass  # summary 只是锦上添花，写不了不影响门禁
 
           def skip(reason):
