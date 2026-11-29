@@ -2170,11 +2170,13 @@ mod tests {
         assert!(!lines[2].contains("abc"));
         assert!(lines[2].contains("INFO player play"));
         assert!(lines[2].contains("track=7"));
+        assert!(lines[2].contains("[REDACTED]"));
 
         assert!(!lines[3].contains("user_id"));
         assert!(!lines[3].contains("abc"));
         assert!(lines[3].contains("DEBUG player play"));
         assert!(lines[3].contains("track=8"));
+        assert!(lines[3].contains("[REDACTED]"));
     }
 
     #[test]
