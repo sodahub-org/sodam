@@ -1113,12 +1113,22 @@ impl Settings {
                             .iter()
                             .any(|service| service.url.trim() == url.trim())
                     });
+                    // 上次落盘时目的地就不知道（用户配置的地址被拒 / 被丢）：那次的
+                    // 镜像已经是兜底的内置服务，除非用户后来自己填了一台非内置的
+                    // 服务，否则「目的地不明」要一直算数——不然第二次启动就会把
+                    // 兜底服务当成目的地。
+                    let mirror_is_user_service =
+                        !Settings::is_builtin_signer(settings.signer_url.trim());
+                    let unknown_before =
+                        settings.signer_env_destination_unknown && !mirror_is_user_service;
                     let (target, known) = if env_url_present {
                         (env_url.as_deref().unwrap_or_default(), env_service_saved)
                     } else {
                         (
                             settings.signer_url.as_str(),
-                            !settings.flat_signer_url_rejected && !settings.signer_active_dropped,
+                            !settings.flat_signer_url_rejected
+                                && !settings.signer_active_dropped
+                                && !unknown_before,
                         )
                     };
                     if known {
