@@ -549,10 +549,11 @@ pub fn parse_lrc(raw: &str) -> Vec<LyricLine> {
             });
         }
         // 一行塞几千个逐字标签的脏数据：留前 500 个足够唱，剩下的不再算。
+        // 先按时间排再截：标签乱序时留下的是最早那 500 个，而不是文档里靠前的。
         // 截断后 `text` 仍比词长，逐字轴按 `text` 的字符数铺，末尾几个字由
         // `build_char_timeline` 的均分兜住，不会卡在最后一个亮不起来的字上。
-        words.truncate(LYRICS_MAX_WORDS);
         words.sort_by(|a, b| a.start_seconds.total_cmp(&b.start_seconds));
+        words.truncate(LYRICS_MAX_WORDS);
         // 行结束时间：优先用行级时长（`[start,duration]` 里的 duration），
         // 没给时长时取逐字词里最晚的结束时间。
         // 不能直接取 `words.last().end_seconds`：按 start 排序不等于按 end 排序，

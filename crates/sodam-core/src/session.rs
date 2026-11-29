@@ -684,6 +684,24 @@ fn exceeds_audio_cap(declared: i64, written: u64) -> bool {
     written > MAX_AUDIO_BYTES || (declared > 0 && declared as u64 > MAX_AUDIO_BYTES)
 }
 
+/// 体积越线时交出去的结论。点播与升级两条路只是动作与措辞不同，数字同源。
+fn oversized_audio(
+    what: &str,
+    declared: i64,
+    written: u64,
+    action: crate::failure::RecoveryAction,
+) -> crate::failure::PlaybackFailure {
+    use crate::failure::{PlaybackFailure, Retryability, Stage};
+    PlaybackFailure::new(
+        Stage::Transfer,
+        Retryability::Never,
+        action,
+        format!(
+            "{what}超过上限（服务端声明 {declared} 字节，盘上 {written} 字节，上限 {MAX_AUDIO_BYTES} 字节）"
+        ),
+    )
+}
+
 /// 续传发生时把传输事实记进日志（resumed_from / transferred / total_len）：
 /// 「transferred 是否明显小于 total_len」由看日志的人判断——有值就说明这次
 /// 是接在上次那段字节后面补的。点播与升级两条路共用（#243）。
@@ -1207,14 +1225,11 @@ impl Session {
         // 同一首再下一遍还是这么大，跳过比反复重试有用。
         if exceeds_audio_cap(info.size, written) {
             let _ = std::fs::remove_file(&part);
-            return Err(PlaybackFailure::new(
-                Stage::Transfer,
-                Retryability::Never,
+            return Err(oversized_audio(
+                "音频体积",
+                info.size,
+                written,
                 RecoveryAction::PickAnother,
-                format!(
-                    "音频体积超过上限（服务端声明 {} 字节，盘上 {written} 字节，上限 {MAX_AUDIO_BYTES} 字节）",
-                    info.size
-                ),
             ));
         }
         if written == 0 || is_truncated_download(info.size, written) {
@@ -1417,14 +1432,11 @@ impl Session {
             if current.preview {
                 record_preview_upgrade_attempt(&quality_path, &path, current.quality_rank);
             }
-            return Err(PlaybackFailure::new(
-                Stage::Transfer,
-                Retryability::Never,
+            return Err(oversized_audio(
+                "升级音频体积",
+                info.size,
+                written,
                 RecoveryAction::Nothing,
-                format!(
-                    "升级音频体积超过上限（服务端声明 {} 字节，盘上 {written} 字节，上限 {MAX_AUDIO_BYTES} 字节）",
-                    info.size
-                ),
             ));
         }
         if written == 0 || is_truncated_download(info.size, written) {
@@ -1535,6 +1547,9 @@ impl Session {
     }
 
     /// 获取歌词，并保留原始增强 LRC 中的逐字时间轴。
+    ///
+    /// 裁断在 [`crate::models::parse_lrc`] 里做（收到就裁，不等渲染）。这里只补
+    /// 一条 Warn：整份被裁过时留个痕，翻日志能看出「为什么歌词少了」。
     pub fn lyrics(
         &self,
         track: &crate::models::TrackItem,
@@ -1546,7 +1561,22 @@ impl Session {
         };
         let response = libresoda::soda::track::fetch_web_track_v2(&self.pumpkin, track_id)
             .map_err(|err| anyhow::anyhow!("获取歌词失败: {err}"))?;
-        Ok(crate::models::parse_lrc(&response.lyric.content))
+        let raw = &response.lyric.content;
+        let lines = crate::models::parse_lrc(raw);
+        if raw.len() > crate::models::LYRICS_MAX_BYTES
+            || lines.len() >= crate::models::LYRICS_MAX_LINES
+        {
+            use crate::log_outlet::{log_event, LogLevel, LogTopic};
+            let bytes = raw.len().to_string();
+            let line_count = lines.len().to_string();
+            log_event(
+                LogLevel::Warn,
+                LogTopic::App,
+                "lyrics_truncated",
+                &[("bytes", bytes.as_str()), ("lines", line_count.as_str())],
+            );
+        }
+        Ok(lines)
     }
 
     pub fn soda(&self) -> &Soda {

@@ -1217,16 +1217,13 @@ impl Root {
                 (13.0, wrap_line, 8.0),
             ]
             .into_iter()
-            .map(|(start, text, duration)| sodam_core::models::LyricLine {
-                start_seconds: start,
-                end_seconds: start + duration,
-                text: text.to_string(),
+            .map(|(start, text, duration)| {
                 // 前 70% 的字只占 40% 时长，最后 30% 的字占 60% 时长。
                 //
                 // 真实歌词里每字的演唱时长差异很大（拖长音 vs 快词）。这样构造能
                 // 回归两件事：末字不能"唰"一下掠过（按字推进才对），以及末字
                 // 恰好走到行结束。
-                words: {
+                let words = {
                     let chars: Vec<char> = text.chars().collect();
                     let split = (chars.len() * 7 / 10).max(1);
                     let mut words = Vec::with_capacity(chars.len());
@@ -1246,8 +1243,8 @@ impl Root {
                         at += span;
                     }
                     words
-                },
-                has_word_timeline: true,
+                };
+                LyricLine::new(start, start + duration, text.to_string(), words, true)
             })
             .collect::<Vec<_>>();
             // 歌词页在没有当前曲目时会提前返回占位页，所以样张模式也塞一首假曲目。

@@ -7509,17 +7509,17 @@ mod tests {
     }
 
     fn line(start: f64, end: f64, has_word_timeline: bool) -> LyricLine {
-        LyricLine {
-            start_seconds: start,
-            end_seconds: end,
-            text: "测试".to_string(),
-            words: vec![LyricWord {
+        LyricLine::new(
+            start,
+            end,
+            "测试".to_string(),
+            vec![LyricWord {
                 start_seconds: start,
                 end_seconds: end,
                 text: "测试".to_string(),
             }],
             has_word_timeline,
-        }
+        )
     }
 
     /// 只有"有逐字轴且还没走到行尾"才算需要 60fps。

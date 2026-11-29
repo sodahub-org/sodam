@@ -69,6 +69,10 @@ pub fn svg_within_limit(bytes: &[u8], max_edge: u32) -> bool {
 }
 
 /// 从 `<svg ...>` 开标签里读出声明的宽高（像素）；读不出来返回 `None`。
+///
+/// 只认 `width` / `height` / `viewBox` 三种写法（贡献者图和封面缓存里的矢量图
+/// 都是这三种）。`style="width:30000px"` 这类 CSS 写法这里不解析，读不出就
+/// 放行——这道闸的目标是拦住「明说了自己很大」的图，不是做完整的 SVG 解析器。
 fn svg_declared_size(bytes: &[u8]) -> Option<(f64, f64)> {
     let head = &bytes[..bytes.len().min(SVG_HEAD_BYTES)];
     let text = String::from_utf8_lossy(head);
