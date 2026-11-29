@@ -1457,8 +1457,8 @@ mod tests {
         };
         engine.stop_and_forget();
         drop(rx); // 命令永远没人处理，直接丢弃。
-        // 不等任何人：返回的这一刻快照就必须已经是空的。种进去的每个字段
-        // 都带非默认值，清空的每一行被删这里都会红。
+                  // 不等任何人：返回的这一刻快照就必须已经是空的。种进去的每个字段
+                  // 都带非默认值，清空的每一行被删这里都会红。
         let soon = engine.snapshot();
         assert!(
             soon.track_id.is_empty(),
