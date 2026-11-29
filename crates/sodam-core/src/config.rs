@@ -1555,7 +1555,7 @@ impl Settings {
                     &[
                         ("reason", "destination_mismatch"),
                         ("destination", destination),
-                        ("current", current),
+                        ("current", current.as_str()),
                     ],
                 );
                 return;
@@ -1728,7 +1728,7 @@ impl Settings {
         let lookup_url = original_active
             .filter(|url| !url.is_empty())
             .or(migrated_active_url);
-        let resolved = lookup_url.and_then(|url| {
+        let resolved = lookup_url.as_deref().and_then(|url| {
             self.signers
                 .iter()
                 .position(|service| service.url.trim() == url)
