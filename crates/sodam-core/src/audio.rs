@@ -1438,21 +1438,35 @@ mod tests {
             tx,
             snapshot: Arc::new(Mutex::new(PlaybackSnapshot {
                 track_id: "old-account".into(),
+                title: "旧账号的歌".into(),
                 playing: true,
                 position_seconds: 12.0,
+                duration_seconds: 180.0,
+                quality: "无损".into(),
+                quality_rank: Some(3),
+                preview: true,
+                finished: true,
+                seek_pending: true,
                 ..Default::default()
             })),
             next_load: AtomicU64::new(1),
         };
         engine.stop_and_forget();
-        // 不等任何人：返回的这一刻快照就必须已经是空的。
+        // 不等任何人：返回的这一刻快照就必须已经是空的。种进去的每个字段
+        // 都带非默认值，清空的每一行被删这里都会红。
         let soon = engine.snapshot();
         assert!(
             soon.track_id.is_empty(),
             "发命令之前就要清掉曲目身份，音频线程收不到命令也算数"
         );
+        assert!(soon.title.is_empty(), "标题跟曲目身份一起清");
+        assert!(soon.quality.is_empty(), "档位文案跟曲目身份一起清");
+        assert_eq!(soon.quality_rank, None, "档位分数跟曲目身份一起清");
+        assert!(!soon.preview, "试听标记跟曲目身份一起清");
+        assert_eq!(soon.duration_seconds, 0.0, "时长跟曲目身份一起清");
         assert!(!soon.playing, "在播状态同步归零");
         assert!(!soon.finished, "完成标记同步归零");
+        assert!(!soon.seek_pending, "跳转中标记同步归零");
         assert_eq!(soon.position_seconds, 0.0, "进度同步归零");
     }
 
