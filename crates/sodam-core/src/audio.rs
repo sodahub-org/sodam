@@ -276,10 +276,20 @@ impl PlaybackEngine {
     /// 退出登录 / 换号后走这里：UI 的下一拍心跳会拿空 `track_id` 喂播放上报，
     /// 上报器就不会把已经换过账号的旧曲目重新认成当前曲目、再发一轮 start。
     ///
-    /// 清空动作在音频线程处理 Stop 的那把锁里做，不在 UI 线程抢着清：命令队列
-    /// 是 FIFO，UI 线程先清、音频线程后处理排在 Stop 之前的 Load，会把旧曲目
-    /// 原样写回快照——忘掉的动作必须排在所有更早的命令之后才作数。
+    /// 清两遍，各挡一个窗口：
+    /// * UI 线程先同步清一遍——命令是异步的，音频线程醒过来之前心跳就可能
+    ///   跑一拍，这时快照必须已经是空的，不然旧曲目会按新身份重新起报；
+    ///   音频线程已退出的极端情况下，send 失败，这一遍就是唯一会生效的清。
+    /// * 音频线程处理 Stop 时（`forget` 标志）再清一遍——排在 Stop 之前的
+    ///   Load 会把旧曲目写回快照，只有队列里这一次清才挡得住。
     pub fn stop_and_forget(&self) {
+        if let Ok(mut snap) = self.snapshot.lock() {
+            forget_current_track(&mut snap);
+            snap.playing = false;
+            snap.finished = false;
+            snap.seek_pending = false;
+            snap.position_seconds = 0.0;
+        }
         self.send(Command::Stop { forget: true });
     }
 
@@ -1418,10 +1428,15 @@ mod tests {
         );
         // Load 还在队列里就发忘掉：命令队列 FIFO，忘掉会排在 Load 之后处理。
         engine.stop_and_forget();
-        // 等 Load 也被处理掉（load_seq 前进），此刻快照里不许再有旧曲目。
+        // 等真正的终态：Load 已被处理（load_seq 前进）**且**快照为空（Stop 的
+        // 忘掉也处理完）。只等 load_seq 会在 Stop 处理前放行，撞上 Load 刚写
+        // 回的旧曲目，测试偶发假失败。
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
         loop {
-            if engine.snapshot().load_seq >= 1 || std::time::Instant::now() > deadline {
+            let snap = engine.snapshot();
+            if (snap.load_seq >= 1 && snap.track_id.is_empty() && !snap.playing)
+                || std::time::Instant::now() > deadline
+            {
                 break;
             }
             std::thread::sleep(std::time::Duration::from_millis(10));
