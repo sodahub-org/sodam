@@ -644,6 +644,7 @@ fn sanitize_config_value(value: &mut serde_json::Value) -> Vec<String> {
         "search_history_enabled",
         "detailed_logs",
         "signer_env_selected",
+        "signer_env_destination_unknown",
     ] {
         drop_unless(key, &is_bool);
     }
@@ -1076,6 +1077,12 @@ impl Settings {
                 // 免得「只给 token」的环境变量把凭据绑到兜底的内置服务上。
                 settings.flat_signer_url_rejected = !settings.signer_url.trim().is_empty()
                     && crate::signers::validate_signer_url(settings.signer_url.trim()).is_err();
+                // 被拒的那条地址就是用户本来想用的服务，记下来（脱敏后落盘）。
+                let rejected_url = if settings.flat_signer_url_rejected {
+                    Some(settings.signer_url.trim().to_string())
+                } else {
+                    None
+                };
                 let (env_url, env_url_rejected) = env_signer_url();
                 let env_url_present = env_url.is_some();
                 let env_token_present = std::env::var("QISHUI_SIGNER_TOKEN")
@@ -1101,42 +1108,52 @@ impl Settings {
                 // 绑定地址在归一化之后取（PR #348 四审）：旧默认地址会被迁移改写成
                 // 新默认值，事先记下会与运行时镜像对不上、token 就补不进去了。
                 // 存的是剥掉 userinfo/query 的端点，可能真的进盘，不带凭据。
-                if settings.signer_env_selected && settings.signer_env_url.trim().is_empty() {
-                    // 绑定目的地 = 「env 的 token 是给哪台服务的」。
-                    // 能落盘的只有用户自己配的服务：env 指向没保存过的外部服务时，
-                    // 地址不该写进配置文件；用户配置里的地址被拒或被丢时，镜像是兜底
-                    // 的内置服务，记它等于下次启动只给 token 时把凭据发给那台公共服务。
-                    // 这两种情况都记不下目的地，改记「目的地不明」，凭据一律不发。
-                    let env_service_saved = env_url.as_deref().is_some_and(|url| {
-                        settings
-                            .signers
-                            .iter()
-                            .any(|service| service.url.trim() == url.trim())
-                    });
-                    // 上次落盘时目的地就不知道（用户配置的地址被拒 / 被丢）：那次的
-                    // 镜像已经是兜底的内置服务，除非用户后来自己填了一台非内置的
-                    // 服务，否则「目的地不明」要一直算数——不然第二次启动就会把
-                    // 兜底服务当成目的地。
-                    let mirror_is_user_service =
-                        !Settings::is_builtin_signer(settings.signer_url.trim());
-                    let unknown_before =
-                        settings.signer_env_destination_unknown && !mirror_is_user_service;
-                    let (target, known) = if env_url_present {
-                        (env_url.as_deref().unwrap_or_default(), env_service_saved)
+                // 目的地 = env 的 token 是给哪台服务的。
+                // · env 给了 URL：目的地是那台服务。它在用户已保存的列表里 → 目的地
+                //   可落盘；不在（外部服务）→ 地址不落盘，目的地不明。
+                // · env 只给 token：目的地是用户自己配的服务（当前镜像）。这条被拒
+                //   或被丢过、上次就记下「目的地不明」而镜像还是内置兜底服务 → 目的地
+                //   不明。只给 token 时凭据一律不发。
+                let env_service_saved = env_url.as_deref().is_some_and(|url| {
+                    settings
+                        .signers
+                        .iter()
+                        .any(|service| service.url.trim() == url.trim())
+                });
+                // 用户配置里的地址被拒时，他本来想用的就是那条地址（脱敏端点）；
+                // 连主机都算不出来（地址没有主机）就记不下，只能算目的地不明。
+                let rejected_endpoint = rejected_url
+                    .as_deref()
+                    .map(crate::signers::display_endpoint)
+                    .filter(|endpoint| *endpoint != crate::signers::INVALID_SIGNER_DISPLAY);
+                let mirror_is_builtin = Settings::is_builtin_signer(settings.signer_url.trim());
+                let destination_known = if env_url_rejected {
+                    // env 指的地址没过校验：token 原本是给那台服务的，目的地不明。
+                    false
+                } else if env_url_present {
+                    env_service_saved
+                } else if rejected_endpoint.is_some() {
+                    true
+                } else if settings.flat_signer_url_rejected || settings.signer_active_dropped {
+                    false
+                } else {
+                    !(settings.signer_env_destination_unknown && mirror_is_builtin)
+                };
+                settings.signer_env_destination_unknown = !destination_known;
+                // 目的地可落盘时才写绑定地址；写过的不覆盖，那是上一次留下的信息
+                // （被拒的那条地址就是靠它挡住下一次启动）。
+                if (settings.signer_env_selected || settings.flat_signer_config)
+                    && destination_known
+                    && settings.signer_env_url.trim().is_empty()
+                {
+                    let target = if env_url_present {
+                        env_url.as_deref().unwrap_or_default()
+                    } else if let Some(endpoint) = rejected_endpoint.as_deref() {
+                        endpoint
                     } else {
-                        (
-                            settings.signer_url.as_str(),
-                            !settings.flat_signer_url_rejected
-                                && !settings.signer_active_dropped
-                                && !unknown_before,
-                        )
+                        settings.signer_url.as_str()
                     };
-                    if known {
-                        settings.signer_env_url = crate::signers::display_endpoint(target);
-                        settings.signer_env_destination_unknown = false;
-                    } else {
-                        settings.signer_env_destination_unknown = true;
-                    }
+                    settings.signer_env_url = crate::signers::display_endpoint(target);
                 }
                 LoadOutcome::Loaded {
                     settings,
@@ -1572,9 +1589,6 @@ impl Settings {
             }
             self.signer_token = token;
             self.signer_env_selected = true;
-            if self.signer_env_url.trim().is_empty() {
-                self.signer_env_url = crate::signers::display_endpoint(self.signer_url.as_str());
-            }
         }
     }
 
@@ -2693,8 +2707,8 @@ mod tests {
     }
 
     /// 跨启动也不能把 env token 绑到兜底的内置服务上：第一次启动时配置文件里的
-    /// 地址非法、env 给了合法地址，落盘的绑定目的地记的是被拒的那条地址（不是
-    /// 镜像）；第二次启动只给 token 时目的地对不上，凭据就不发。
+    /// 地址非法、env 给了合法地址，env 指向的是没保存过的服务，目的地记不下，
+    /// 落盘的是「目的地不明」；第二次启动只给 token 时凭据就不发。
     #[test]
     fn env_token_not_redirected_to_fallback_after_restart() {
         let _lock = crate::env_test_lock();
@@ -2928,17 +2942,19 @@ mod tests {
     #[test]
     fn sanitizer_drops_wrong_typed_signer_env_fields() {
         let mut value: serde_json::Value = serde_json::from_str(
-            r#"{"cookie":"keep-cookie","theme":"dark","signer_env_selected":"yes","signer_env_url":7}"#,
+            r#"{"cookie":"keep-cookie","theme":"dark","signer_env_selected":"yes","signer_env_url":7,"signer_env_destination_unknown":"yes"}"#,
         )
         .unwrap();
         let dropped = sanitize_config_value(&mut value);
         assert!(dropped.contains(&"signer_env_selected".to_string()));
         assert!(dropped.contains(&"signer_env_url".to_string()));
+        assert!(dropped.contains(&"signer_env_destination_unknown".to_string()));
         let settings: Settings = serde_json::from_value(value).unwrap();
         assert_eq!(settings.cookie, "keep-cookie");
         assert_eq!(settings.theme, "dark");
         assert!(!settings.signer_env_selected);
         assert!(settings.signer_env_url.is_empty());
+        assert!(!settings.signer_env_destination_unknown);
     }
 
     /// 排队落盘不会复活 Cookie（PR #348 四审 L233/L234，并入 main 的
