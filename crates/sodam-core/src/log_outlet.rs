@@ -8,8 +8,8 @@
 //! - 级别仅 ERROR / WARN / INFO / DEBUG；时间戳带本地时区偏移；
 //! - 首版六个话题：player / prefetch / audio / report / media / app；
 //! - 旧的环境变量开关（`SODAM_*_LOG`）只决定「写到多细」，把所属话题提到 DEBUG；
-//! - 写盘前切断 URL 查询串，抹去 Cookie、Authorization、x-helios、x-medusa、签名 token 与设备指纹（device_id）；
-//! - 账号 user_id 任何级别都不写进日志，日志可以放心贴给别人；
+//! - 写盘前切断 URL 查询串，抹去 Cookie、Authorization、x-helios、x-medusa、签名 token 与设备身份；
+//! - 账号 user_id 和设备身份（device_id / iid / fp / install_id）任何级别都不写进日志；
 //! - 连续重复的行折叠并附计数，避免错误风暴把日志撑爆。
 
 use std::collections::VecDeque;
@@ -402,10 +402,8 @@ pub fn is_sensitive_credential_key(key: &str) -> bool {
     let lower = key.to_ascii_lowercase();
     // 签名设备身份是一整套：device_id / iid / fp / install_id，账号 ID 也一样。
     // 只挡其中一个，剩下的参数哪天被拼进日志就漏了。
-    let is_device_identity = matches!(
-        lower.as_str(),
-        "device_id" | "iid" | "fp" | "login_install_id"
-    ) || lower.ends_with("_device_id")
+    let is_device_identity = matches!(lower.as_str(), "device_id" | "iid" | "fp" | "install_id")
+        || lower.ends_with("_device_id")
         || lower.ends_with("-device_id")
         || lower.ends_with("_install_id")
         || lower.ends_with("-install_id");
@@ -580,13 +578,14 @@ pub fn redact_sensitive_credentials(text: &str) -> String {
                         j += ch.len_utf8();
                     } else if b == b'\\' {
                         // 只有值边界上的 \" 才算收尾：内部的 \" 要跳过，否则 token:"a\"b"
-                        // 只遮住半截。嵌套 JSON 的值后面常跟 } ] :，也算边界。
+                        // 只遮住半截。嵌套 JSON 的值后面常跟 } / ]，也算边界。
+                        // 冒号不在此列：值里出现 \": 时截在这里会把后半截留在日志里。
                         if j + 1 < len && bytes[j + 1] == quote {
                             let after = j + 2;
                             if after >= len
                                 || matches!(
                                     bytes[after],
-                                    b' ' | b'\t' | b'"' | b';' | b',' | b'}' | b']' | b':'
+                                    b' ' | b'\t' | b'"' | b';' | b',' | b'}' | b']'
                                 )
                             {
                                 j += 2;
@@ -1996,10 +1995,15 @@ mod tests {
         assert!(is_sensitive_credential_key("iid"));
         assert!(is_sensitive_credential_key("fp"));
         assert!(is_sensitive_credential_key("login_install_id"));
+        assert!(is_sensitive_credential_key("install_id"));
         assert!(!is_sensitive_credential_key("device"));
 
         let redacted = redact_sensitive_credentials("device_id=FP-SHOULD-NOT-LEAK");
         assert!(!redacted.contains("FP-SHOULD-NOT-LEAK"));
+        assert!(redacted.contains("[REDACTED]"));
+
+        let redacted = redact_sensitive_credentials("install_id=INSTALL-SHOULD-NOT-LEAK");
+        assert!(!redacted.contains("INSTALL-SHOULD-NOT-LEAK"));
         assert!(redacted.contains("[REDACTED]"));
     }
 
@@ -2069,6 +2073,11 @@ mod tests {
             "嵌套结构的收尾括号要留下: {redacted}"
         );
         assert!(redacted.ends_with('"'), "字段收尾引号要留下: {redacted}");
+
+        // 值里的 \": 不是边界：从这里截断会把后半截留在日志里。
+        let with_colon = redact_sensitive_credentials(r#"token:"SECRET_A\":SECRET_B""#);
+        assert!(!with_colon.contains("SECRET_A"));
+        assert!(!with_colon.contains("SECRET_B"));
     }
 
     #[test]
