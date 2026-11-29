@@ -1406,7 +1406,11 @@ impl Settings {
             .as_deref()
             .map(str::trim)
             .filter(|value| !value.is_empty())
-            .map(str::to_string);
+            .map(str::to_string)
+            // 环境变量也是入口（#356）：非法地址不进镜像，和表单、配置文件走同一条
+            // 校验。放进来的话它会被当成「当前在用的服务」抄进 `signer_env_url`，
+            // 那份要落盘，等于把界面占位串写进配置。
+            .filter(|url| crate::signers::validate_signer_url(url).is_ok());
         let env_token = env_token
             .as_deref()
             .map(str::trim)
@@ -1451,6 +1455,11 @@ impl Settings {
             self.signer_env_selected = true;
             self.signer_env_url = crate::signers::display_endpoint(self.signer_url.as_str());
         } else if let Some(token) = env_token {
+            // 连一个合法地址都没有时，env token 无处可绑（#356）：地址是空的或
+            // 被上面的校验挡掉，这时候记绑定地址只会写进一句「无效地址」。
+            if crate::signers::validate_signer_url(self.signer_url.as_str()).is_err() {
+                return;
+            }
             // 只有 token：旧扁平配置且加载时文件 token 显式为空（文件里的
             // 非空值优先），或 env 选中过（迁移后资格保留，轮换即时生效）。
             let eligible_flat = self.flat_signer_config
@@ -2482,6 +2491,36 @@ mod tests {
         assert_eq!(settings.signers.len(), 1);
         assert_eq!(settings.signers[0].url, "https://a.example.com/sign");
         assert_eq!(settings.active_signer, 0);
+    }
+
+    /// 环境变量里的签名地址也要过校验（#356）：非法地址不进镜像，也就不会被
+    /// 当成「当前在用的服务」抄进 `signer_env_url`（那份要落盘）。
+    #[test]
+    fn env_signer_url_must_pass_validation() {
+        let _lock = crate::env_test_lock();
+        let _url = RestoredEnv::set("QISHUI_SIGNER_URL", "http://192.168.1.10:8899/sign");
+        let _token = RestoredEnv::set("QISHUI_SIGNER_TOKEN", "env-token");
+
+        // 旧扁平配置（文件里没有服务列表）：本来会被 env 接管。
+        let mut settings = Settings {
+            flat_signer_config: true,
+            signer_url: String::new(),
+            signer_token: String::new(),
+            ..Default::default()
+        };
+        settings.apply_signer_env();
+
+        // 内网明文 http 不进镜像，也没记下 env 绑定地址。
+        assert_ne!(settings.signer_url, "http://192.168.1.10:8899/sign");
+        assert!(
+            !settings.signer_env_url.contains("192.168"),
+            "非法地址不该写进要落盘的绑定地址：{}",
+            settings.signer_env_url
+        );
+        assert!(
+            !settings.signer_env_selected,
+            "地址被拒就不算 env 接管，资格不该置位"
+        );
     }
 
     /// 签名 env 补全（PR #348 二轮/三轮审查）的安全规则：

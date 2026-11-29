@@ -59,11 +59,12 @@ impl Language {
         Self::english_text(key).unwrap_or(key)
     }
 
-    /// 运行时拼出来的文案：命中词典就翻译，没命中原样返回。
+    /// 运行时拼出来的文案：命中词典就翻，没命中原样返回。
     ///
     /// 给展示函数那种「大部分是主机名、个别是固定占位」的返回值用（#356）：
-    /// `无效地址` 在词典里有英文，主机名这种就不该被翻译。
-    pub fn text_owned(self, text: &str) -> String {
+    /// `无效地址` 在词典里有英文，主机名这种不该被翻译。名字说的是规则
+    /// （查到就翻，查不到给原文），不是「返回一个 String」。
+    pub fn localized_or_raw(self, text: &str) -> String {
         if self.resolved().is_zh() {
             return text.to_string();
         }
@@ -1245,26 +1246,26 @@ mod tests {
                 "英文词典缺少这条签名地址错误：{key}"
             );
         }
-        // 展示占位也走同一本词典（`text_owned`）。
+        // 展示占位也走同一本词典（`localized_or_raw`）。
         assert_eq!(
             Language::english_text(sodam_core::signers::INVALID_SIGNER_DISPLAY),
             Some("Invalid address")
         );
     }
 
-    /// `text_owned` 只翻词典里有的，主机名这类原样返回（#356）。
+    /// `localized_or_raw` 只翻词典里有的，主机名这类原样返回（#356）。
     #[test]
-    fn text_owned_translates_dictionary_keys_only() {
+    fn localized_or_raw_translates_dictionary_keys_only() {
         assert_eq!(
-            Language::English.text_owned(sodam_core::signers::INVALID_SIGNER_DISPLAY),
+            Language::English.localized_or_raw(sodam_core::signers::INVALID_SIGNER_DISPLAY),
             "Invalid address"
         );
         assert_eq!(
-            Language::English.text_owned("signer.example.com"),
+            Language::English.localized_or_raw("signer.example.com"),
             "signer.example.com"
         );
         assert_eq!(
-            Language::Chinese.text_owned(sodam_core::signers::INVALID_SIGNER_DISPLAY),
+            Language::Chinese.localized_or_raw(sodam_core::signers::INVALID_SIGNER_DISPLAY),
             "无效地址"
         );
     }

@@ -34,7 +34,9 @@ pub fn signer_display_name(url: &str) -> String {
     let host = authority
         .rsplit_once('@')
         .map_or(authority, |(_, host)| host);
-    if host.is_empty() {
+    // 和校验同一口径：`:8899` 这种只有端口的也算没有主机名（`host_without_port`
+    // 两边共用），不然界面上会出现一个校验拒绝、展示却「有值」的地址。
+    if host_without_port(host).is_empty() {
         INVALID_SIGNER_DISPLAY.to_string()
     } else {
         host.to_string()
@@ -46,6 +48,8 @@ pub fn signer_display_name(url: &str) -> String {
 ///
 /// 和 [`signer_display_name`] 一样，拿不到主机就返回 [`INVALID_SIGNER_DISPLAY`]
 /// （#356）：写坏的地址可能是 `https://user:pass@`，原文里有密码，不能上屏。
+/// 没有 scheme 的输入没有「端点」可言，退回 [`signer_display_name`]，只给主机
+/// （路径一律丢掉）。
 pub fn display_endpoint(url: &str) -> String {
     let trimmed = url.trim();
     let Some((scheme, rest)) = trimmed.split_once("://") else {
@@ -62,7 +66,7 @@ pub fn display_endpoint(url: &str) -> String {
     let host = authority
         .rsplit_once('@')
         .map_or(authority, |(_, host)| host);
-    if host.is_empty() {
+    if host_without_port(host).is_empty() {
         return INVALID_SIGNER_DISPLAY.to_string();
     }
     format!("{scheme}://{host}{path}")
@@ -310,6 +314,8 @@ mod tests {
             "https://user:pass@",
             "https://user:pass@/sign",
             "https:///sign",
+            // 只有端口没有主机：`validate_signer_url` 判「缺少主机名」，展示也得一致。
+            "https://:8899/sign",
             "",
             "   ",
         ] {

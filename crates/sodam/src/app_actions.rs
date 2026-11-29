@@ -416,7 +416,10 @@ impl Root {
         if sodam_core::Settings::is_builtin_signer(&service.url) {
             return;
         }
-        let removed_name = sodam_core::signers::signer_display_name(&service.url);
+        // 展示名可能落到「无效地址」占位上（#356）：状态行只翻模板，参数得先过词典。
+        let removed_name = self
+            .language
+            .localized_or_raw(&sodam_core::signers::signer_display_name(&service.url));
         let removed_url = service.url.trim().to_string();
         // 编辑前的运行时镜像：归一化不能替用户换掉正在用的服务（四审 L335）。
         let effective = (
@@ -456,7 +459,9 @@ impl Root {
             cx.notify();
             return;
         }
-        let name = sodam_core::signers::signer_display_name(&url);
+        let name = self
+            .language
+            .localized_or_raw(&sodam_core::signers::signer_display_name(&url));
         // 编辑前的运行时镜像：加一条服务不该把 env 选中的生效服务换掉（四审 L335）。
         let effective = (
             self.settings.signer_url.clone(),

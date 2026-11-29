@@ -1523,7 +1523,7 @@ pub(crate) fn settings_view(
                                 } else {
                                     root.localized(
                                         "签名服务：{}",
-                                        &[root.language.text_owned(
+                                        &[root.language.localized_or_raw(
                                             &sodam_core::signers::signer_display_name(
                                                 &root.settings.signer_url,
                                             ),
@@ -2073,11 +2073,11 @@ fn signers_panel(root: &mut Root, window: &Window, cx: &mut Context<Root>) -> An
         // 主机名查不到就原样显示。
         let display = root
             .language
-            .text_owned(&sodam_core::signers::signer_display_name(&service.url));
+            .localized_or_raw(&sodam_core::signers::signer_display_name(&service.url));
         // 第二行的完整地址：同样脱敏后上屏，解析不出主机时是「无效地址」。
         let endpoint = root
             .language
-            .text_owned(&sodam_core::signers::display_endpoint(&service.url));
+            .localized_or_raw(&sodam_core::signers::display_endpoint(&service.url));
         // 「当前」行显示**生效** token 的掩码（PR #348 四审 L1593）：环境变量接管
         // 时正在用的凭据在镜像字段里，保存行里的是另一份（可能是空、也可能是
         // 被覆盖掉的旧值）。非当前行仍显示自己保存的那份。
