@@ -46,6 +46,14 @@ jobs:
               exit 1
             fi
           done
+          # 放行只允许出现在这三个文件里：别处加一行 allow 就等于把禁令整块关掉，
+          # 而 clippy 对放行范围没有任何意见。
+          expected_allows="crates/sodam-core/src/session.rs crates/sodam/src/main.rs crates/sodam/src/tray.rs"
+          actual_allows="$(grep -rl 'allow(clippy::disallowed_methods)' --include=*.rs crates/ | sort | tr '\n' ' ' | sed 's/ $//')"
+          if [ "$actual_allows" != "$expected_allows" ]; then
+            echo "::error::解码禁令的放行点变了：现在在 [$actual_allows]，只允许在 [$expected_allows]"
+            exit 1
+          fi
           probe="$(mktemp -d)"
           {
             echo '[package]'
