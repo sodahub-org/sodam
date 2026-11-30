@@ -105,7 +105,7 @@ pub enum SvgVerdict {
 pub fn svg_declared_size(bytes: &[u8]) -> Option<SvgSize> {
     match probe_svg(bytes) {
         SvgProbe::Declared(size) => Some(size),
-        SvgProbe::Undeclared | SvgProbe::NotSvg => None,
+        SvgProbe::Undeclared | SvgProbe::NotSvg | SvgProbe::Unsupported => None,
     }
 }
 
@@ -127,6 +127,9 @@ pub fn svg_verdict(bytes: &[u8], max_edge: u32) -> SvgVerdict {
         }
         SvgProbe::Undeclared => SvgVerdict::Within(SvgSize::default()),
         SvgProbe::NotSvg => SvgVerdict::NotSvg,
+        // 可疑声明按「超限」这一类拒绝：调用方对 TooLarge 已有成熟的拒绝处理，
+        // 也没必要为它单开一条跨 crate 的成因。
+        SvgProbe::Unsupported => SvgVerdict::TooLarge,
     }
 }
 
@@ -148,6 +151,9 @@ enum SvgProbe {
     Undeclared,
     /// 连开标签都没找到：这份字节要么不是矢量图，要么把声明藏得太深。
     NotSvg,
+    /// 有读不懂或用不了的声明（参数实体、实体条数超上限）：当可疑拒绝，
+    /// 别跟「不是矢量图」混成一个结论。
+    Unsupported,
 }
 
 /// 读一份矢量图声明了什么。
@@ -171,9 +177,10 @@ fn probe_svg(bytes: &[u8]) -> SvgProbe {
     };
 
     // 文档自己声明的内部实体先收起来：渲染器会展开它们，闸门也得展开。
-    // 声明多到超过上限时当可疑拒绝，别让认不出的引用被当成「没声明尺寸」放行。
+    // 有读不懂/用不了的声明（参数实体、实体超上限）时当可疑拒绝，
+    // 别让认不出的引用被当成「没声明尺寸」放行。
     let Some(entities) = internal_entities(&text) else {
-        return SvgProbe::NotSvg;
+        return SvgProbe::Unsupported;
     };
     let attrs = parse_attrs(tag);
     let width_length =
@@ -542,11 +549,13 @@ const MAX_ENTITY_COUNT: usize = 32;
 /// 两处较真：
 /// * 注释里写的 `<!ENTITY ...>` 只是说明文字，不是声明——整段跳过，免得「文档
 ///   里提到的旧尺寸」被当真、把小图误拒；
-/// * 一处畸形（名字后没空白、引号没闭合）只跳过这一处，别把后面所有合法声明
+/// * 一处真·畸形（名字后没空白、引号没闭合）只跳过这一处，别把后面所有合法声明
 ///   一并丢掉——渲染器未必跟这里一样容错，丢一条就等于放行一个大值。
 ///
-/// 声明多到超过 [`MAX_ENTITY_COUNT`] 时返回 `None`：再收下去就要担心名额被诱饵
-/// 挤占、真声明收不进来，此时按可疑拒绝，比「读不出 → 放行」安全。
+/// 返回 `None` 表示这份声明清单「不放心」，整份按可疑拒绝：
+/// * 参数实体（`<!ENTITY % name ...>`）：我们不解析它，但渲染器可能会认，
+///   认了就可能跟我们读到的值打架；
+/// * 声明多到超过 [`MAX_ENTITY_COUNT`]：再收下去就要担心名额被诱饵挤占。
 fn internal_entities(text: &str) -> Option<Vec<(String, String)>> {
     const KEYWORD: &str = "<!ENTITY";
     let mut entities = Vec::new();
@@ -563,6 +572,11 @@ fn internal_entities(text: &str) -> Option<Vec<(String, String)>> {
             }
         }
         let after = &rest[index + KEYWORD.len()..];
+        // 参数实体：渲染器可能把 `%` 后面的名字当成实体认，跟我们读到的值对不上，
+        // 直接判可疑。
+        if after.trim_start().starts_with('%') {
+            return None;
+        }
         match parse_entity(after) {
             Some((name, value, consumed)) => {
                 if entities.len() >= MAX_ENTITY_COUNT {
@@ -573,7 +587,7 @@ fn internal_entities(text: &str) -> Option<Vec<(String, String)>> {
                 // 否则诱饵能挤占名额。
                 rest = &after[consumed..];
             }
-            // 畸形：只跳过这次 `<!ENTITY`，后面合法声明照收。
+            // 真·畸形：只跳过这次 `<!ENTITY`，后面合法声明照收。
             None => rest = after,
         }
     }
@@ -946,6 +960,16 @@ mod tests {
             "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"&n;\" height=\"&n;\"></svg>",
         );
         assert!(!svg_within_limit(svg.as_bytes(), MAX_IMAGE_EDGE));
+    }
+
+    /// 参数实体（`<!ENTITY % n ...>`）我们不解析，但渲染器可能把 `%` 后面的名字当实体，
+    /// 和我们读到的 `n="32"` 打架：按可疑拒绝，别当 32 放行。
+    #[test]
+    fn a_parameter_entity_is_rejected() {
+        let svg = br#"<?xml version="1.0"?>
+<!DOCTYPE svg [<!ENTITY % n "30000"><!ENTITY n "32">]>
+<svg xmlns="http://www.w3.org/2000/svg" width="&n;" height="&n;"></svg>"#;
+        assert!(!svg_within_limit(svg, MAX_IMAGE_EDGE));
     }
 
     /// `viewBox` 的数字表允许相邻：`0 0 30000+30000` 是四个数。

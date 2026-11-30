@@ -1116,14 +1116,20 @@ mod tests {
     }
 
     /// 切点正好是换行：上一行本来就是完整的，保留它，别退回更早的换行。
+    ///
+    /// 特意把第二行的 `\n` 顶到 LYRICS_MAX_BYTES：没有修复时 rfind 会退到第一行
+    /// 的换行、把第二行整条丢掉，这条断言就会红。
     #[test]
     fn truncate_lyrics_keeps_a_line_ending_at_the_cutoff() {
-        let mut raw = String::from("[00:00.00]");
-        raw.push_str(&"a".repeat(LYRICS_MAX_BYTES - 10));
+        let mut raw = String::from("[00:00.00]first\n");
+        raw.push_str("[00:00.01]");
+        let pad = LYRICS_MAX_BYTES - raw.len();
+        raw.push_str(&"a".repeat(pad));
         raw.push('\n');
-        raw.push_str("[00:00.01]tail");
+        raw.push_str("[00:00.02]tail");
         let cut = truncate_lyrics(&raw);
         assert_eq!(cut.len(), LYRICS_MAX_BYTES, "切点紧挨换行时整行都要留");
+        assert!(cut.contains("[00:00.01]"), "切点紧挨换行时上一行也要留");
         assert!(!cut.contains("tail"));
     }
 
