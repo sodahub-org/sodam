@@ -109,7 +109,7 @@ jobs:
               if isinstance(entry, dict):
                   advisory_id = entry.get("id")
                   if not advisory_id:
-                      print("::warning title=Invalid audit ignore::忽略条目缺 id 字段，检查 .cargo/audit.toml")
+                      print(f"::warning title=Invalid audit ignore::{escape('忽略条目缺 id 字段，检查 .cargo/audit.toml')}")
                       continue
                   ignored_ids.add(advisory_id)
               else:
