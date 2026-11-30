@@ -1659,6 +1659,10 @@ impl Settings {
 
         // 旧配置迁移（#321）：收进列表的条目就是用户当前在用的服务，记住它的
         // 地址，重排后仍激活它（列表原本为空，收进来的这条就是唯一那条）。
+        // 盘上的列表里本来有没有激活条目（扁平迁移之前算）：迁移进来的那条不算
+        // 「盘上真有激活条目」——它被拒是另一回事（`flat_signer_url_rejected` 管
+        // 那条），混在一起会让「用户本来用哪台」这件事判错。
+        let active_was_on_disk = self.active_signer < self.signers.len();
         let mut migrated_active_url: Option<String> = None;
         if self.signers.is_empty() && !self.signer_url.trim().is_empty() {
             let url = self.signer_url.trim().to_string();
@@ -1699,13 +1703,6 @@ impl Settings {
         } else {
             None
         };
-        // 盘上真有激活条目（不是迁移进来的扁平地址）：归一化把它丢掉才算「用户本来
-        // 用的那台没了」——迁移进来的地址被拒是另一回事（`flat_signer_url_rejected`
-        // 管那条）。这里先记下来：`original_active` 后面会被移走。
-        let active_was_on_disk = original_active
-            .as_deref()
-            .is_some_and(|url| !url.is_empty());
-
         let before = self.signers.len();
         let mut seen: Vec<String> = Vec::with_capacity(before);
         let mut dropped: Vec<String> = Vec::new();
