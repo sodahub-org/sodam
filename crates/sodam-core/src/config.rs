@@ -68,7 +68,14 @@ pub enum LoadOutcome {
     /// 文件不存在（携带内置默认值）。
     NotFound(Settings),
     /// 解析成功（已做旧格式迁移、数值钳制与字段容错）。
-    Loaded { settings: Settings, migrated: bool },
+    ///
+    /// `needs_write_back` 表示内存里的修正需要写回文件：旧格式迁移、签名服务
+    /// 列表归一化、「env 绑定目的地不明」标记翻转，或写出了绑定地址
+    /// （`signer_env_url`）——这些都是落盘的字段，改了盘上就得跟着变。
+    Loaded {
+        settings: Settings,
+        needs_write_back: bool,
+    },
     /// 文件存在但读不出或解析失败。`error` 带大致出错位置，供界面提示。
     Corrupt { error: String },
 }
@@ -110,17 +117,32 @@ pub struct Settings {
     /// 环境变量凭据，详见 [`Self::apply_signer_env`]）。
     #[serde(skip)]
     pub flat_signer_config: bool,
+    /// 原来激活的那条服务被丢掉了（地址非法）：镜像随之落到兜底的内置服务上，
+    /// 「用户本来用哪台」这件事要单独记着，否则 env 的 token 会绑到兜底服务上。
+    /// 仅运行期标记，不落盘。
+    #[serde(skip)]
+    pub signer_active_dropped: bool,
     /// 加载时文件里的 `signer_token` 是否**显式为空**（PR #348 三轮审查）：
     /// 归一化会先给缺 token 的默认条目补上出厂值，env token 的「补空」判定
     /// 要看加载时的原始状态，否则用户「URL 用默认、token 用 env」的用法失效。
     #[serde(skip)]
     pub flat_signer_token_was_empty: bool,
+    /// 加载时文件里的 `signer_url` 非空但校验不过：归一化会把这条丢掉，丢掉之后
+    /// 「用户本来指着哪台服务」就无从得知。只给 token 的环境变量不能因为地址没了
+    /// 就顺手绑到镜像上（镜像此时是内置公共服务）。仅运行期标记，不落盘。
+    #[serde(skip)]
+    pub flat_signer_url_rejected: bool,
     /// 环境变量选定过签名服务（PR #348 三轮审查）：只记**资格**，不记任何
     /// 凭据。旧扁平配置 + env URL 首次启动时置位并随迁移落盘——迁移把列表
     /// 写进文件后配置不再是扁平的，靠这个标志保留 env 覆盖资格（token 轮换
     /// 继续生效）；面板里的显式选择会清掉它（显式选择优先于 env）。
     #[serde(default)]
     pub signer_env_selected: bool,
+    /// 落盘时记不住 env token 的目的地：env 指向的是没保存过的外部服务，或用户
+    /// 配置里的地址被拒 / 被丢（镜像落到兜底的内置服务上）。目的地不明就不能把
+    /// 凭据发出去——绑定地址留空本身挡不住（落盘后就没有可比的东西了）。
+    #[serde(default)]
+    pub signer_env_destination_unknown: bool,
     /// 环境变量 token 只给 token、没给 URL 时，它绑定的那个服务地址
     /// （PR #348 四审审查）：只记**目的地**，不记凭据。`QISHUI_SIGNER_TOKEN`
     /// 单独存在时无法从环境里看出它是给哪台服务配的，只能按首次生效时的
@@ -629,6 +651,7 @@ fn sanitize_config_value(value: &mut serde_json::Value) -> Vec<String> {
         "search_history_enabled",
         "detailed_logs",
         "signer_env_selected",
+        "signer_env_destination_unknown",
     ] {
         drop_unless(key, &is_bool);
     }
@@ -869,9 +892,10 @@ pub fn load_for_startup(path: &Path) -> StartupLoad {
             }
         }
         LoadOutcome::NotFound(settings) => startup_load_from(path, settings, false, true, baseline),
-        LoadOutcome::Loaded { settings, migrated } => {
-            startup_load_from(path, settings, migrated, false, baseline)
-        }
+        LoadOutcome::Loaded {
+            settings,
+            needs_write_back,
+        } => startup_load_from(path, settings, needs_write_back, false, baseline),
     }
 }
 
@@ -879,11 +903,11 @@ pub fn load_for_startup(path: &Path) -> StartupLoad {
 fn startup_load_from(
     path: &Path,
     settings: Settings,
-    migrated: bool,
+    needs_write_back: bool,
     first_run: bool,
     baseline: Option<crate::config_watch::Fingerprint>,
 ) -> StartupLoad {
-    let (settings, changed) = Settings::prepare_loaded(settings, migrated);
+    let (settings, changed) = Settings::prepare_loaded(settings, needs_write_back);
     StartupLoad {
         write_back: Some(StartupWriteBack {
             path: path.to_path_buf(),
@@ -909,8 +933,11 @@ impl Default for Settings {
             active_signer: 0,
             flat_signer_config: false,
             flat_signer_token_was_empty: false,
+            signer_active_dropped: false,
+            flat_signer_url_rejected: false,
             signer_env_url: String::new(),
             signer_env_selected: false,
+            signer_env_destination_unknown: false,
             cookie: String::new(),
             device_id: String::new(),
             iid: String::new(),
@@ -978,7 +1005,10 @@ impl Settings {
                 return settings;
             }
             LoadOutcome::NotFound(settings) => Self::prepare_loaded(settings, false),
-            LoadOutcome::Loaded { settings, migrated } => Self::prepare_loaded(settings, migrated),
+            LoadOutcome::Loaded {
+                settings,
+                needs_write_back,
+            } => Self::prepare_loaded(settings, needs_write_back),
         };
         // 迁移/初始化后立刻落盘：用户下次打开配置文件看到的、以及设置页显示的，
         // 都是真正生效的那份。写失败不影响启动，内存里的值已经是迁移后的。
@@ -1023,8 +1053,8 @@ impl Settings {
     /// - 数值越界由 `normalize_playback` 钳制。
     /// - 只有语法层面的损坏（连 JSON 都不是、或结构对不上）才算 [`LoadOutcome::Corrupt`]。
     /// - 旧格式迁移只改内存值；是否回存由调用方决定：[`load_for_startup`] 把落盘
-    ///   推迟到写队列，[`Self::load_from`] 同步落盘；热重载路径拿到 `migrated`
-    ///   也不回写，避免外部编辑被立刻覆盖。
+    ///   推迟到写队列，[`Self::load_from`] 同步落盘；热重载路径拿到
+    ///   `needs_write_back` 也不回写，避免外部编辑被立刻覆盖。
     pub fn try_load_from(path: &Path) -> LoadOutcome {
         // 与保存共用同一把写锁：轮询读文件不会被并发保存的原子替换序列读到中间态。
         let _guard = SETTINGS_WRITE_LOCK
@@ -1054,9 +1084,12 @@ impl Settings {
                 // 这里就置 env 选中资格，随迁移落盘，迁移后覆盖继续生效。
                 settings.flat_signer_config = settings.signers.is_empty();
                 settings.flat_signer_token_was_empty = settings.signer_token.trim().is_empty();
-                let env_url_present = std::env::var("QISHUI_SIGNER_URL")
-                    .map(|value| !value.trim().is_empty())
-                    .unwrap_or(false);
+                // 文件里的地址本身就不合法：归一化会把它丢掉，先记下这件事，
+                // 免得「只给 token」的环境变量把凭据绑到兜底的内置服务上。
+                settings.flat_signer_url_rejected = !settings.signer_url.trim().is_empty()
+                    && crate::signers::validate_signer_url(settings.signer_url.trim()).is_err();
+                let (env_url, env_url_rejected) = env_signer_url();
+                let env_url_present = env_url.is_some();
                 let env_token_present = std::env::var("QISHUI_SIGNER_TOKEN")
                     .map(|value| !value.trim().is_empty())
                     .unwrap_or(false);
@@ -1066,8 +1099,12 @@ impl Settings {
                 let token_only_env = settings.flat_signer_config
                     && env_token_present
                     && !env_url_present
+                    && !settings.flat_signer_url_rejected
                     && settings.flat_signer_token_was_empty;
-                if settings.flat_signer_config && (env_url_present || token_only_env) {
+                if settings.flat_signer_config
+                    && !env_url_rejected
+                    && (env_url_present || token_only_env)
+                {
                     settings.signer_env_selected = true;
                 }
                 settings.normalize_playback();
@@ -1076,13 +1113,64 @@ impl Settings {
                 // 绑定地址在归一化之后取（PR #348 四审）：旧默认地址会被迁移改写成
                 // 新默认值，事先记下会与运行时镜像对不上、token 就补不进去了。
                 // 存的是剥掉 userinfo/query 的端点，可能真的进盘，不带凭据。
-                if settings.signer_env_selected && settings.signer_env_url.trim().is_empty() {
-                    settings.signer_env_url =
-                        crate::signers::display_endpoint(&settings.signer_url);
+                // 目的地 = env 的 token 是给哪台服务的。
+                // · env 给了地址：目的地是那台服务。它在用户已保存的列表里（用户
+                //   自己的服务）→ 目的地可落盘；不在（外部服务）→ 地址不落盘，
+                //   目的地不明。
+                // · env 只给 token：目的地是用户自己配的服务（当前镜像）。这条被
+                //   拒或被丢过 → 目的地不明。上次就记下「目的地不明」的也仍然不明：
+                //   镜像是不是内置服务说明不了 token 是给谁的——用户自己配的服务，
+                //   也可能不是 env 那个 token 的对象。算不明时凭据不发。
+                let env_service_saved = env_url.as_deref().is_some_and(|url| {
+                    settings
+                        .signers
+                        .iter()
+                        .any(|service| service.url.trim() == url.trim())
+                });
+                // 标记和绑定地址都只在**确实有 env**时才动：这两个字段讲的是
+                // 「env 的 token 是给哪台服务的」，一个 env 都没设时写它们没有意义，
+                // 写进去反而会卡住以后——用户把地址改对了、只给 token 也绑不上，
+                // 只能去设置页手动选一次服务。
+                let unknown_before = settings.signer_env_destination_unknown;
+                let mut binding_changed = false;
+                if env_url_present || env_token_present {
+                    let destination_known = if env_url_rejected {
+                        // env 指的地址没过校验：token 原本是给那台服务的，目的地不明。
+                        false
+                    } else if env_url_present {
+                        env_service_saved
+                    } else if settings.flat_signer_url_rejected || settings.signer_active_dropped {
+                        false
+                    } else {
+                        !settings.signer_env_destination_unknown
+                    };
+                    settings.signer_env_destination_unknown = !destination_known;
+                    // 绑定地址在「env 真的接管」「目的地已知」「还没记过」时才写：
+                    // 写过的不覆盖，它记的是 token 当初绑定的服务，用户换服务时
+                    // token 不能跟着走。env 没接管时写它只是没人配过的噪音。
+                    if settings.signer_env_selected
+                        && destination_known
+                        && settings.signer_env_url.trim().is_empty()
+                    {
+                        let target = if env_url_present {
+                            env_url.as_deref().unwrap_or_default()
+                        } else {
+                            settings.signer_url.as_str()
+                        };
+                        settings.signer_env_url = crate::signers::display_endpoint(target);
+                        binding_changed = true;
+                    }
                 }
+                // 标记变了也要落盘：它记的是「env 的 token 目的地不明」，只在
+                // 内存里的话下次启动读盘又是 false，凭据就可能发给错的服务。
+                let unknown_changed = settings.signer_env_destination_unknown != unknown_before;
                 LoadOutcome::Loaded {
                     settings,
-                    migrated: migrated || signers_migrated,
+                    // 绑定地址也是落盘的字段：写了它，盘上就该跟着变。
+                    needs_write_back: migrated
+                        || signers_migrated
+                        || unknown_changed
+                        || binding_changed,
                 }
             }
             Err(error) => LoadOutcome::Corrupt { error },
@@ -1382,7 +1470,35 @@ impl Settings {
             };
         self.audio_cache_limit_mb = self.audio_cache_limit_mb.clamp(1024, 1024 * 1024);
     }
+}
 
+/// 读 `QISHUI_SIGNER_URL`：返回（可用的地址, 是否给了地址但没过校验）。
+///
+/// 加载和热重载两处都要这份判断，抽出来只维护一处：校验口径一改，两边同时生效。
+/// 「给了地址却被拒」要单独报出来：地址被拒后退回「只给 token」那条路，token 会
+/// 绑到当前镜像上（旧扁平配置的镜像是内置公共服务），等于把凭据发给了用户没有
+/// 指定的服务。
+fn env_signer_url() -> (Option<String>, bool) {
+    let raw = std::env::var("QISHUI_SIGNER_URL")
+        .ok()
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty());
+    let mut rejected = false;
+    // 一次校验出两个结果：过了就是可用地址，没过就是「给了地址却被拒」。
+    let url = match raw.as_deref() {
+        Some(url) => match crate::signers::validate_signer_url(url) {
+            Ok(()) => Some(url.to_string()),
+            Err(_) => {
+                rejected = true;
+                None
+            }
+        },
+        None => None,
+    };
+    (url, rejected)
+}
+
+impl Settings {
     /// 签名服务的环境变量补全（`QISHUI_SIGNER_URL` / `QISHUI_SIGNER_TOKEN`）。
     ///
     /// **只在内存生效，绝不落盘**：调用点是启动合并（[`Self::merged_with_env`]）
@@ -1400,13 +1516,10 @@ impl Settings {
     /// - 已保存服务列表、也没留下资格的配置，镜像不做任何 env 改写（列表未含
     ///   env 服务时环境变量凭据无处可去，宁可不用也不能发给别的服务）。
     pub(crate) fn apply_signer_env(&mut self) {
-        let env_url = std::env::var("QISHUI_SIGNER_URL").ok();
         let env_token = std::env::var("QISHUI_SIGNER_TOKEN").ok();
-        let env_url = env_url
-            .as_deref()
-            .map(str::trim)
-            .filter(|value| !value.is_empty())
-            .map(str::to_string);
+        // 非法地址不进镜像：放进来会被当成「当前在用的服务」抄进 `signer_env_url`，
+        // 那份要落盘。
+        let (env_url, env_url_rejected) = env_signer_url();
         let env_token = env_token
             .as_deref()
             .map(str::trim)
@@ -1449,8 +1562,17 @@ impl Settings {
             self.signer_url = url;
             self.signer_token = env_token.unwrap_or_default();
             self.signer_env_selected = true;
-            self.signer_env_url = crate::signers::display_endpoint(self.signer_url.as_str());
+            // 绑定地址不记这台服务：它是 env 指的外部服务，地址不该进配置文件
+            // （落盘后就是用户的环境变量配置被写进了文件）。
         } else if let Some(token) = env_token {
+            // 没有可信的落点就不发：env 地址被拒、文件里的地址被归一化丢掉、
+            // 或当前地址不合法，三种情况都可能是「发错人」，凭据宁可不用。
+            if env_url_rejected
+                || self.flat_signer_url_rejected
+                || crate::signers::validate_signer_url(self.signer_url.as_str()).is_err()
+            {
+                return;
+            }
             // 只有 token：旧扁平配置且加载时文件 token 显式为空（文件里的
             // 非空值优先），或 env 选中过（迁移后资格保留，轮换即时生效）。
             let eligible_flat = self.flat_signer_config
@@ -1461,16 +1583,46 @@ impl Settings {
             // 目的地核对（PR #348 四审）：token 只属于它当初绑定的那台服务。
             // 用户切到别的保存条目后，环境里的 token 绝不能跟着配过去。
             let destination = self.signer_env_url.trim();
-            if !destination.is_empty()
-                && crate::signers::display_endpoint(self.signer_url.as_str()) != destination
-            {
+            if self.signer_env_destination_unknown {
+                // 目的地不明：地址被拒 / 被丢 / env 指向没保存过的服务。token 是给
+                // 某台服务配的，发到别处就是泄露。
+                log_event(
+                    LogLevel::Warn,
+                    LogTopic::App,
+                    "env_signer_token_unbound",
+                    &[("reason", "destination_unknown")],
+                );
+                return;
+            }
+            if destination.is_empty() {
+                // 目的地还没记下来（配置刚迁移、绑定地址没写过）：没有可比的东西，
+                // 凭据不能发。
+                log_event(
+                    LogLevel::Warn,
+                    LogTopic::App,
+                    "env_signer_token_unbound",
+                    &[("reason", "destination_empty")],
+                );
+                return;
+            }
+            let current = crate::signers::display_endpoint(self.signer_url.as_str());
+            if current != destination {
+                // 记录的绑定目的地和当前服务对不上：用户可能切过服务。token 是给
+                // 原来那台的，不发。两个端点都是脱敏后的，可以进日志。
+                log_event(
+                    LogLevel::Warn,
+                    LogTopic::App,
+                    "env_signer_token_unbound",
+                    &[
+                        ("reason", "destination_mismatch"),
+                        ("destination", destination),
+                        ("current", current.as_str()),
+                    ],
+                );
                 return;
             }
             self.signer_token = token;
             self.signer_env_selected = true;
-            if self.signer_env_url.trim().is_empty() {
-                self.signer_env_url = crate::signers::display_endpoint(self.signer_url.as_str());
-            }
         }
     }
 
@@ -1495,25 +1647,20 @@ impl Settings {
     ///    （它就是用户当前在用的服务）；`signer_url` 为空（用户手动清空过）则不收。
     /// 2. **内置项保障**：两台内置公共签名服务始终在场——被手改删掉时按默认值补回。
     /// 3. **去重**：同地址只留第一条，空地址条目丢弃。
-    /// 4. **下标钳位**：`active_signer` 越界时回到 0。
-    /// 5. **镜像同步**：`signer_url` / `signer_token` 始终等于激活项——会话与界面
+    /// 4. **非法地址丢弃**：和表单同一条校验（https 任意主机、http 仅环回、
+    ///    拒 userinfo、主机必填）。手改配置塞进来的内网地址、明文远程 http、
+    ///    带凭据的地址在这里就掉出列表，不再「留着但谁也用不了」。
+    /// 5. **下标钳位**：`active_signer` 越界时回到 0。
+    /// 6. **镜像同步**：`signer_url` / `signer_token` 始终等于激活项——会话与界面
     ///    读这两个字段，切换服务只要改下标再归一化，下游（session、环境变量补全、
     ///    会话输入比对）一处不用动。
     pub fn normalize_signers(&mut self) -> bool {
         let mut changed = false;
 
-        // 激活服务在任何列表改动之前先按地址捕获（PR #348 审查意见）：下面的
-        // 旧配置迁移插入、去重 retain、内置置顶重排都会移动下标，事后按旧下标
-        // 取会把别的服务当成激活项（如 [默认, 社区, 空, A, B]、active=3，
-        // retain 删掉空条目后下标 3 指向的是 B 而不是真正的激活项 A）。
-        let original_active = if self.active_signer < self.signers.len() {
-            Some(self.signers[self.active_signer].url.trim().to_string())
-        } else {
-            None
-        };
-
         // 旧配置迁移（#321）：收进列表的条目就是用户当前在用的服务，记住它的
-        // 地址，重排后仍激活它（此时 `original_active` 必为 None：列表原本为空）。
+        // 地址，重排后仍激活它（列表原本为空，收进来的这条就是唯一那条）。
+        // 盘上的列表里本来有没有激活条目（扁平迁移之前算）：迁移进来的那条不算。
+        let active_was_on_disk = self.active_signer < self.signers.len();
         let mut migrated_active_url: Option<String> = None;
         if self.signers.is_empty() && !self.signer_url.trim().is_empty() {
             let url = self.signer_url.trim().to_string();
@@ -1542,16 +1689,53 @@ impl Settings {
             }
         }
 
+        // 激活服务按地址捕获：旧配置迁移插入、去重 retain、内置置顶重排都会移动
+        // 下标，事后按旧下标取会把别的服务当成激活项（如 [默认, 社区, 空, A, B]、
+        // active=3，retain 删掉空条目后下标 3 指向的是 B 而不是真正的激活项 A）。
+        //
+        // 捕获放在**条目级地址迁移之后**：迁移会把旧默认地址改写成当前默认值，
+        // 按旧地址去列表里找就找不到，会把「迁移过、还在的服务」误判成
+        // 「被丢掉的服务」（那会让只给 token 的环境变量绑定被拒）。
+        let original_active = if self.active_signer < self.signers.len() {
+            Some(self.signers[self.active_signer].url.trim().to_string())
+        } else {
+            None
+        };
         let before = self.signers.len();
         let mut seen: Vec<String> = Vec::with_capacity(before);
+        let mut dropped: Vec<String> = Vec::new();
         self.signers.retain(|service| {
             let url = service.url.trim();
             if url.is_empty() || seen.iter().any(|item| item == url) {
                 return false;
             }
+            // 非法地址不留在列表里：留着也发不出去，还让「这条到底能不能用」
+            // 悬着。丢掉的同时记一条日志，用户回头看得见哪条没了、为什么。
+            if let Err(key) = crate::signers::validate_signer_url(url) {
+                // 日志用机器可读的标签：界面文案（中文占位串）进日志既 grep 不到，
+                // 英文环境也对不上。
+                let display = crate::signers::signer_display_name(url);
+                let label = if display == crate::signers::INVALID_SIGNER_DISPLAY {
+                    "invalid"
+                } else {
+                    display.as_str()
+                };
+                dropped.push(format!("{label} -> {key}"));
+                return false;
+            }
             seen.push(url.to_string());
             true
         });
+        // 丢条目等于连它的 token 一起丢，用户得能查到原因；日志里只放脱敏后的
+        // 展示名（主机 + 端口），不带 userinfo / query。
+        if !dropped.is_empty() {
+            log_event(
+                LogLevel::Warn,
+                LogTopic::App,
+                "signer_entry_dropped",
+                &[("entries", dropped.join(", ").as_str())],
+            );
+        }
         if self.signers.len() != before {
             changed = true;
         }
@@ -1611,11 +1795,17 @@ impl Settings {
         let lookup_url = original_active
             .filter(|url| !url.is_empty())
             .or(migrated_active_url);
-        let resolved = lookup_url.and_then(|url| {
+        let resolved = lookup_url.as_deref().and_then(|url| {
             self.signers
                 .iter()
                 .position(|service| service.url.trim() == url)
         });
+        // 盘上真有激活条目、而归一化时它被丢掉（地址非法）：镜像是兜底的内置服务，
+        // 「用户本来用哪台」要单独记着。迁移进来的扁平地址不算——它本来就还不是
+        // 列表条目，被拒是另一回事（`flat_signer_url_rejected` 管那条）。
+        if active_was_on_disk && resolved.is_none() {
+            self.signer_active_dropped = true;
+        }
         let target = resolved.unwrap_or(0);
         if self.active_signer != target {
             self.active_signer = target;
@@ -1637,6 +1827,10 @@ impl Settings {
     pub fn clear_signer_env_selection(&mut self) {
         self.signer_env_selected = false;
         self.signer_env_url.clear();
+        self.signer_env_destination_unknown = false;
+        // 用户自己挑了一台服务：「原来那条被丢掉」的判断也就作废了——留着它会让
+        // 目的地一直算不明，用户换了服务却怎么都不生效。
+        self.signer_active_dropped = false;
         // 本次运行里也不再让环境变量接管：`flat_signer_config` 是加载时的
         // 「文件没有服务列表」标记，留着它会让下一次热重载又把 env 覆盖装回去。
         self.flat_signer_config = false;
@@ -1959,8 +2153,11 @@ impl Settings {
             active_signer: _,
             flat_signer_config: _,
             flat_signer_token_was_empty: _,
+            signer_active_dropped: _,
+            flat_signer_url_rejected: _,
             signer_env_selected: _,
             signer_env_url: _,
+            signer_env_destination_unknown: _,
             device_id,
             iid,
             fp,
@@ -2206,7 +2403,7 @@ mod tests {
     #[test]
     fn migrates_flat_signer_into_list() {
         let mut settings = Settings {
-            signer_url: "http://signer.example.com:8899/sign".into(),
+            signer_url: "https://signer.example.com:8899/sign".into(),
             signer_token: "my-own-token".into(),
             ..Default::default()
         };
@@ -2218,7 +2415,7 @@ mod tests {
         assert_eq!(settings.signers[1].url, BUILTIN_COMMUNITY_SIGNER_URL);
         assert_eq!(
             settings.signers[2].url,
-            "http://signer.example.com:8899/sign"
+            "https://signer.example.com:8899/sign"
         );
         assert_eq!(settings.signers[2].token, "my-own-token");
         assert_eq!(settings.active_signer, 2);
@@ -2232,7 +2429,7 @@ mod tests {
     fn builtin_signer_always_stays_in_list() {
         let mut settings = Settings {
             signers: vec![SignerService {
-                url: "http://signer.example.com/sign".into(),
+                url: "https://signer.example.com/sign".into(),
                 token: String::new(),
             }],
             active_signer: 0,
@@ -2257,11 +2454,11 @@ mod tests {
                     token: String::new(),
                 },
                 SignerService {
-                    url: "http://a.example.com/sign".into(),
+                    url: "https://a.example.com/sign".into(),
                     token: "a".into(),
                 },
                 SignerService {
-                    url: "http://a.example.com/sign".into(),
+                    url: "https://a.example.com/sign".into(),
                     token: "b".into(),
                 },
             ],
@@ -2272,11 +2469,66 @@ mod tests {
         assert_eq!(settings.signers.len(), 3); // 空地址丢弃 + 同址去重 + 两台内置项
                                                // 内置项置顶后，越界下标钳回 0 落在默认服务上，镜像同步。
         assert!(Settings::is_builtin_signer(&settings.signers[0].url));
-        assert_eq!(settings.signers[2].url, "http://a.example.com/sign");
+        assert_eq!(settings.signers[2].url, "https://a.example.com/sign");
         assert_eq!(settings.signers[2].token, "a");
         assert_eq!(settings.active_signer, 0);
         assert_eq!(settings.signer_url, settings.signers[0].url);
         assert_eq!(settings.signer_token, settings.signers[0].token);
+    }
+
+    /// 配置文件里直接写的非法地址在归一化时掉出列表：内网明文 http、
+    /// 带 userinfo、没有主机名这三种都不留；合法 https 与本机环回 http 不受影响。
+    /// 修之前只有设置页表单会校验，直接改 config.json 就能把内网地址存进去。
+    #[test]
+    fn normalize_signers_drops_invalid_addresses() {
+        let mut settings = Settings {
+            signers: vec![
+                SignerService {
+                    url: "http://192.168.1.10:8899/sign".into(),
+                    token: "lan".into(),
+                },
+                SignerService {
+                    url: "https://user:pass@signer.example.com/sign".into(),
+                    token: "pw".into(),
+                },
+                SignerService {
+                    url: "https:///sign".into(),
+                    token: String::new(),
+                },
+                SignerService {
+                    url: "https://good.example.com/sign".into(),
+                    token: "ok".into(),
+                },
+                SignerService {
+                    url: "http://127.0.0.1:8899/sign".into(),
+                    token: String::new(),
+                },
+            ],
+            active_signer: 0,
+            ..Default::default()
+        };
+        assert!(settings.normalize_signers());
+
+        // 两台内置项 + 合法 https + 本机环回，非法那三条都不在列表里了。
+        let urls: Vec<&str> = settings
+            .signers
+            .iter()
+            .map(|service| service.url.as_str())
+            .collect();
+        assert_eq!(
+            urls,
+            vec![
+                DEFAULT_SIGNER_URL,
+                BUILTIN_COMMUNITY_SIGNER_URL,
+                "https://good.example.com/sign",
+                "http://127.0.0.1:8899/sign"
+            ]
+        );
+        // 原激活项（内网那台）被丢掉：落回内置默认服务，镜像跟着对齐。
+        assert_eq!(settings.active_signer, 0);
+        assert_eq!(settings.signer_url, DEFAULT_SIGNER_URL);
+        // 再归一化一次没有新改动：丢弃是幂等的。
+        assert!(!settings.normalize_signers());
     }
 
     /// 迁移兼容（#321）：用户配置里已有社区公共服务条目（预设流程时代 token 留空）
@@ -2355,11 +2607,11 @@ mod tests {
                     token: String::new(),
                 },
                 SignerService {
-                    url: "http://a.example.com/sign".into(),
+                    url: "https://a.example.com/sign".into(),
                     token: "a".into(),
                 },
                 SignerService {
-                    url: "http://b.example.com/sign".into(),
+                    url: "https://b.example.com/sign".into(),
                     token: "b".into(),
                 },
             ],
@@ -2374,9 +2626,9 @@ mod tests {
         settings.signer_token = "a".into();
         assert!(settings.normalize_signers());
         assert_eq!(settings.signers.len(), 4);
-        assert_eq!(settings.signers[2].url, "http://a.example.com/sign");
+        assert_eq!(settings.signers[2].url, "https://a.example.com/sign");
         assert_eq!(settings.active_signer, 2);
-        assert_eq!(settings.signer_url, "http://a.example.com/sign");
+        assert_eq!(settings.signer_url, "https://a.example.com/sign");
         assert_eq!(settings.signer_token, "a");
 
         // active=4（B）：去掉空条目后 B 从 4 移到 3，激活的仍是 B（旧逻辑会把
@@ -2386,9 +2638,9 @@ mod tests {
         settings.signer_token = "b".into();
         assert!(settings.normalize_signers());
         assert_eq!(settings.signers.len(), 4);
-        assert_eq!(settings.signers[3].url, "http://b.example.com/sign");
+        assert_eq!(settings.signers[3].url, "https://b.example.com/sign");
         assert_eq!(settings.active_signer, 3);
-        assert_eq!(settings.signer_url, "http://b.example.com/sign");
+        assert_eq!(settings.signer_url, "https://b.example.com/sign");
         assert_eq!(settings.signer_token, "b");
     }
 
@@ -2411,14 +2663,354 @@ mod tests {
 
         // 类型正确时照常保留；列表条目缺 token 由 SignerService 的默认值兜底。
         let mut ok: serde_json::Value = serde_json::from_str(
-            r#"{"signers":[{"url":"http://a.example.com/sign"}],"active_signer":0}"#,
+            r#"{"signers":[{"url":"https://a.example.com/sign"}],"active_signer":0}"#,
         )
         .unwrap();
         assert!(sanitize_config_value(&mut ok).is_empty());
         let settings: Settings = serde_json::from_value(ok).unwrap();
         assert_eq!(settings.signers.len(), 1);
-        assert_eq!(settings.signers[0].url, "http://a.example.com/sign");
+        assert_eq!(settings.signers[0].url, "https://a.example.com/sign");
         assert_eq!(settings.active_signer, 0);
+    }
+
+    /// 环境变量里的签名地址也要过校验：非法地址不进镜像，也就不会被
+    /// 当成「当前在用的服务」抄进 `signer_env_url`（那份要落盘）。
+    #[test]
+    fn env_signer_url_must_pass_validation() {
+        let _lock = crate::env_test_lock();
+        let _url = RestoredEnv::set("QISHUI_SIGNER_URL", "http://192.168.1.10:8899/sign");
+        let _token = RestoredEnv::set("QISHUI_SIGNER_TOKEN", "env-token");
+
+        // 旧扁平配置（文件里没有服务列表）：本来会被 env 接管。
+        let mut settings = Settings {
+            flat_signer_config: true,
+            signer_url: String::new(),
+            signer_token: String::new(),
+            ..Default::default()
+        };
+        settings.apply_signer_env();
+
+        // 内网明文 http 不进镜像，也没记下 env 绑定地址。
+        assert_ne!(settings.signer_url, "http://192.168.1.10:8899/sign");
+        assert!(
+            !settings.signer_env_url.contains("192.168"),
+            "非法地址不该写进要落盘的绑定地址：{}",
+            settings.signer_env_url
+        );
+        assert!(
+            !settings.signer_env_selected,
+            "地址被拒就不算 env 接管，资格不该置位"
+        );
+    }
+
+    /// env 地址被拒时，env 里的 token 也不能转手发出去：用户显然是指着
+    /// 自己那台服务配的凭据，退回「只给 token」那条路会把它发给镜像——
+    /// 旧扁平配置下镜像就是内置公共服务，等于把私钥交给第三方。
+    #[test]
+    fn rejected_env_url_never_redirects_env_token() {
+        let _lock = crate::env_test_lock();
+        let _url = RestoredEnv::set("QISHUI_SIGNER_URL", "http://192.168.1.10:8899/sign");
+        let _token = RestoredEnv::set("QISHUI_SIGNER_TOKEN", "my-private-token");
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        std::fs::write(&path, r#"{"signer_url":"","signer_token":""}"#).expect("write");
+        let merged = Settings::load_from(&path).merged_with_env();
+
+        // 地址被拒：镜像落回内置默认服务，但凭据一个都不许过去。
+        assert_eq!(merged.signer_url, DEFAULT_SIGNER_URL);
+        assert_ne!(merged.signer_token, "my-private-token");
+        assert!(
+            !merged.signer_env_selected,
+            "地址被拒就不算 env 接管，资格不该置位"
+        );
+    }
+
+    /// 文件里的地址非法、env 只给 token 时，token 不能落到兜底的内置服务上：
+    /// 归一化会把那条非法地址丢掉，地址一丢就无从知道 token 是给哪台服务配的。
+    #[test]
+    fn rejected_file_signer_url_never_takes_env_token() {
+        let _lock = crate::env_test_lock();
+        let _url = RestoredEnv::remove("QISHUI_SIGNER_URL");
+        let _token = RestoredEnv::set("QISHUI_SIGNER_TOKEN", "my-private-token");
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        std::fs::write(
+            &path,
+            r#"{"signer_url":"http://192.168.1.10:8899/sign","signer_token":""}"#,
+        )
+        .expect("write");
+        let merged = Settings::load_from(&path).merged_with_env();
+
+        // 非法条目被丢掉，镜像落回内置默认服务；env token 不许跟过去。
+        assert_eq!(merged.signer_url, DEFAULT_SIGNER_URL);
+        assert_ne!(merged.signer_token, "my-private-token");
+        assert!(
+            merged.flat_signer_url_rejected,
+            "文件里那条非法地址要被记下来"
+        );
+        assert!(
+            !merged.signer_active_dropped,
+            "迁移进来的扁平地址被拒，不算「激活项被丢」"
+        );
+        assert!(!merged.signer_env_selected, "地址不合法的配置不算 env 接管");
+    }
+
+    /// 跨启动也不能把 env token 绑到兜底的内置服务上：第一次启动时配置文件里的
+    /// 地址非法、env 给了合法地址，env 指向的是没保存过的服务，目的地记不下，
+    /// 落盘的是「目的地不明」；第二次启动只给 token 时凭据就不发。
+    #[test]
+    fn env_token_not_redirected_to_fallback_after_restart() {
+        let _lock = crate::env_test_lock();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        std::fs::write(
+            &path,
+            r#"{"signer_url":"http://192.168.1.10:8899/sign","signer_token":""}"#,
+        )
+        .expect("write");
+
+        // 第一次启动：env 地址接管，镜像指向 env 服务。
+        let _url = RestoredEnv::set("QISHUI_SIGNER_URL", "https://env-signer.example/sign");
+        let _token = RestoredEnv::remove("QISHUI_SIGNER_TOKEN");
+        let first = Settings::load_from(&path).merged_with_env();
+        assert_eq!(first.signer_url, "https://env-signer.example/sign");
+
+        // 落盘记不下目的地（env 指向的是没保存过的服务），也不能拿兜底的内置
+        // 服务当目的地：留空 + 记「目的地不明」。
+        let text = std::fs::read_to_string(&path).expect("read back");
+        let value: serde_json::Value = serde_json::from_str(&text).expect("json");
+        assert_eq!(
+            value
+                .get("signer_env_url")
+                .and_then(|item| item.as_str())
+                .unwrap_or_default(),
+            "",
+            "{text}"
+        );
+        assert!(
+            value
+                .get("signer_env_destination_unknown")
+                .and_then(|item| item.as_bool())
+                .unwrap_or(false),
+            "{text}"
+        );
+
+        // 第二次启动：只给 token。目的地对不上，token 不落到内置服务上。
+        let _url = RestoredEnv::remove("QISHUI_SIGNER_URL");
+        let _token = RestoredEnv::set("QISHUI_SIGNER_TOKEN", "my-private-token");
+        let second = Settings::load_from(&path).merged_with_env();
+        assert_ne!(second.signer_token, "my-private-token");
+    }
+
+    /// 用户配置里的地址没有主机（`https://user:pass@`）时，落盘的绑定目的地不能
+    /// 是给用户看的占位串：那是文案，不是地址。记不下地址就记「目的地不明」，
+    /// 凭据只给 token 时靠这个标记挡住。
+    #[test]
+    fn env_binding_never_stores_a_display_placeholder() {
+        let _lock = crate::env_test_lock();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        std::fs::write(
+            &path,
+            r#"{"signer_url":"https://user:pass@","signer_token":""}"#,
+        )
+        .expect("write");
+
+        let _url = RestoredEnv::set("QISHUI_SIGNER_URL", "https://env-signer.example/sign");
+        let _token = RestoredEnv::remove("QISHUI_SIGNER_TOKEN");
+        let first = Settings::load_from(&path).merged_with_env();
+        assert_eq!(first.signer_url, "https://env-signer.example/sign");
+
+        // 配置文件里不能出现界面文案。
+        let text = std::fs::read_to_string(&path).expect("read back");
+        assert!(
+            !text.contains("无效地址"),
+            "配置文件里不能出现界面文案：{text}"
+        );
+        let value: serde_json::Value = serde_json::from_str(&text).expect("json");
+        assert_eq!(
+            value
+                .get("signer_env_url")
+                .and_then(|item| item.as_str())
+                .unwrap_or_default(),
+            "",
+            "{text}"
+        );
+        assert!(
+            value
+                .get("signer_env_destination_unknown")
+                .and_then(|item| item.as_bool())
+                .unwrap_or(false),
+            "{text}"
+        );
+
+        // 下次只给 token：目的地不明，凭据不发。
+        let _url = RestoredEnv::remove("QISHUI_SIGNER_URL");
+        let _token = RestoredEnv::set("QISHUI_SIGNER_TOKEN", "my-private-token");
+        let second = Settings::load_from(&path).merged_with_env();
+        assert_ne!(second.signer_token, "my-private-token");
+    }
+
+    /// 写出绑定地址（`signer_env_url`）也算一次「要回存」：这个字段是落盘的，
+    /// 盘上有了它，文件就得跟着更新。
+    #[test]
+    fn writing_env_binding_counts_as_write_back() {
+        let _lock = crate::env_test_lock();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        // 盘上已经迁移好（列表齐全、地址合法），env 资格也在，只有绑定地址为空。
+        let json = format!(
+            r#"{{"signers":[{{"url":"{DEFAULT_SIGNER_URL}","token":"{DEFAULT_SIGNER_TOKEN}"}},{{"url":"{BUILTIN_COMMUNITY_SIGNER_URL}","token":"{BUILTIN_COMMUNITY_SIGNER_TOKEN}"}},{{"url":"https://a.example/sign","token":""}}],"active_signer":2,"signer_env_selected":true,"signer_url":"https://a.example/sign","signer_token":""}}"#
+        );
+        std::fs::write(&path, json).expect("write");
+
+        // 对照：没有 env 时这次加载不该有要回存的改动（迁移与列表归一化都是假）。
+        // 没有这一行，上面那个 true 就可能来自别的原因，断言守不住自己声称的范围。
+        let _url_clear = RestoredEnv::remove("QISHUI_SIGNER_URL");
+        let _token_clear = RestoredEnv::remove("QISHUI_SIGNER_TOKEN");
+        let LoadOutcome::Loaded {
+            needs_write_back, ..
+        } = Settings::try_load_from(&path)
+        else {
+            panic!("合法 JSON 应为 Loaded");
+        };
+        assert!(!needs_write_back, "没有 env 时不该有要回存的改动");
+
+        // 只给 token：这次加载唯一的改动就是写出绑定地址。
+        let _token_set = RestoredEnv::set("QISHUI_SIGNER_TOKEN", "env-token");
+        let LoadOutcome::Loaded {
+            settings,
+            needs_write_back,
+        } = Settings::try_load_from(&path)
+        else {
+            panic!("合法 JSON 应为 Loaded");
+        };
+        assert!(needs_write_back, "写出绑定地址要算一次回存");
+        assert_eq!(settings.signer_env_url, "https://a.example/sign");
+
+        // 真回存一次：文件里应能看到绑定地址。
+        Settings::load_from(&path);
+        let text = std::fs::read_to_string(&path).expect("read back");
+        let value: serde_json::Value = serde_json::from_str(&text).expect("json");
+        assert_eq!(
+            value.get("signer_env_url").and_then(|item| item.as_str()),
+            Some("https://a.example/sign"),
+            "{text}"
+        );
+    }
+
+    /// 用户删掉正在生效的那条服务后：「原来那条被丢掉」的判断就作废了——留着它
+    /// 会让目的地一直算不明，用户换了服务却怎么都不生效。
+    ///
+    /// 按地址从列表里删掉那台服务，再交给 `normalize_signers_after_edit` 收口。
+    #[test]
+    fn removing_the_effective_service_clears_the_dropped_marker() {
+        let mut settings = Settings {
+            signers: vec![
+                SignerService {
+                    url: DEFAULT_SIGNER_URL.into(),
+                    token: DEFAULT_SIGNER_TOKEN.into(),
+                },
+                SignerService {
+                    url: "http://192.168.1.10:8899/sign".into(),
+                    token: String::new(),
+                },
+                SignerService {
+                    url: "https://a.example/sign".into(),
+                    token: "a-token".into(),
+                },
+            ],
+            active_signer: 1,
+            ..Default::default()
+        };
+        // 激活的那条地址非法：归一化把它丢掉，标记置位。
+        settings.normalize_signers();
+        assert!(settings.signer_active_dropped, "激活项被丢掉时标记要置位");
+
+        // 生效的那条是列表里另一台可删的合法服务。
+        let effective_url = "https://a.example/sign".to_string();
+        let effective_token = "a-token".to_string();
+        settings.signer_url = effective_url.clone();
+        settings.signer_token = effective_token.clone();
+        let index = settings
+            .signers
+            .iter()
+            .position(|service| service.url.trim() == effective_url)
+            .expect("那台服务在列表里");
+        let (signers, active) = crate::signers::remove_signer_entry(
+            settings.signers.clone(),
+            settings.active_signer,
+            index,
+        );
+        settings.signers = signers;
+        settings.active_signer = active;
+        settings.normalize_signers_after_edit(
+            (&effective_url, &effective_token),
+            Some(effective_url.as_str()),
+        );
+        assert!(
+            !settings.signer_active_dropped,
+            "删掉生效的那条后标记要清掉"
+        );
+    }
+
+    /// 一个 env 都没设时，「目的地不明」这个标记不该被写进配置文件：它讲的是 env
+    /// 的 token 是给哪台服务的，没有 env 就没这回事。写了会卡住以后的用户——地址改
+    /// 对了、只给 token 也绑不上，只能去设置页手动选一次服务。
+    #[test]
+    fn no_env_means_no_unknown_destination_flag() {
+        let _lock = crate::env_test_lock();
+        let _url = RestoredEnv::remove("QISHUI_SIGNER_URL");
+        let _token = RestoredEnv::remove("QISHUI_SIGNER_TOKEN");
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        std::fs::write(
+            &path,
+            r#"{"signer_url":"http://192.168.1.10:8899/sign","signer_token":""}"#,
+        )
+        .expect("write");
+        let loaded = Settings::load_from(&path);
+        assert!(!loaded.signer_env_destination_unknown);
+        let text = std::fs::read_to_string(&path).expect("read back");
+        let value: serde_json::Value = serde_json::from_str(&text).expect("json");
+        assert!(
+            !value
+                .get("signer_env_destination_unknown")
+                .and_then(|item| item.as_bool())
+                .unwrap_or(false),
+            "{text}"
+        );
+    }
+
+    /// env 指向一台没保存过的服务、之后只给 token 时，token 不能落到用户自己
+    /// 配置的服务上：env 的 token 是给那台外部服务的，镜像是不是用户自己填的
+    /// 服务说明不了 token 是给谁的。
+    #[test]
+    fn env_token_never_follows_to_a_custom_service() {
+        let _lock = crate::env_test_lock();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        std::fs::write(
+            &path,
+            r#"{"signer_url":"https://a.example/sign","signer_token":""}"#,
+        )
+        .expect("write");
+
+        // 第一次启动：env 指向一台没保存过的外部服务，token 是给它的。
+        let _url = RestoredEnv::set("QISHUI_SIGNER_URL", "https://external.example/sign");
+        let _token = RestoredEnv::set("QISHUI_SIGNER_TOKEN", "external-token");
+        let first = Settings::load_from(&path).merged_with_env();
+        assert_eq!(first.signer_url, "https://external.example/sign");
+        assert_eq!(first.signer_token, "external-token");
+
+        // 第二次启动：只给 token。目的地不明，token 不发到用户自己配置的 A 上。
+        let _url = RestoredEnv::remove("QISHUI_SIGNER_URL");
+        let _token = RestoredEnv::set("QISHUI_SIGNER_TOKEN", "external-token");
+        let second = Settings::load_from(&path).merged_with_env();
+        assert_ne!(second.signer_token, "external-token");
     }
 
     /// 签名 env 补全（PR #348 二轮/三轮审查）的安全规则：
@@ -2561,17 +3153,19 @@ mod tests {
     #[test]
     fn sanitizer_drops_wrong_typed_signer_env_fields() {
         let mut value: serde_json::Value = serde_json::from_str(
-            r#"{"cookie":"keep-cookie","theme":"dark","signer_env_selected":"yes","signer_env_url":7}"#,
+            r#"{"cookie":"keep-cookie","theme":"dark","signer_env_selected":"yes","signer_env_url":7,"signer_env_destination_unknown":"yes"}"#,
         )
         .unwrap();
         let dropped = sanitize_config_value(&mut value);
         assert!(dropped.contains(&"signer_env_selected".to_string()));
         assert!(dropped.contains(&"signer_env_url".to_string()));
+        assert!(dropped.contains(&"signer_env_destination_unknown".to_string()));
         let settings: Settings = serde_json::from_value(value).unwrap();
         assert_eq!(settings.cookie, "keep-cookie");
         assert_eq!(settings.theme, "dark");
         assert!(!settings.signer_env_selected);
         assert!(settings.signer_env_url.is_empty());
+        assert!(!settings.signer_env_destination_unknown);
     }
 
     /// 排队落盘不会复活 Cookie（PR #348 四审 L233/L234，并入 main 的
@@ -2804,9 +3398,8 @@ mod tests {
         assert_ne!(same.signer_url, "https://env.example/sign");
     }
 
-    /// 删掉正在生效、且与 `QISHUI_SIGNER_URL` 同址的服务后必须撤销 env 资格，
-    /// 否则重启时 `apply_signer_env` 又把已删地址当外部终点激活回来
-    /// （PR #348 五轮 L436）。
+    /// 删掉正在生效、又跟环境变量同址的服务后，要把环境变量资格一起撤掉；
+    /// 不撤的话重启时 `apply_signer_env` 会把这个已删地址重新激活。
     #[test]
     fn deleting_effective_signer_clears_env_eligibility() {
         let _lock = crate::env_test_lock();
@@ -2856,6 +3449,10 @@ mod tests {
         assert!(
             !settings.signer_env_selected,
             "删掉生效服务后必须撤销 env 资格"
+        );
+        assert!(
+            settings.signer_env_url.is_empty(),
+            "绑定地址也要清空，不能留着一条指向已删服务的记录"
         );
 
         // 重启：重新补 env，绝不能把已删地址又激活。
@@ -3036,7 +3633,7 @@ mod tests {
         let path = dir.join("config.json");
 
         let custom = Settings {
-            signer_url: "http://signer.example.com:8899/sign".into(),
+            signer_url: "https://signer.example.com:8899/sign".into(),
             signer_token: "my-own-token".into(),
             ..Default::default()
         };
@@ -3375,10 +3972,13 @@ mod tests {
 
         std::fs::write(&path, r#"{"cookie":"sessionid_ss=x"}"#).unwrap();
         match Settings::try_load_from(&path) {
-            LoadOutcome::Loaded { settings, migrated } => {
+            LoadOutcome::Loaded {
+                settings,
+                needs_write_back,
+            } => {
                 assert_eq!(settings.cookie, "sessionid_ss=x");
-                // #321：扁平的 signer_url/token 首载会迁移成服务列表，算一次迁移。
-                assert!(migrated, "签名服务列表迁移应记为 migrated");
+                // 扁平的 signer_url/token 首载会迁移成服务列表，算一次回存。
+                assert!(needs_write_back, "签名服务列表迁移后需要回存");
                 assert!(!settings.signers.is_empty());
             }
             _ => panic!("合法 JSON 应为 Loaded"),
@@ -3853,8 +4453,11 @@ mod tests {
             active_signer: _,
             flat_signer_config: _,
             flat_signer_token_was_empty: _,
+            signer_active_dropped: _,
+            flat_signer_url_rejected: _,
             signer_env_selected: _,
             signer_env_url: _,
+            signer_env_destination_unknown: _,
         } = &base;
 
         // 拿默认设置、只改一处；另外确认「这个字段改完设置真的变了」，

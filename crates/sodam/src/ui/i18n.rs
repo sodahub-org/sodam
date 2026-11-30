@@ -59,6 +59,24 @@ impl Language {
         Self::english_text(key).unwrap_or(key)
     }
 
+    /// 运行时拼出来的文案：命中词典就翻，没命中原样返回。
+    ///
+    /// 给展示函数那种「大部分是主机名、个别是固定占位」的返回值用：`无效地址`
+    /// 在词典里有英文，主机名这种不该被翻译。传入的串直接用掉，不额外拷一份。
+    pub fn localized_or_raw(self, text: String) -> String {
+        if self.is_zh() {
+            return text;
+        }
+        Self::english_text(&text)
+            .map(str::to_string)
+            .unwrap_or(text)
+    }
+
+    /// 这个 key 在词典里吗（用来区分「词典里的 key」与「临时拼的句子」）。
+    pub fn has_text(self, key: &str) -> bool {
+        Self::english_text(key).is_some()
+    }
+
     /// 英文词典查表；`None` 表示没有这一条，界面会回退中文原文。
     #[allow(unreachable_patterns)]
     fn english_text(key: &str) -> Option<&'static str> {
@@ -76,6 +94,9 @@ impl Language {
             "登录成功" => "Signed in",
             "已过期" => "Expired",
             "失败" => "Failed",
+            "测速超时：DNS 解析或网络长时间无响应" => {
+                "Measure timeout: DNS resolution or no response"
+            }
             "正在保存…" => "Saving…",
             "已配置登录与签名服务，可以去「搜索」或「推荐」了" => "Signed in and signer ready. Try Discover or Search.",
             "还没配好：请在「设置」里填 Cookie 与签名服务地址（或设 SODA_COOKIE / QISHUI_SIGNER_URL）" => "Not ready: set Cookie and signer URL in Settings (or use SODA_COOKIE / QISHUI_SIGNER_URL).",
@@ -309,6 +330,7 @@ impl Language {
             "明文 http 只能指向本机（127.0.0.1 / localhost / ::1）；远程服务请用 https" => {
                 "Plain http is only allowed for localhost (127.0.0.1 / localhost / ::1); use https for remote signers"
             }
+            "无效地址" => "Invalid address",
             "已切换签名服务；点播放即可用新服务装载这首歌" => {
                 "Signer switched; press play to load this track with the new service"
             }
@@ -1093,6 +1115,10 @@ mod tests {
             // 直接拿 Language 查表的地方也要扫：设置页这类纯函数没法拿到 Root，
             // 文案只能走 `text` / `textf`，漏掉它们等于开一扇后门。
             keys.extend(literal_keys(&source, ".text("));
+            // `localized_or_raw` 只在直接传字面量时才扫得到：展示名那类调用点
+            // 传的是函数结果（`signer_display_name(..)`），这里扫不到——那些展示
+            // 串由 `signer_url_error_keys_have_english_entries` 守着。
+            keys.extend(literal_keys(&source, ".localized_or_raw("));
             keys.extend(literal_keys(&source, ".textf("));
             keys.extend(nth_argument_literal(&source, ".failure_text(", 2));
             for key in keys {
@@ -1138,7 +1164,8 @@ mod tests {
     #[test]
     fn failure_text_constants_have_english_entries() {
         use crate::app::{
-            QUEUE_STOPPED_TEXT, REMOTE_TEXT, RETRY_TEXT, SAVE_TEXT, STARTUP_SAVE_TEXT,
+            QUEUE_STOPPED_TEXT, REMOTE_TEXT, RETRY_TEXT, SAVE_TEXT, SIGNER_MEASURE_TIMEOUT_TEXT,
+            STARTUP_SAVE_TEXT,
         };
         for key in [
             REMOTE_TEXT,
@@ -1146,6 +1173,7 @@ mod tests {
             SAVE_TEXT,
             STARTUP_SAVE_TEXT,
             QUEUE_STOPPED_TEXT,
+            SIGNER_MEASURE_TIMEOUT_TEXT,
         ] {
             assert_ne!(Language::English.text(key), key, "英文词典缺少这条：{key}");
         }
@@ -1208,6 +1236,53 @@ mod tests {
                 "英文模板要两个占位符：{english}"
             );
         }
+    }
+
+    /// 签名地址校验的每条错误都得是词典 key，不能是临时拼的句子：
+    /// 界面直接拿 `validate_signer_url` 返回的字符串查词典，拼出来的话在英文
+    /// 界面会原样露出中文。
+    #[test]
+    fn signer_url_error_keys_have_english_entries() {
+        let samples = [
+            "signer.example.com",                        // 没有 scheme
+            "ftp://signer.example.com",                  // 不支持的 scheme
+            "https://user:pass@signer.example.com/sign", // 带 userinfo
+            "https:///sign",                             // 缺主机名
+            "http://192.168.1.10:8899/sign",             // 明文远程 http（内网）
+        ];
+        for input in samples {
+            let Err(key) = sodam_core::signers::validate_signer_url(input) else {
+                panic!("{input} 应当被拒绝");
+            };
+            assert!(
+                Language::english_text(key).is_some(),
+                "英文词典缺少这条签名地址错误：{key}"
+            );
+        }
+        // 展示占位也走同一本词典（`localized_or_raw`）。
+        assert_eq!(
+            Language::english_text(sodam_core::signers::INVALID_SIGNER_DISPLAY),
+            Some("Invalid address")
+        );
+    }
+
+    /// `localized_or_raw` 只翻词典里有的，主机名这类原样返回。
+    #[test]
+    fn localized_or_raw_translates_dictionary_keys_only() {
+        assert_eq!(
+            Language::English
+                .localized_or_raw(sodam_core::signers::INVALID_SIGNER_DISPLAY.to_string()),
+            "Invalid address"
+        );
+        assert_eq!(
+            Language::English.localized_or_raw("signer.example.com".to_string()),
+            "signer.example.com"
+        );
+        assert_eq!(
+            Language::Chinese
+                .localized_or_raw(sodam_core::signers::INVALID_SIGNER_DISPLAY.to_string()),
+            "无效地址"
+        );
     }
 
     /// 确保 sodam-core 中 QualitySource 的所有标签在词典中都有英文翻译，杜绝核心层与 UI 词典漂移。

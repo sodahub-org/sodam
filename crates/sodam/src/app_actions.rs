@@ -43,7 +43,8 @@ use std::time::SystemTime;
 use super::{
     apply_verify_window_result, status_label, verify_window_step, BatchUpgradeProgress, LoginState,
     Nav, QueueOrigin, Root, SceneModesState, VerifyWindowState, VerifyWindowStep,
-    QUEUE_STOPPED_TEXT, REMOTE_TEXT, RETRY_TEXT, ROW_BATCH, SAVE_TEXT, STARTUP_SAVE_TEXT,
+    QUEUE_STOPPED_TEXT, REMOTE_TEXT, RETRY_TEXT, ROW_BATCH, SAVE_TEXT, SIGNER_MEASURE_TIMEOUT_TEXT,
+    STARTUP_SAVE_TEXT,
 };
 use sodam_core::queue::{PlayMode, Queue};
 
@@ -199,7 +200,7 @@ where
             return Poll::Ready(result);
         }
         if let Poll::Ready(()) = timeout_task.as_mut().poll(task_cx) {
-            return Poll::Ready(Err("测速超时：DNS 解析或网络长时间无响应".to_string()));
+            return Poll::Ready(Err(SIGNER_MEASURE_TIMEOUT_TEXT.to_string()));
         }
         Poll::Pending
     })
@@ -416,7 +417,11 @@ impl Root {
         if sodam_core::Settings::is_builtin_signer(&service.url) {
             return;
         }
-        let removed_name = sodam_core::signers::signer_display_name(&service.url);
+        // 兜底：列表里的条目今天都过了校验、展示名必然是主机名；这里仍过一遍
+        // 词典，是防将来列表里出现脏条目时把中文占位原样打出来。
+        let removed_name = self
+            .language
+            .localized_or_raw(sodam_core::signers::signer_display_name(&service.url));
         let removed_url = service.url.trim().to_string();
         // 编辑前的运行时镜像：归一化不能替用户换掉正在用的服务（四审 L335）。
         let effective = (
@@ -456,7 +461,11 @@ impl Root {
             cx.notify();
             return;
         }
-        let name = sodam_core::signers::signer_display_name(&url);
+        // 兜底：地址刚过校验、展示名必然是主机名；这里仍过一遍词典，与删除、
+        // 面板显示保持一致——将来出现脏条目时不会把中文占位原样打出来。
+        let name = self
+            .language
+            .localized_or_raw(sodam_core::signers::signer_display_name(&url));
         // 编辑前的运行时镜像：加一条服务不该把 env 选中的生效服务换掉（四审 L335）。
         let effective = (
             self.settings.signer_url.clone(),
