@@ -9,6 +9,10 @@ concurrency:
   group: ci-${{ github.ref }}
   cancel-in-progress: true
 
+# 这个工作流只读仓库、只跑检查：给最小权限，别让任何 job 拿到写权限。
+permissions:
+  contents: read
+
 jobs:
   decode-guard:
     name: 解码禁令自检
@@ -30,11 +34,18 @@ jobs:
         run: |
           set -euo pipefail
           # 探针只能证明 clippy.toml 里的路径能命中；工作区是不是真的把它
-          # deny 了，要单独看一眼根 Cargo.toml——配了不 deny，禁令等于没配。
-          if ! grep -q 'disallowed_methods = "deny"' Cargo.toml; then
+          # deny 了，要单独看一眼——配了不 deny，禁令等于没配。
+          # 匹配前先剔掉注释行：`# disallowed_methods = "deny"` 也能被 grep 到。
+          if ! grep -v '^[[:space:]]*#' Cargo.toml | grep -q 'disallowed_methods = "deny"'; then
             echo "::error::工作区没把 disallowed_methods 设成 deny：禁令配了也不拦"
             exit 1
           fi
+          for crate in crates/sodam/Cargo.toml crates/sodam-core/Cargo.toml; do
+            if ! grep -q 'workspace = true' "$crate"; then
+              echo "::error::$crate 没有 opt-in workspace lints：这条禁令对它不生效"
+              exit 1
+            fi
+          done
           probe="$(mktemp -d)"
           {
             echo '[package]'
@@ -48,6 +59,9 @@ jobs:
           cp clippy.toml "$probe/clippy.toml"
           mkdir -p "$probe/src"
           cat > "$probe/src/lib.rs" <<'PROBE'
+          // 显式 deny：不靠 clippy 的默认级别，红绿才是确定的。
+          #![deny(clippy::disallowed_methods)]
+
           pub fn probe() {
               let _ = image::load_from_memory(&[]);
               let _ = image::load_from_memory_with_format(&[], image::ImageFormat::Png);
@@ -66,6 +80,7 @@ jobs:
   test:
     name: Linux ${{ matrix.arch }}
     runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
@@ -102,6 +117,7 @@ jobs:
   test-macos:
     name: macOS arm64
     runs-on: macos-15
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
 
@@ -123,6 +139,7 @@ jobs:
   test-windows:
     name: Windows x64
     runs-on: windows-2022
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
 
@@ -138,4 +155,7 @@ jobs:
         run: cargo clippy --locked --all-targets -- -D warnings
 
       - name: Test
-        run: cargo test --locked --workspace
+        # 单线程跑：`#[gpui::test]` 用例会并发初始化 GPUI 的平台上下文，撞上就
+        # 整个测试进程崩掉（STATUS_ACCESS_VIOLATION），不是断言失败。串行后
+        # GPUI 用例一个接一个起。Linux / macOS 那边没这个问题，保持并行。
+        run: cargo test --locked --workspace -- --test-threads=1

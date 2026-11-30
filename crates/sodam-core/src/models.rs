@@ -195,13 +195,13 @@ pub struct LyricWord {
 
 /// 一行歌词；有逐字数据时 `words` 与 `text` 顺序一致。
 ///
-/// `text` 与 `words` 是只读的（只能通过 [`LyricLine::new`] 构造）：逐字时间轴按
-/// 这两个字段算一次就存住，构造完再改就会拿到过期的时间轴——亮光位置慢慢偏，
-/// 最后又变成「最后一个字不亮就切走」，这种 bug 很难查。
+/// 这四个字段都是只读的（只能通过 [`LyricLine::new`] 构造）：逐字时间轴按它们
+/// 算一次就存住，构造完再改就会拿到过期的时间轴——亮光位置慢慢偏，最后又变成
+/// 「最后一个字不亮就切走」，这种 bug 很难查。
 #[derive(Debug, Clone)]
 pub struct LyricLine {
-    pub start_seconds: f64,
-    pub end_seconds: f64,
+    start_seconds: f64,
+    end_seconds: f64,
     text: String,
     words: Vec<LyricWord>,
     /// 这行是否来自增强 LRC 的逐字标签（`<start,end>字`）。
@@ -211,8 +211,8 @@ pub struct LyricLine {
     pub has_word_timeline: bool,
     /// 逐字时间轴的惰性缓存：每个字符一段 `(起, 止)`，长度等于 `text` 的字符数。
     ///
-    /// 算出来的东西只跟 `text` / `words` 有关，而这两个字段构造完就不再变，
-    /// 所以算一次就够（#357）。
+    /// 算出来的东西只跟 `text` / `words` / 行起止有关，而这些字段构造完就不再
+    /// 变，所以算一次就够（#357）。
     timeline: OnceLock<Vec<(f64, f64)>>,
 }
 
@@ -249,6 +249,16 @@ impl LyricLine {
     /// 这一行的歌词文本。
     pub fn text(&self) -> &str {
         &self.text
+    }
+
+    /// 这一行的开始时刻（秒）。
+    pub fn start_seconds(&self) -> f64 {
+        self.start_seconds
+    }
+
+    /// 这一行的结束时刻（秒）。
+    pub fn end_seconds(&self) -> f64 {
+        self.end_seconds
     }
 
     /// 逐字时间轴：每个字符一段 `(起, 止)`，长度恒等于 `text` 的字符数。

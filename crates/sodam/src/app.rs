@@ -1263,7 +1263,7 @@ impl Root {
             root.lyrics_active = root
                 .lyrics
                 .iter()
-                .rposition(|line| position >= line.start_seconds);
+                .rposition(|line| position >= line.start_seconds());
             root.nav = Nav::Lyrics;
             cx.notify();
         }
@@ -2364,7 +2364,7 @@ impl Render for Root {
             let active = self
                 .lyrics
                 .iter()
-                .rposition(|line| position >= line.start_seconds)
+                .rposition(|line| position >= line.start_seconds())
                 .or_else(|| (!self.lyrics.is_empty()).then_some(0));
             self.lyrics_active = active;
             // 用户刚手动滚过就让位，别把视图拽回去（官方同样是滚轮后 5 秒内不跟随）。

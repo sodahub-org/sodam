@@ -461,7 +461,7 @@ pub(crate) fn lyrics_view(root: &Root, window: &Window, cx: &mut Context<Root>) 
                     }),
                 )
                 .children(lines.iter().enumerate().map(|(index, line)| {
-                    let next_start = lines.get(index + 1).map(|next| next.start_seconds);
+                    let next_start = lines.get(index + 1).map(|next| next.start_seconds());
                     // 本行此刻是否"正在唱"：区间是 `[start, 下一句开始)`。
                     //
                     // 上一句一直保持高亮到下一句接管为止 —— 走完后亮光停在整行全亮，

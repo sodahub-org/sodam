@@ -669,7 +669,6 @@ fn describe_quality(info: &libresoda::soda::types::DownloadInfo) -> String {
 fn is_truncated_download(declared: i64, written: u64) -> bool {
     declared > 0 && written < declared as u64
 }
-
 /// 单曲音频的绝对体积上限：500 MiB（无损整曲通常 20–60 MB）。
 ///
 /// 这道闸只能事后判：字节是 libresoda 的 `download_resumable` 拷进暂存的，
@@ -682,6 +681,35 @@ const MAX_AUDIO_BYTES: u64 = 500 * 1024 * 1024;
 /// 也有声明偏大的），盘上字节是硬的。声明值只进日志。
 fn exceeds_audio_cap(written: u64) -> bool {
     written > MAX_AUDIO_BYTES
+}
+
+/// 这次传输的结果。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TransferVerdict {
+    /// 完整可播，继续往下走。
+    Ok,
+    /// 盘上字节超过上限：这份字节不进缓存，整族删。
+    TooLarge,
+    /// 没传完：可重试，暂存留着续传。
+    Incomplete,
+}
+
+/// 判定这次传输的结果。
+///
+/// **顺序是刻意的**：先看盘上实际字节（硬证据），再看服务端声明的 `size`
+/// （不可信，只用来判断截断）。
+///
+/// - 盘上已经超过上限 → 太大。哪怕这次传输也中断了：留着它，下次播放还会
+///   从这儿续传、再判一次，超大字节就在盘上躺到清扫为止。
+/// - 盘上没超、但比声明少 → 没传完。可重试，暂存留着续传。
+fn judge_transfer(written: u64, declared: i64) -> TransferVerdict {
+    if exceeds_audio_cap(written) {
+        TransferVerdict::TooLarge
+    } else if written == 0 || is_truncated_download(declared, written) {
+        TransferVerdict::Incomplete
+    } else {
+        TransferVerdict::Ok
+    }
 }
 
 /// 体积越线时交出去的结论。点播与升级两条路只是动作与措辞不同，数字同源。
@@ -1214,36 +1242,32 @@ impl Session {
         let info = report.stream_info;
 
         let written = std::fs::metadata(&part).map(|meta| meta.len()).unwrap_or(0);
-        // 先看盘上实际体积：已经落盘超过上限的字节不留（整族删），不管服务端
-        // 声明多大——声明值不可信。留着它，下次播放还会从这儿续传、再判一次。
-        if exceeds_audio_cap(written) {
-            crate::cache::discard_staged_family(&part);
-            return Err(oversized_audio(
-                "音频体积",
-                info.size,
-                written,
-                RecoveryAction::PickAnother,
-            ));
-        }
-        // 完整性校验：只拒绝「比服务端声明更少」的截断下载。可续传路径已保证
-        //「盘上累计 = 这次 Content-Range 总长」，静默 EOF 在库内就会被拦下；
-        // 这道闸只剩兜底作用。允许实际字节数更多：个别曲目的 play_info size
-        // 元数据会滞后于真实资产（实测存在声明 10,569,897 / 实际 10,660,358 的
-        // 完整可播文件），等值校验会误杀。此时暂存对已被交付作废，删的是
-        // 交付出来的成品，不是续传数据。
-        //
-        // 没传完就是没传完，属于典型的可重试；报成 Unpack 会把人引向磁盘问题。
-        if written == 0 || is_truncated_download(info.size, written) {
-            let _ = std::fs::remove_file(&part);
-            return Err(PlaybackFailure::new(
-                Stage::Transfer,
-                Retryability::Transient,
-                RecoveryAction::Nothing,
-                format!(
-                    "音频体传输不完整（至少需要 {} 字节，实际 {written} 字节）",
-                    info.size
-                ),
-            ));
+        match judge_transfer(written, info.size) {
+            // 盘上实际体积超上限：这份字节不进缓存，整族删（不留超大的续传起点）。
+            // 结论按「这首取不到」处理：同一首再下一遍还是这么大，跳过比反复重试有用。
+            TransferVerdict::TooLarge => {
+                crate::cache::discard_staged_family(&part);
+                return Err(oversized_audio(
+                    "音频体积",
+                    info.size,
+                    written,
+                    RecoveryAction::PickAnother,
+                ));
+            }
+            // 没传完：典型的可重试；报成 Unpack 会把人引向磁盘问题。
+            TransferVerdict::Incomplete => {
+                let _ = std::fs::remove_file(&part);
+                return Err(PlaybackFailure::new(
+                    Stage::Transfer,
+                    Retryability::Transient,
+                    RecoveryAction::Nothing,
+                    format!(
+                        "音频体传输不完整（至少需要 {} 字节，实际 {written} 字节）",
+                        info.size
+                    ),
+                ));
+            }
+            TransferVerdict::Ok => {}
         }
 
         let quality = describe_quality(&info);
@@ -1426,39 +1450,41 @@ impl Session {
         let info = report.stream_info;
 
         let written = std::fs::metadata(&part).map(|meta| meta.len()).unwrap_or(0);
-        // 先看盘上实际体积：与点播同一条上限，升级拿回来的东西太大同样不进缓存。
-        // 整族暂存一起删，不留超大的续传起点。
-        //
-        // 结论用 `Nothing` 而不是「按曲目不可播」：这份流太大，但本地那份旧缓存
-        // 还能播，按曲目判会让整首歌被当成不可播。升级失败只进日志
-        // （`cache_upgrade_failed`），不走播放失败那套文案。
-        if exceeds_audio_cap(written) {
-            crate::cache::discard_staged_family(&part);
-            if current.preview {
-                record_preview_upgrade_attempt(&quality_path, &path, current.quality_rank);
+        match judge_transfer(written, info.size) {
+            // 体积上限：与点播同一条上限，升级拿回来的东西太大同样不进缓存。
+            // 整族暂存一起删，不留超大的续传起点。
+            //
+            // 结论用 `Nothing` 而不是「按曲目不可播」：这份流太大，但本地那份旧缓存
+            // 还能播，按曲目判会让整首歌被当成不可播。升级失败只进日志
+            // （`cache_upgrade_failed`），不走播放失败那套文案。
+            TransferVerdict::TooLarge => {
+                crate::cache::discard_staged_family(&part);
+                if current.preview {
+                    record_preview_upgrade_attempt(&quality_path, &path, current.quality_rank);
+                }
+                return Err(oversized_audio(
+                    "升级音频体积",
+                    info.size,
+                    written,
+                    RecoveryAction::Nothing,
+                ));
             }
-            return Err(oversized_audio(
-                "升级音频体积",
-                info.size,
-                written,
-                RecoveryAction::Nothing,
-            ));
-        }
-        // 再看完整性：与点播同一条顺序。
-        if written == 0 || is_truncated_download(info.size, written) {
-            let _ = std::fs::remove_file(&part);
-            if current.preview {
-                record_preview_upgrade_attempt(&quality_path, &path, current.quality_rank);
+            TransferVerdict::Incomplete => {
+                let _ = std::fs::remove_file(&part);
+                if current.preview {
+                    record_preview_upgrade_attempt(&quality_path, &path, current.quality_rank);
+                }
+                return Err(PlaybackFailure::new(
+                    Stage::Transfer,
+                    Retryability::Transient,
+                    RecoveryAction::Nothing,
+                    format!(
+                        "升级音频体传输不完整（至少需要 {} 字节，实际 {written} 字节）",
+                        info.size
+                    ),
+                ));
             }
-            return Err(PlaybackFailure::new(
-                Stage::Transfer,
-                Retryability::Transient,
-                RecoveryAction::Nothing,
-                format!(
-                    "升级音频体传输不完整（至少需要 {} 字节，实际 {written} 字节）",
-                    info.size
-                ),
-            ));
+            TransferVerdict::Ok => {}
         }
 
         // 核心安全护栏：试听流绝不允许覆盖已有非试听整曲缓存（即便试听流档位分数更高）
@@ -2160,6 +2186,26 @@ mod tests {
             500 * 1024 * 1024,
             "上限是 500 MiB，改动要有意识地改这条断言"
         );
+    }
+
+    /// 两个关键组合各守一条：这段判定改过几轮，顺序再弄反就是
+    /// 「能续传的被永久拉黑」或者「超大字节烂在盘上七天」。
+    #[test]
+    fn transfer_verdict_separates_too_large_from_incomplete() {
+        // 盘上已 600 MiB、服务端又声明 700 MiB：先判大小，不被「没传完」带走。
+        assert_eq!(
+            judge_transfer(600 * 1024 * 1024, 700 * 1024 * 1024),
+            TransferVerdict::TooLarge
+        );
+        // 盘上 100 MB、声明 600 MB：没传完，可重试，暂存留着续传。
+        assert_eq!(
+            judge_transfer(100 * 1024 * 1024, 600 * 1024 * 1024),
+            TransferVerdict::Incomplete
+        );
+        // 完整可播（声明值比实际小也不该误杀）。
+        assert_eq!(judge_transfer(10_660_358, 10_569_897), TransferVerdict::Ok);
+        // 一个字节都没有：没传完。
+        assert_eq!(judge_transfer(0, 100), TransferVerdict::Incomplete);
     }
 
     /// 只有完整流、目标存在、权益已确认且实际低于目标时才写负结果。

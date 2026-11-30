@@ -1078,7 +1078,7 @@ impl Root {
                         let next_start = root
                             .lyrics
                             .iter()
-                            .map(|line| line.start_seconds)
+                            .map(|line| line.start_seconds())
                             .filter(|start| *start > snapshot.position_seconds)
                             .fold(f64::INFINITY, f64::min);
                         let next_start = next_start.is_finite().then_some(next_start);
@@ -1209,7 +1209,7 @@ impl Root {
         let active = self
             .lyrics
             .iter()
-            .rposition(|line| position_seconds >= line.start_seconds)
+            .rposition(|line| position_seconds >= line.start_seconds())
             .or(Some(0));
         self.lyrics_active = active;
         // 用户在手动浏览时不抢滚动位置：只有自动跟随才动。
@@ -7289,7 +7289,7 @@ mod playback_budget_tests {
 fn line_undergoing_reveal(line: &LyricLine, position: f64) -> bool {
     // 下界同样重要：第一句开始前 `lyrics_active` 会回退到 0，
     // 只判上界会让**前奏阶段**也按 60fps 重绘，而画面完全不变。
-    line.has_word_timeline && position >= line.start_seconds && position < line.end_seconds
+    line.has_word_timeline && position >= line.start_seconds() && position < line.end_seconds()
 }
 
 /// 没有走字动画时，下一拍该睡多久。

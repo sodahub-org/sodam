@@ -1,13 +1,11 @@
-# 远端字节的解码必须走 sodam-core 的 `decode` 闸门：那里有宽高 4096、
-# 单次分配 256 MiB 的上限。直接调解码函数就绕过了它。
-#
-# 路径只能写**从 crate 根能解析到的**写法（`image::load_from_memory`）。
-# 写库里的定义位置（`image::images::dynimage::…`）解析不到——`images` 是私有
-# 模块——clippy 不会报错，禁令就静默失效了。ci.yml 的「解码禁令自检」job 会拿
-# 这三条路径各造一个探针，证明它们真的拦得住。
+# 远端字节必须走 sodam-core 的 `decode` 闸门（那里有宽高 4096、单次分配
+# 256 MiB 的上限），不要直接调解码函数。
 #
 # 放行只有两类，都在调用点写了 `#[allow(clippy::disallowed_methods)]`：
 # 仓库内置的图标资源，以及测试里读回自己刚编出来的字节。
+#
+# 路径怎么写、为什么这么写、怎么证明它拦得住，见提交信息与 ci.yml 的
+# 「解码禁令自检」job。
 disallowed-methods = [
     { path = "image::load_from_memory", reason = "远端字节统一走 sodam_core::decode（带上限）" },
     { path = "image::load_from_memory_with_format", reason = "远端字节统一走 sodam_core::decode（带上限）" },

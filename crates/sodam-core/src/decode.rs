@@ -74,13 +74,13 @@ impl SvgSize {
     }
 }
 
-/// 矢量图能读出什么。
-enum SvgProbe {
-    /// 至少读出了一维。
-    Declared(SvgSize),
-    /// 找到了开标签，但没声明任何可读的长度。
-    Undeclared,
-    /// 连开标签都没找到：这份字节要么不是矢量图，要么把声明藏得太深。
+/// 矢量图过了尺寸这道闸没有、为什么。
+pub enum SvgVerdict {
+    /// 在上限内（或没声明尺寸）。带上的尺寸用来算渲染比例。
+    Within(SvgSize),
+    /// 声明的尺寸超过上限。
+    TooLarge,
+    /// 连开标签都读不到：这份字节不是可用的矢量图。
     NotSvg,
 }
 
@@ -94,6 +94,27 @@ pub fn svg_declared_size(bytes: &[u8]) -> Option<SvgSize> {
     }
 }
 
+/// 矢量图能不能交给渲染器，以及为什么不能。
+///
+/// 尺寸超限与「压根不是矢量图」是两回事：调用方给用户的提示要分开说，
+/// 不然「不是矢量图」会被引到尺寸上限上去。
+pub fn svg_verdict(bytes: &[u8], max_edge: u32) -> SvgVerdict {
+    let cap = f64::from(max_edge);
+    match probe_svg(bytes) {
+        SvgProbe::Declared(size) => {
+            let over = size.width.is_some_and(|width| width > cap)
+                || size.height.is_some_and(|height| height > cap);
+            if over {
+                SvgVerdict::TooLarge
+            } else {
+                SvgVerdict::Within(size)
+            }
+        }
+        SvgProbe::Undeclared => SvgVerdict::Within(SvgSize::default()),
+        SvgProbe::NotSvg => SvgVerdict::NotSvg,
+    }
+}
+
 /// 矢量图声明的尺寸是否在上限内。
 ///
 /// 读 `width` / `height` / `viewBox`，读得出的那几边里有一条越线就丢，
@@ -101,15 +122,17 @@ pub fn svg_declared_size(bytes: &[u8]) -> Option<SvgSize> {
 /// 开了标签却没声明尺寸的放行（尺寸交给渲染器按容器算）；连开标签都找不到的
 /// 按可疑拒绝——这份字节是要交给矢量渲染器的，尺寸读不出来就不能默认没事。
 pub fn svg_within_limit(bytes: &[u8], max_edge: u32) -> bool {
-    match probe_svg(bytes) {
-        SvgProbe::Declared(size) => {
-            let cap = f64::from(max_edge);
-            size.width.is_none_or(|width| width <= cap)
-                && size.height.is_none_or(|height| height <= cap)
-        }
-        SvgProbe::Undeclared => true,
-        SvgProbe::NotSvg => false,
-    }
+    matches!(svg_verdict(bytes, max_edge), SvgVerdict::Within(_))
+}
+
+/// 矢量图能读出什么。
+enum SvgProbe {
+    /// 至少读出了一维。
+    Declared(SvgSize),
+    /// 找到了开标签，但没声明任何可读的长度。
+    Undeclared,
+    /// 连开标签都没找到：这份字节要么不是矢量图，要么把声明藏得太深。
+    NotSvg,
 }
 
 /// 读一份矢量图声明了什么。

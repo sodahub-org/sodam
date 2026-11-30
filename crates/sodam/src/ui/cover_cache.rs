@@ -82,15 +82,25 @@ impl Asset for CoverLoader {
             let Ok(format) = image::guess_format(&bytes) else {
                 // 矢量图没有像素，渲染成本全看它声明的画布：先读尺寸，超了就不给它
                 // 进渲染器的机会（30000×30000 铺开就是几个 GB）。
-                if !sodam_core::decode::svg_within_limit(&bytes, sodam_core::decode::MAX_IMAGE_EDGE)
-                {
-                    return Err(ImageCacheError::Asset(
-                        "矢量图声明尺寸超过上限，已跳过渲染".into(),
-                    ));
-                }
+                let size = match sodam_core::decode::svg_verdict(
+                    &bytes,
+                    sodam_core::decode::MAX_IMAGE_EDGE,
+                ) {
+                    sodam_core::decode::SvgVerdict::Within(size) => size,
+                    sodam_core::decode::SvgVerdict::TooLarge => {
+                        return Err(ImageCacheError::Asset(
+                            "矢量图声明尺寸超过上限，已跳过渲染".into(),
+                        ));
+                    }
+                    sodam_core::decode::SvgVerdict::NotSvg => {
+                        return Err(ImageCacheError::Asset(
+                            "不是可识别的矢量图，已跳过渲染".into(),
+                        ));
+                    }
+                };
                 // 按显示尺寸渲染：声明画布比目标边长大就按比例缩小，
                 // 否则一张 4096×4096 的矢量图会渲出 64 MiB 的纹理。
-                let scale = svg_render_scale(&bytes, source.edge);
+                let scale = svg_render_scale(&size, source.edge);
                 return svg_renderer
                     .render_single_frame(&bytes, scale)
                     .map_err(|err| {
@@ -118,13 +128,11 @@ fn decode_resized(
 ///
 /// 声明画布比目标边长小就按原尺寸渲（`edge` 是 0 表示不缩）；大就按比例缩，
 /// 让渲出来的纹理跟栅格那条路一样是「按显示尺寸解码」。
-fn svg_render_scale(bytes: &[u8], edge: u32) -> f32 {
+fn svg_render_scale(size: &sodam_core::decode::SvgSize, edge: u32) -> f32 {
     if edge == 0 {
         return 1.0;
     }
-    let Some(declared) =
-        sodam_core::decode::svg_declared_size(bytes).and_then(|size| size.largest())
-    else {
+    let Some(declared) = size.largest() else {
         return 1.0;
     };
     if declared <= 0.0 {
@@ -485,14 +493,19 @@ mod tests {
     /// 小于等于目标就按原尺寸渲。
     #[test]
     fn svg_render_scale_follows_the_requested_edge() {
+        let size =
+            |bytes: &[u8]| sodam_core::decode::svg_declared_size(bytes).expect("应读出声明尺寸");
         let big = br#"<svg xmlns="http://www.w3.org/2000/svg" width="4096" height="4096"></svg>"#;
-        assert!((svg_render_scale(big, 256) - 0.0625).abs() < 1e-6);
+        assert!((svg_render_scale(&size(big), 256) - 0.0625).abs() < 1e-6);
         let small = br#"<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64"></svg>"#;
-        assert_eq!(svg_render_scale(small, 256), 1.0);
+        assert_eq!(svg_render_scale(&size(small), 256), 1.0);
         // edge = 0 是「不缩」的兜底调用。
-        assert_eq!(svg_render_scale(big, 0), 1.0);
+        assert_eq!(svg_render_scale(&size(big), 0), 1.0);
         // 没有声明尺寸就不知道该缩多少，按原尺寸渲。
-        assert_eq!(svg_render_scale(br#"<svg><g/></svg>"#, 256), 1.0);
+        assert_eq!(
+            svg_render_scale(&sodam_core::decode::SvgSize::default(), 256),
+            1.0
+        );
     }
 
     fn decoded_1x1() -> Result<Arc<RenderImage>, ImageCacheError> {
