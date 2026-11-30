@@ -515,12 +515,6 @@ pub fn parse_lrc(raw: &str) -> Vec<LyricLine> {
     let raw = truncate_lyrics(raw);
     let mut lines = Vec::new();
     for raw_line in raw.lines() {
-        // 字节上限之外再兜一道行数硬上限：`[0,1]a` 这种最小行能在 512 KiB 里塞几万行，
-        // 收集阶段不设界，峰值会跟着脏数据涨。最终仍按 start_seconds 留最早的 2000 行，
-        // 这里只是给内存兜底（正常歌词远达不到这个量级）。
-        if lines.len() >= LYRICS_MAX_LINES * 10 {
-            break;
-        }
         let mut rest = raw_line.trim();
         let mut start_seconds = None;
         let mut line_duration = None;
@@ -1108,6 +1102,22 @@ mod tests {
             .chars_revealed(1.0)
             .expect("裁断之后逐字轴还得能用");
         assert!(done <= total);
+    }
+
+    /// 时间戳乱序时也要留最早的：不按文档顺序提前截断，最早的一行即使排在最后也得留。
+    /// 凑两千多行（整份仍 < 512 KiB），把最早的一行放到末尾来钉住这一点。
+    #[test]
+    fn out_of_order_lines_still_keep_the_earliest() {
+        let mut raw = String::new();
+        while raw.len() < 240_000 {
+            raw.push_str("[1000,1]a\n");
+        }
+        raw.push_str("[0,1]b\n");
+        let lines = parse_lrc(&raw);
+        assert!(
+            lines.iter().any(|line| line.text == "b"),
+            "排在文档末尾的最早一行不能被丢"
+        );
     }
 
     /// 512 KiB 的切点落在一行中间时，退回上一个完整行尾，别给渲染层留半句。
