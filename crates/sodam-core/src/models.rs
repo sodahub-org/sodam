@@ -515,6 +515,12 @@ pub fn parse_lrc(raw: &str) -> Vec<LyricLine> {
     let raw = truncate_lyrics(raw);
     let mut lines = Vec::new();
     for raw_line in raw.lines() {
+        // 字节上限之外再兜一道行数硬上限：`[0,1]a` 这种最小行能在 512 KiB 里塞几万行，
+        // 收集阶段不设界，峰值会跟着脏数据涨。最终仍按 start_seconds 留最早的 2000 行，
+        // 这里只是给内存兜底（正常歌词远达不到这个量级）。
+        if lines.len() >= LYRICS_MAX_LINES * 10 {
+            break;
+        }
         let mut rest = raw_line.trim();
         let mut start_seconds = None;
         let mut line_duration = None;
