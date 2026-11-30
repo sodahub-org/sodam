@@ -2929,17 +2929,11 @@ mod tests {
         settings.normalize_signers();
         assert!(settings.signer_active_dropped, "激活项被丢掉时标记要置位");
 
-        // 生效的那条是列表里另一台合法服务（env 接管的那台）：它可删。
+        // 生效的那条是列表里另一台可删的合法服务。
         let effective_url = "https://a.example/sign".to_string();
         let effective_token = "a-token".to_string();
         settings.signer_url = effective_url.clone();
         settings.signer_token = effective_token.clone();
-        settings.signer_env_selected = true;
-        settings.signer_env_url = effective_url.clone();
-        // 前置条件自己盯住：env 接管确实发生过，后面那两个 false 才只能由删除
-        // 这条路换来。
-        assert!(settings.signer_env_selected, "env 接管前置条件");
-        assert!(!settings.signer_env_url.is_empty(), "绑定地址前置条件");
         let index = settings
             .signers
             .iter()
@@ -2960,7 +2954,51 @@ mod tests {
             !settings.signer_active_dropped,
             "删掉生效的那条后标记要清掉"
         );
-        // env 接管的那台被删：env 资格与绑定地址一并撤销，不能再让它顶回来。
+    }
+
+    /// 删掉正在生效的那台服务后，env 的接管资格与绑定地址一并撤销：不能让它
+    /// 顶着一条已经不在列表里的服务继续生效。
+    ///
+    /// env 接管状态由加载期产生（设环境变量走 `load_from` + `merged_with_env`），
+    /// 不是手摆出来的字段。
+    #[test]
+    fn removing_the_effective_service_revokes_env_qualification() {
+        let _lock = crate::env_test_lock();
+        let _url = RestoredEnv::set("QISHUI_SIGNER_URL", "https://a.example/sign");
+        let _token = RestoredEnv::set("QISHUI_SIGNER_TOKEN", "env-token");
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        // 盘上两台服务：A 是激活项，env 指向它；`signer_env_selected` 是上一次
+        // env 接管留下的资格（非扁平配置要靠它才让 env 接管）。
+        let json = format!(
+            r#"{{"signers":[{{"url":"{DEFAULT_SIGNER_URL}","token":"{DEFAULT_SIGNER_TOKEN}"}},{{"url":"https://a.example/sign","token":"a-token"}}],"active_signer":1,"signer_env_selected":true,"signer_url":"https://a.example/sign","signer_token":"a-token"}}"#
+        );
+        std::fs::write(&path, json).expect("write");
+
+        let mut settings = Settings::load_from(&path).merged_with_env();
+        assert!(settings.signer_env_selected, "env 接管发生了");
+        assert!(!settings.signer_env_url.is_empty(), "绑定地址记下来了");
+
+        // 删掉生效的那台：面板删除流程两步。
+        let effective_url = "https://a.example/sign".to_string();
+        let effective_token = "a-token".to_string();
+        let index = settings
+            .signers
+            .iter()
+            .position(|service| service.url.trim() == effective_url)
+            .expect("那台服务在列表里");
+        let (signers, active) = crate::signers::remove_signer_entry(
+            settings.signers.clone(),
+            settings.active_signer,
+            index,
+        );
+        settings.signers = signers;
+        settings.active_signer = active;
+        settings.normalize_signers_after_edit(
+            (&effective_url, &effective_token),
+            Some(effective_url.as_str()),
+        );
         assert!(!settings.signer_env_selected, "env 资格要撤掉");
         assert!(settings.signer_env_url.is_empty(), "绑定地址要清空");
     }
