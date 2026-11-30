@@ -11,9 +11,9 @@ repository = "https://github.com/sodahub-org/sodam"
 authors = ["sodahub-org"]
 
 [workspace.lints.clippy]
-# 远端字节只能走 sodam-core 的 decode 统一入口（尺寸与分配上限都在那里），
-# 禁止项在 clippy.toml。crate 要受这条约束，得在自己的 Cargo.toml 里写
-# `[lints] workspace = true`——少了那行，这道禁令对它不生效。
+# 网上的图片必须先走 sodam-core 的 decode 入口（那里会先限制大小）。
+# 哪些函数不许直接调用，写在 clippy.toml。子项目要把这条当报错处理，
+# 得在自己的 Cargo.toml 里写 `[lints] workspace = true`。
 disallowed_methods = "deny"
 
 [workspace.dependencies]
