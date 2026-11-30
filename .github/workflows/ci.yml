@@ -190,10 +190,14 @@ jobs:
                       continue
                   line_index = joined.count("\n", 0, match.start())
                   found.append(line_index + 1)
-                  is_inner = joined[max(0, match.start() - 3):match.start()] == "#!["
-                  if is_inner and depths[line_index] == 0:
-                      print(f"::error::{name}:{line_index + 1} 是 crate 级放行，会把整个 crate 的禁令关掉")
-                      sys.exit(1)
+                  if depths[line_index] == 0:
+                      # 深度 0 的 allow 只有一种安全形态：挂在具体 item 上的 `#[...]`。
+                      # 只要这一行 allow 前面出现过 crate 级内层属性开头 `#![`
+                      # （含 `#![allow]`、`#![cfg_attr(.., allow(..))]`），就是 crate 级放行。
+                      line_start = joined.rfind("\n", 0, match.start()) + 1
+                      if "#![" in joined[line_start:match.start()]:
+                          print(f"::error::{name}:{line_index + 1} 是 crate 级放行，会把整个 crate 的禁令关掉")
+                          sys.exit(1)
               if found:
                   hits[name] = found
           if not hits:
@@ -306,8 +310,7 @@ jobs:
           PROBE
           cd "$probe"
           status=0
-          # 强制不上色：CARGO_TERM_COLOR=always 会让日志带 ANSI 转义，行首锚定
-          # 的 `^(warning|error)` 就匹配不到了。--color never 覆盖它。
+          # 强制不上色：日志干净，`cat` 出来好读，也免得下游任何按行解析被转义干扰。
           cargo clippy --color never > clippy.log 2>&1 || status=$?
           cat clippy.log
           # 只数诊断主行：`use of a disallowed method` 这句只出现在 `warning:` /
@@ -323,7 +326,7 @@ jobs:
             exit 1
           fi
           if [ "$hits" -lt "$expected" ]; then
-            echo "::error::clippy.toml 的解码禁令只拦下 $hits/$expected 条：路径写法不对（clippy 对命不中的路径不吭声）"
+            echo "::error::clippy.toml 的解码禁令只拦下 $hits/$expected 条：要么某条路径写法不对（clippy 对命不中的路径不吭声），要么 clippy.toml 加了禁令但探针没补对应调用"
             exit 1
           fi
 
