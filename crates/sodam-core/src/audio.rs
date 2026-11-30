@@ -26,9 +26,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 const TRACK_FILE_UNREADABLE: &str = "这首歌的文件读不出来，请重新播放。";
 const AUDIO_DEVICE_UNAVAILABLE: &str = "音频设备不可用，请重新播放。";
 /// 音频线程已退出时的兜底文案。改它要同时改 `crates/sodam/src/ui/i18n.rs` 的
-/// `english_text` 与 `engine_error` 两处手写 key，结尾不带句号；两处都没有测试
-/// 盯着（静态扫 key 的守卫不覆盖 `sodam-core` 的常量，UI 侧也没有这条文案的
-/// 调用点），改漏了不会有人变红。
+/// `english_text` 和 `engine_error`，两处都没测试守着；结尾不带句号。
 const AUDIO_THREAD_GONE: &str = "音频线程已退出，请重启应用";
 
 /// 播放器状态快照（UI 每帧读这个，加锁时间极短）。
