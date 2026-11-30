@@ -6994,6 +6994,12 @@ mod view_takeover_tests {
             ),
             ("self.playing=false;", "界面不能还显示在播"),
             (
+                "self.pending_track=None;",
+                "在途点播不清会吞掉新账号的播放点击",
+            ),
+            ("self.pending_engine_load=None;", "在途引擎装载不能留着等"),
+            ("self.progress_token=None;", "在途进度计时不能留着等"),
+            (
                 "self.playback_halted=false;",
                 "旧账号的落闸不能挡住新账号续播",
             ),
