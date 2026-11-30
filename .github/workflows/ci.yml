@@ -145,15 +145,15 @@ jobs:
               if isinstance(value, bool):
                   return "true" if value else "false"
               if isinstance(value, (int, float)):
-              return repr(value)
+                  return repr(value)
               if isinstance(value, str):
-              return chr(34) + value.replace(chr(34), chr(92) + chr(34)) + chr(34)
+                  return chr(34) + value.replace(chr(34), chr(92) + chr(34)) + chr(34)
               if isinstance(value, list):
-              return "[" + ", ".join(toml_value(item) for item in value) + "]"
+                  return "[" + ", ".join(toml_value(item) for item in value) + "]"
               if isinstance(value, dict):
-              return "{ " + ", ".join(
-                  f"{key} = {toml_value(item)}" for key, item in value.items()
-              ) + " }"
+                  return "{ " + ", ".join(
+                      f"{key} = {toml_value(item)}" for key, item in value.items()
+                  ) + " }"
               return chr(34) + chr(34)
 
 
