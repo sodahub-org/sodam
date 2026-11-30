@@ -1273,8 +1273,7 @@ mod tests {
     #[test]
     fn engine_starts_without_audio_device_and_reports_state() {
         // 确定性模拟没有音频设备：不依赖 runner 恰好未安装声卡。
-        let engine =
-            PlaybackEngine::with_output(1.0, |_| Err(rodio::DeviceSinkError::NoDevice), || None);
+        let engine = PlaybackEngine::with_no_device(1.0);
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
         while engine.snapshot().error.is_empty() && std::time::Instant::now() < deadline {
             std::thread::sleep(std::time::Duration::from_millis(10));

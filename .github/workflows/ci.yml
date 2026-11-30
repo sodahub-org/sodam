@@ -87,7 +87,7 @@ jobs:
             echo '[dependencies]'
             # 与主仓同一个 image 依赖（版本与 feature 都一致），探针验的才是主仓
             # 真正在用的那一份。
-            printf 'image = %s\n' "$(grep -m1 '^image = ' crates/sodam/Cargo.toml | sed 's/^image = //')"
+            printf 'image = %s\n' "$(grep -m1 '^image = ' crates/sodam-core/Cargo.toml | sed 's/^image = //')"
           } > "$probe/Cargo.toml"
           cp clippy.toml "$probe/clippy.toml"
           mkdir -p "$probe/src"
