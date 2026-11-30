@@ -416,11 +416,10 @@ impl Root {
         if sodam_core::Settings::is_builtin_signer(&service.url) {
             return;
         }
-        // 兜底：列表里的条目都过了校验，展示名本该是主机名；万一是「无效地址」
-        // 占位，也得翻成英文——状态行只翻模板，不翻参数。
+        // 展示名可能是「无效地址」占位，过一遍词典再进状态行。
         let removed_name = self
             .language
-            .localized_or_raw(&sodam_core::signers::signer_display_name(&service.url));
+            .localized_or_raw(sodam_core::signers::signer_display_name(&service.url));
         let removed_url = service.url.trim().to_string();
         // 编辑前的运行时镜像：归一化不能替用户换掉正在用的服务（四审 L335）。
         let effective = (
@@ -460,10 +459,8 @@ impl Root {
             cx.notify();
             return;
         }
-        // 同 `remove_signer`：展示名先过词典，占位串在英文界面才不会露出中文。
-        let name = self
-            .language
-            .localized_or_raw(&sodam_core::signers::signer_display_name(&url));
+        // 地址刚过校验，展示名必然是主机名（词典里没有主机名），直接用。
+        let name = sodam_core::signers::signer_display_name(&url);
         // 编辑前的运行时镜像：加一条服务不该把 env 选中的生效服务换掉（四审 L335）。
         let effective = (
             self.settings.signer_url.clone(),

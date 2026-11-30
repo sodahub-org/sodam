@@ -9,30 +9,19 @@ use std::time::{Duration, Instant};
 /// 测延时的超时上限：超过就算失败，不再等。
 pub const MEASURE_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// 解析不出主机时的占位，也是 i18n 词典的 key。
+/// 解析不出主机时显示这个占位（也是 i18n key）。
 ///
-/// 不把输入原文抄回去：写坏的地址可能只剩半截凭据（`https://user:pass@`），
-/// 照抄上屏就是明文密码。
+/// 不返回原文：写坏的地址可能带密码（`https://user:pass@`）。
 pub const INVALID_SIGNER_DISPLAY: &str = "无效地址";
 
 /// 从签名端点地址取展示名：去掉 scheme、userinfo 与路径，只留主机（含端口）。
 ///
-/// 拿不到主机就返回 [`INVALID_SIGNER_DISPLAY`]，不把输入原样抄回去：写坏的地址
-/// 常常只剩半截凭据，`https://user:pass@` 原样上屏就是明文密码。
-/// userinfo（`user:pass@`）与 query/fragment 不进展示名：那两段可能带凭据。
+/// 拿不到主机就返回 [`INVALID_SIGNER_DISPLAY`]：写坏的地址常常只剩半截凭据，
+/// `https://user:pass@` 原样上屏就是明文密码。userinfo 与 query/fragment 不进
+/// 展示名：那两段可能带凭据。
 pub fn signer_display_name(url: &str) -> String {
-    let trimmed = url.trim();
-    let without_scheme = trimmed
-        .split_once("://")
-        .map(|(_, rest)| rest)
-        .unwrap_or(trimmed);
-    let authority = without_scheme
-        .split(['/', '?', '#'])
-        .next()
-        .unwrap_or_default();
-    let host = authority
-        .rsplit_once('@')
-        .map_or(authority, |(_, host)| host);
+    let (_, authority, _) = split_endpoint(url);
+    let host = strip_userinfo(authority);
     // 和校验同一口径：`:8899` 这种只有端口的也算没有主机名（`host_without_port`
     // 两边共用），不然界面上会出现一个校验拒绝、展示却「有值」的地址。
     if host_without_port(host).is_empty() {
@@ -43,63 +32,52 @@ pub fn signer_display_name(url: &str) -> String {
 }
 
 /// 展示用的端点地址：去掉 userinfo 与 query/fragment（可能带凭据的两段），
-/// scheme + 主机 + 路径原样保留（PR #348 二轮审查，安全项）。
+/// scheme + 主机 + 路径原样保留。
 ///
 /// 和 [`signer_display_name`] 一样，拿不到主机就返回 [`INVALID_SIGNER_DISPLAY`]：
 /// 写坏的地址可能是 `https://user:pass@`，原文里有密码，不能上屏。没有 scheme
 /// 的输入没有「端点」可言，退回 [`signer_display_name`]，只给主机、丢掉路径。
 pub fn display_endpoint(url: &str) -> String {
-    let trimmed = url.trim();
-    let Some((scheme, rest)) = trimmed.split_once("://") else {
+    let (scheme, authority, path) = split_endpoint(url);
+    let Some(scheme) = scheme else {
         // 没有 scheme：只留能认出来的主机，同样不回吐原文。
-        return signer_display_name(trimmed);
+        return signer_display_name(url);
     };
-    let end = rest.find(['?', '#']).unwrap_or(rest.len());
-    let authority_and_path = &rest[..end];
-    let authority_end = authority_and_path
-        .find('/')
-        .unwrap_or(authority_and_path.len());
-    let authority = &authority_and_path[..authority_end];
-    let path = &authority_and_path[authority_end..];
-    let host = authority
-        .rsplit_once('@')
-        .map_or(authority, |(_, host)| host);
+    let host = strip_userinfo(authority);
     if host_without_port(host).is_empty() {
         return INVALID_SIGNER_DISPLAY.to_string();
     }
     format!("{scheme}://{host}{path}")
 }
 
-/// 签名服务地址校验（添加 / 表单提交共用一条规则，PR #348 二轮审查）：
+/// 签名服务地址校验（添加 / 表单提交共用一条规则）：
 /// - `https://` 任意主机都收；
 /// - `http://` 只收环回主机（`127.0.0.1` / `localhost` / `::1` / `[::1]`）——
 ///   与 `HttpSignature::sign` 的拒绝语义一致，别让用户存一个必然发不出去的
 ///   明文远程地址；
 /// - 其他一律拒绝，返回 i18n 稳定 key 交给界面翻译。
 pub fn validate_signer_url(url: &str) -> Result<(), &'static str> {
-    let trimmed = url.trim();
-    let (scheme, rest) = match trimmed.split_once("://") {
-        Some(pair) => pair,
-        None => return Err("签名服务地址要以 http(s):// 开头"),
+    let (scheme, authority, _) = split_endpoint(url);
+    let Some(scheme) = scheme else {
+        return Err("签名服务地址要以 http(s):// 开头");
     };
     if scheme != "http" && scheme != "https" {
         return Err("签名服务地址要以 http(s):// 开头");
     }
-    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
-    // userinfo（user:pass@host）一律拒绝（PR #348 三轮审查）：表单里不该有
-    // 凭据，写进配置等于明文多存一份密码，客户端也不会拿它当 Bearer 用。
+    // userinfo（user:pass@host）一律拒绝：表单里不该有凭据，写进配置等于明文
+    // 多存一份密码，客户端也不会拿它当 Bearer 用。
     if authority.contains('@') {
         return Err("签名服务地址不能包含用户名密码（user:pass@host）");
     }
-    // 主机名必填（PR #348 三轮审查）：`https:///sign` 这种没有主机的地址
-    // 之前会被放过去，存下来必然发不出去。
+    // 主机名必填：`https:///sign` 这种没有主机的地址之前会被放过去，存下来必然
+    // 发不出去。
     let host = host_without_port(authority);
     if host.is_empty() {
         return Err("签名服务地址缺少主机名");
     }
     match scheme {
         "https" => Ok(()),
-        // 环回判断大小写不敏感（PR #348 三轮审查，与固定签名提供者对齐）：
+        // 环回判断大小写不敏感（与固定签名提供者对齐）：
         // `http://LOCALHOST/sign` 也是本机明文。
         "http" => {
             let loopback = matches!(
@@ -114,6 +92,36 @@ pub fn validate_signer_url(url: &str) -> Result<(), &'static str> {
         }
         _ => Err("签名服务地址要以 http(s):// 开头"),
     }
+}
+
+/// 地址 → (scheme, authority, path)：剥掉 query/fragment，authority 原样保留
+/// （可能带 userinfo，由调用方决定是剥掉还是拒绝）。
+///
+/// 展示名、展示端点、校验三处共用这一份解析：口径只写在同一个地方，改一处就
+/// 三处一起改，不会出现「校验按一种规则、展示按另一种」。
+fn split_endpoint(url: &str) -> (Option<&str>, &str, &str) {
+    let trimmed = url.trim();
+    let (scheme, rest) = match trimmed.split_once("://") {
+        Some((scheme, rest)) => (Some(scheme), rest),
+        None => (None, trimmed),
+    };
+    let end = rest.find(['?', '#']).unwrap_or(rest.len());
+    let authority_and_path = &rest[..end];
+    let authority_end = authority_and_path
+        .find('/')
+        .unwrap_or(authority_and_path.len());
+    (
+        scheme,
+        &authority_and_path[..authority_end],
+        &authority_and_path[authority_end..],
+    )
+}
+
+/// 剥掉 authority 里的 userinfo（`user:pass@host` → `host`）。
+fn strip_userinfo(authority: &str) -> &str {
+    authority
+        .rsplit_once('@')
+        .map_or(authority, |(_, host)| host)
 }
 
 /// authority → 主机段：剥掉端口；IPv6 括号优先（`[::1]:9000` → `[::1]`）。

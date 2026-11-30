@@ -62,14 +62,19 @@ impl Language {
     /// 运行时拼出来的文案：命中词典就翻，没命中原样返回。
     ///
     /// 给展示函数那种「大部分是主机名、个别是固定占位」的返回值用：`无效地址`
-    /// 在词典里有英文，主机名这种不该被翻译。
-    pub fn localized_or_raw(self, text: &str) -> String {
+    /// 在词典里有英文，主机名这种不该被翻译。传入的串直接用掉，不额外拷一份。
+    pub fn localized_or_raw(self, text: String) -> String {
         if self.is_zh() {
-            return text.to_string();
+            return text;
         }
-        Self::english_text(text)
+        Self::english_text(&text)
             .map(str::to_string)
-            .unwrap_or_else(|| text.to_string())
+            .unwrap_or(text)
+    }
+
+    /// 这个 key 在词典里吗（用来区分「词典里的 key」与「临时拼的句子」）。
+    pub fn has_text(self, key: &str) -> bool {
+        Self::english_text(key).is_some()
     }
 
     /// 英文词典查表；`None` 表示没有这一条，界面会回退中文原文。
@@ -1107,8 +1112,9 @@ mod tests {
             // 直接拿 Language 查表的地方也要扫：设置页这类纯函数没法拿到 Root，
             // 文案只能走 `text` / `textf`，漏掉它们等于开一扇后门。
             keys.extend(literal_keys(&source, ".text("));
-            // 运行时串（展示名这类）也走词典：入口多一个，守卫就得跟上，
-            // 否则下一个 `localized_or_raw("某中文")` 会静默漏词典。
+            // `localized_or_raw` 只在直接传字面量时才扫得到：展示名那类调用点
+            // 传的是函数结果（`signer_display_name(..)`），这里扫不到——那些展示
+            // 串由 `signer_url_error_keys_have_english_entries` 守着。
             keys.extend(literal_keys(&source, ".localized_or_raw("));
             keys.extend(literal_keys(&source, ".textf("));
             keys.extend(nth_argument_literal(&source, ".failure_text(", 2));

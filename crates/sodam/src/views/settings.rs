@@ -2073,11 +2073,11 @@ fn signers_panel(root: &mut Root, window: &Window, cx: &mut Context<Root>) -> An
         // 主机名查不到就原样显示。
         let display = root
             .language
-            .localized_or_raw(&sodam_core::signers::signer_display_name(&service.url));
+            .localized_or_raw(sodam_core::signers::signer_display_name(&service.url));
         // 第二行的完整地址：同样脱敏后上屏，解析不出主机时是「无效地址」。
         let endpoint = root
             .language
-            .localized_or_raw(&sodam_core::signers::display_endpoint(&service.url));
+            .localized_or_raw(sodam_core::signers::display_endpoint(&service.url));
         // 「当前」行显示**生效** token 的掩码（PR #348 四审 L1593）：环境变量接管
         // 时正在用的凭据在镜像字段里，保存行里的是另一份（可能是空、也可能是
         // 被覆盖掉的旧值）。非当前行仍显示自己保存的那份。
@@ -2089,7 +2089,15 @@ fn signers_panel(root: &mut Root, window: &Window, cx: &mut Context<Root>) -> An
         let latency = match root.signer_latency.get(service.url.trim()) {
             Some(None) => root.tr("测速中…").to_string(),
             Some(Some(Ok(ms))) => root.localized("{} ms", &[ms.to_string()]),
-            Some(Some(Err(_))) => root.tr("失败").to_string(),
+            Some(Some(Err(reason))) => {
+                // 校验类的错是词典 key（能翻出来，也说得清为什么失败）；网络类的错
+                // 是原始消息，仍显示「失败」。
+                if root.language.has_text(reason) {
+                    root.language.localized_or_raw(reason.to_string())
+                } else {
+                    root.tr("失败").to_string()
+                }
+            }
             None => String::new(),
         };
 

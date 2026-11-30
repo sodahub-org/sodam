@@ -988,8 +988,9 @@ impl Session {
         }
 
         use crate::log_outlet::{log_event, LogLevel, LogTopic};
-        // 地址和表单走同一条校验：不合法的内网地址、明文远程 http、带凭据的地址
-        // 都不装配，坏地址的后果只剩「没有签名器」，不会变成「替别人打内网」。
+        // 地址和表单走同一条校验：明文远程 http、带凭据（user:pass@）、没有主机名
+        // 的地址都不装配。坏地址的后果只剩「没有签名器」——播放报签名失败，不会
+        // 替别人打内网。
         let url = inputs.signer_url.trim();
         match crate::signers::validate_signer_url(url) {
             Ok(()) => {

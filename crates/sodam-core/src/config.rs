@@ -1483,10 +1483,18 @@ fn env_signer_url() -> (Option<String>, bool) {
         .ok()
         .map(|value| value.trim().to_string())
         .filter(|value| !value.is_empty());
-    let rejected = raw
-        .as_deref()
-        .is_some_and(|url| crate::signers::validate_signer_url(url).is_err());
-    let url = raw.filter(|url| crate::signers::validate_signer_url(url).is_ok());
+    let mut rejected = false;
+    // 一次校验出两个结果：过了就是可用地址，没过就是「给了地址却被拒」。
+    let url = match raw.as_deref() {
+        Some(url) => match crate::signers::validate_signer_url(url) {
+            Ok(()) => Some(url.to_string()),
+            Err(_) => {
+                rejected = true;
+                None
+            }
+        },
+        None => None,
+    };
     (url, rejected)
 }
 
@@ -1575,13 +1583,25 @@ impl Settings {
             // 目的地核对（PR #348 四审）：token 只属于它当初绑定的那台服务。
             // 用户切到别的保存条目后，环境里的 token 绝不能跟着配过去。
             let destination = self.signer_env_url.trim();
-            if self.signer_env_destination_unknown || destination.is_empty() {
-                // 目的地未知（或没记下来）：token 是给某台服务配的，发到别处就是泄露。
+            if self.signer_env_destination_unknown {
+                // 目的地不明：地址被拒 / 被丢 / env 指向没保存过的服务。token 是给
+                // 某台服务配的，发到别处就是泄露。
                 log_event(
                     LogLevel::Warn,
                     LogTopic::App,
                     "env_signer_token_unbound",
                     &[("reason", "destination_unknown")],
+                );
+                return;
+            }
+            if destination.is_empty() {
+                // 目的地还没记下来（配置刚迁移、绑定地址没写过）：没有可比的东西，
+                // 凭据不能发。
+                log_event(
+                    LogLevel::Warn,
+                    LogTopic::App,
+                    "env_signer_token_unbound",
+                    &[("reason", "destination_empty")],
                 );
                 return;
             }
@@ -1679,6 +1699,12 @@ impl Settings {
         } else {
             None
         };
+        // 盘上真有激活条目（不是迁移进来的扁平地址）：归一化把它丢掉才算「用户本来
+        // 用的那台没了」——迁移进来的地址被拒是另一回事（`flat_signer_url_rejected`
+        // 管那条）。这里先记下来：`original_active` 后面会被移走。
+        let active_was_on_disk = original_active
+            .as_deref()
+            .is_some_and(|url| !url.is_empty());
 
         let before = self.signers.len();
         let mut seen: Vec<String> = Vec::with_capacity(before);
@@ -1691,10 +1717,15 @@ impl Settings {
             // 非法地址不留在列表里：留着也发不出去，还让「这条到底能不能用」
             // 悬着。丢掉的同时记一条日志，用户回头看得见哪条没了、为什么。
             if let Err(key) = crate::signers::validate_signer_url(url) {
-                dropped.push(format!(
-                    "{} -> {key}",
-                    crate::signers::signer_display_name(url)
-                ));
+                // 日志用机器可读的标签：界面文案（中文占位串）进日志既 grep 不到，
+                // 英文环境也对不上。
+                let display = crate::signers::signer_display_name(url);
+                let label = if display == crate::signers::INVALID_SIGNER_DISPLAY {
+                    "invalid"
+                } else {
+                    display.as_str()
+                };
+                dropped.push(format!("{label} -> {key}"));
                 return false;
             }
             seen.push(url.to_string());
@@ -1774,9 +1805,10 @@ impl Settings {
                 .iter()
                 .position(|service| service.url.trim() == url)
         });
-        // 原来激活的那条不在最终列表里了（地址非法被丢）：镜像是兜底的内置服务，
-        // 「用户本来用哪台」要单独记着。
-        if lookup_url.is_some() && resolved.is_none() {
+        // 盘上真有激活条目、而归一化时它被丢掉（地址非法）：镜像是兜底的内置服务，
+        // 「用户本来用哪台」要单独记着。迁移进来的扁平地址不算——它本来就还不是
+        // 列表条目，被拒是另一回事（`flat_signer_url_rejected` 管那条）。
+        if active_was_on_disk && resolved.is_none() {
             self.signer_active_dropped = true;
         }
         let target = resolved.unwrap_or(0);
@@ -1801,6 +1833,9 @@ impl Settings {
         self.signer_env_selected = false;
         self.signer_env_url.clear();
         self.signer_env_destination_unknown = false;
+        // 用户自己挑了一台服务：「原来那条被丢掉」的判断也就作废了——留着它会让
+        // 目的地一直算不明，用户换了服务却怎么都不生效。
+        self.signer_active_dropped = false;
         // 本次运行里也不再让环境变量接管：`flat_signer_config` 是加载时的
         // 「文件没有服务列表」标记，留着它会让下一次热重载又把 env 覆盖装回去。
         self.flat_signer_config = false;
@@ -2720,6 +2755,10 @@ mod tests {
             merged.flat_signer_url_rejected,
             "文件里那条非法地址要被记下来"
         );
+        assert!(
+            !merged.signer_active_dropped,
+            "迁移进来的扁平地址被拒，不算「激活项被丢」"
+        );
         assert!(!merged.signer_env_selected, "地址不合法的配置不算 env 接管");
     }
 
@@ -2864,6 +2903,32 @@ mod tests {
             value.get("signer_env_url").and_then(|item| item.as_str()),
             Some("https://a.example/sign"),
             "{text}"
+        );
+    }
+
+    /// 用户在设置页自己挑了一台服务：「原来那条被丢掉」的判断就作废了——留着它
+    /// 会让目的地一直算不明，用户换了服务却怎么都不生效。
+    #[test]
+    fn selecting_a_service_clears_the_dropped_marker() {
+        let mut settings = Settings {
+            signers: vec![
+                SignerService {
+                    url: DEFAULT_SIGNER_URL.into(),
+                    token: DEFAULT_SIGNER_TOKEN.into(),
+                },
+                SignerService {
+                    url: "https://a.example/sign".into(),
+                    token: String::new(),
+                },
+            ],
+            active_signer: 1,
+            ..Default::default()
+        };
+        settings.signer_active_dropped = true;
+        settings.clear_signer_env_selection();
+        assert!(
+            !settings.signer_active_dropped,
+            "用户自己选了服务就不算「激活项被丢」"
         );
     }
 
