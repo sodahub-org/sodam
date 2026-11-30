@@ -277,12 +277,15 @@ jobs:
           PROBE
           cd "$probe"
           status=0
-          cargo clippy > clippy.log 2>&1 || status=$?
+          # 强制不上色：CARGO_TERM_COLOR=always 会让日志带 ANSI 转义，行首锚定
+          # 的 `^(warning|error)` 就匹配不到了。--color never 覆盖它。
+          cargo clippy --color never > clippy.log 2>&1 || status=$?
           cat clippy.log
-          # 只数诊断主行（`warning:` / `error:` 开头的 "use of ... disallowed"）：
-          # `grep 'disallowed method'` 会把 span 提示、note 里重复出现的路径也算进去，
-          # 一条违规被数成好几行，`-lt 4` 就漏判「某条路径其实没命中」。
-          hits="$(grep -cE '^(warning|error): use of .*disallowed' clippy.log || true)"
+          # 只数诊断主行：`use of a disallowed method` 这句只出现在 `warning:` /
+          # `error:` 那一行；note（reason 文案）、help（#disallowed_methods）、
+          # span 代码片段都不含这句，不会把一条违规数成好几行。用固定串匹配，
+          # 不受颜色转义影响。
+          hits="$(grep -cF 'use of a disallowed method' clippy.log || true)"
           hits="${hits:-0}"
           # 探针自己没跑起来（依赖拉不下来、manifest 解析错、磁盘满…）与「禁令没
           # 命中」是两码事：前者 cargo clippy 退出码非 0 且日志里一条命中都没有。
