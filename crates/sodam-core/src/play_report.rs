@@ -6,7 +6,7 @@
 //!
 //! 所有网络调用都在后台线程里做，绝不阻塞 UI / 音频线程。
 
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use libresoda::soda::media_ref::MediaRef;
 use libresoda::{ApplogIdentity, MediaPlayed, PlayAction, PlayEndReason, Soda};
@@ -23,6 +23,10 @@ const MAX_TICK_MS: i64 = 1_000;
 
 /// 首次进度上报阈值（秒）：进度越过它才认为「真的开始放了」。
 const PROGRESS_THRESHOLD_SECONDS: f64 = 0.5;
+
+/// 换身份闸门的兜底时限：引擎迟迟不推进 `forget_seq`（锁坏了 / 线程卡死）时
+/// 强制放行。宁可多认一拍，也不能让换号之后的播放上报一直静默丢失。
+const IDENTITY_GATE_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// 当前这一首的跟踪状态。
 #[derive(Debug, Clone)]
@@ -52,6 +56,14 @@ const MAX_RECORDS: usize = 100;
 /// `played_media` 一次最多回传的条数（官方 `getMediaPlayed` 的 `MAX_COUNT`）。
 const MAX_PLAYED_MEDIA: usize = 30;
 
+/// 换身份后的观察闸门：等引擎的 `forget_seq` 走到 `until_forget_seq`
+/// 才恢复收曲；`deadline` 是引擎迟迟不确认时的兜底放行时刻。
+#[derive(Clone, Copy)]
+struct IdentityGate {
+    until_forget_seq: u64,
+    deadline: Instant,
+}
+
 /// 播放上报器：由 UI 心跳周期性喂 [`PlaybackSnapshot`]。
 pub struct PlayReporter {
     settings: Settings,
@@ -62,17 +74,15 @@ pub struct PlayReporter {
     last_observe: Instant,
     /// 上一拍是否在播（识别「播放 → 暂停」）。
     was_playing: bool,
+    /// 换身份后的观察闸门：到点前喂来的曲目都可能是排队旧装载写回的残留。
+    gate: Option<IdentityGate>,
     /// 是否真的发网络请求（单测里关掉，避免真发埋点）。
     emit: bool,
 }
 
 impl PlayReporter {
     pub fn new(settings: Settings) -> Self {
-        let identity = ApplogIdentity {
-            device_id: settings.device_id.trim().to_string(),
-            os_name: std::env::consts::OS.to_string(),
-            ..Default::default()
-        };
+        let identity = identity_for(&settings);
         Self {
             settings,
             identity,
@@ -80,6 +90,7 @@ impl PlayReporter {
             records: Vec::new(),
             last_observe: Instant::now(),
             was_playing: false,
+            gate: None,
             emit: true,
         }
     }
@@ -103,6 +114,26 @@ impl PlayReporter {
         self.settings = settings;
     }
 
+    /// 换账号：清掉当前曲目、历史记录和播放状态，换成新账号的设置。
+    ///
+    /// 登录成功和登出都走这里；新账号的 `user_id` 等账号信息读回后再补。
+    /// `forget_seq_target` 是引擎这次的忘掉请求序号
+    /// （`PlaybackEngine::stop_and_forget` 的返回值）：音频线程处理完 Stop 后
+    /// 快照里的 `forget_seq` 才追到它，到点前喂来的曲目一律忽略。两个计数
+    /// 必须一一对应——命令要是可能被丢掉，闸门会提前开。
+    pub fn reset_identity(&mut self, settings: Settings, forget_seq_target: u64) {
+        self.identity = identity_for(&settings);
+        self.settings = settings;
+        self.current = None;
+        self.records.clear();
+        self.was_playing = false;
+        self.last_observe = Instant::now();
+        self.gate = Some(IdentityGate {
+            until_forget_seq: forget_seq_target,
+            deadline: Instant::now() + IDENTITY_GATE_TIMEOUT,
+        });
+    }
+
     /// 喂一拍播放快照（UI 心跳热档 200ms、空闲档 1s）。
     pub fn observe(&mut self, snapshot: &PlaybackSnapshot) {
         self.observe_at(snapshot, Instant::now());
@@ -115,6 +146,33 @@ impl PlayReporter {
             .as_millis()
             .min(MAX_TICK_MS as u128) as i64;
         self.last_observe = now;
+
+        // 0) 换身份后的观察闸门：等引擎确认 Stop 落地（`forget_seq` 到位）再收曲。
+        //    到点前快照里的曲目都可能是排队旧装载写回的残留；空拍也证明不了
+        //    Stop 已处理。引擎迟迟不确认时只兜底放行一次，避免上报一直停摆。
+        if let Some(gate) = self.gate {
+            let confirmed = snapshot.forget_seq >= gate.until_forget_seq;
+            if !confirmed {
+                if now < gate.deadline {
+                    return;
+                }
+                let current = snapshot.forget_seq.to_string();
+                let target = gate.until_forget_seq.to_string();
+                log_event(
+                    LogLevel::Warn,
+                    LogTopic::Report,
+                    "identity_gate_timeout",
+                    &[
+                        ("forget_seq", current.as_str()),
+                        ("target", target.as_str()),
+                    ],
+                );
+            }
+            self.gate = None;
+            if !confirmed {
+                return;
+            }
+        }
 
         // 1) 曲目变化：结束上一首，开始新的一首。
         let snapshot_id = snapshot.track_id.trim();
@@ -348,6 +406,15 @@ impl PlayReporter {
     }
 }
 
+/// 从设置里取出上报用的初始身份（`user_id` 等账号信息要等账号信息读回来再补）。
+fn identity_for(settings: &Settings) -> ApplogIdentity {
+    ApplogIdentity {
+        device_id: settings.device_id.trim().to_string(),
+        os_name: std::env::consts::OS.to_string(),
+        ..Default::default()
+    }
+}
+
 /// 用 `Soda` 里的设备指纹补齐身份（调用方只保证 `device_id` / `user_id` 有值）。
 fn effective_identity(soda: &Soda, identity: &ApplogIdentity) -> ApplogIdentity {
     let mut effective = ApplogIdentity::from_soda(soda);
@@ -417,6 +484,27 @@ mod tests {
             playing,
             ..Default::default()
         }
+    }
+
+    fn snapshot_at_seq(track: &str, forget_seq: u64) -> PlaybackSnapshot {
+        PlaybackSnapshot {
+            track_id: track.to_string(),
+            duration_seconds: 120.0,
+            playing: true,
+            forget_seq,
+            ..Default::default()
+        }
+    }
+
+    fn empty_at_seq(forget_seq: u64) -> PlaybackSnapshot {
+        PlaybackSnapshot {
+            forget_seq,
+            ..Default::default()
+        }
+    }
+
+    fn gate_target(reporter: &PlayReporter) -> Option<u64> {
+        reporter.gate.map(|gate| gate.until_forget_seq)
     }
 
     #[test]
@@ -503,5 +591,131 @@ mod tests {
         assert!(!text.contains("FP-MUST-NOT-LEAK"));
         assert!(!text.contains("user_id"));
         assert!(!text.contains("device_id"));
+    }
+
+    fn reset_identity_clears_current_and_history() {
+        let mut reporter = PlayReporter::silent(Settings::default());
+        let t0 = Instant::now();
+        reporter.observe_at(&snapshot("a", 0.0, true), t0);
+        reporter.observe_at(&snapshot("a", 1.0, true), t0 + Duration::from_millis(1000));
+        reporter.observe_at(&snapshot("a", 2.0, true), t0 + Duration::from_millis(2000));
+        // 换到 b：a 进历史，b 成为当前曲目。
+        reporter.observe_at(&snapshot("b", 0.0, true), t0 + Duration::from_millis(3000));
+        reporter.observe_at(&snapshot("b", 1.0, true), t0 + Duration::from_millis(4000));
+        assert_eq!(reporter.played_media().len(), 2, "换号前历史和当前曲目都在");
+        reporter.set_user_id("user-a");
+        assert_eq!(reporter.identity.user_id, "user-a");
+
+        let settings = Settings {
+            cookie: "sessionid_ss=b".to_string(),
+            device_id: "device-b".to_string(),
+            ..Default::default()
+        };
+        reporter.reset_identity(settings, 7);
+
+        assert!(reporter.current.is_none(), "当前曲目要清掉");
+        assert!(reporter.records.is_empty(), "历史记录要清掉");
+        assert!(reporter.played_media().is_empty(), "上报用的播放列表也要空");
+        assert!(!reporter.was_playing, "旧账号的播放状态不能留下");
+        assert_eq!(reporter.played_ms(), 0);
+        assert!(!reporter.progress_reported());
+        assert_eq!(reporter.settings.cookie, "sessionid_ss=b", "要换上新设置");
+        assert_eq!(reporter.identity.device_id, "device-b");
+        assert!(
+            reporter.identity.user_id.is_empty(),
+            "旧账号的 user_id 不能留下"
+        );
+        assert_eq!(gate_target(&reporter), Some(7), "闸门等 Stop 落地");
+
+        // Stop 还没落地（序号停在 6）：队列里的旧装载把 a 写回快照，
+        // 这一拍不能把 a 认成新账号的播放。
+        reporter.observe_at(&snapshot_at_seq("a", 6), t0 + Duration::from_millis(5000));
+        assert!(reporter.current.is_none(), "Stop 落地前旧曲目不能起报");
+        assert!(reporter.played_media().is_empty(), "旧曲目不能进历史");
+
+        // Stop 落地：快照清空、序号推到 7——闸门翻开。
+        reporter.observe_at(&empty_at_seq(7), t0 + Duration::from_millis(6000));
+        assert!(reporter.gate.is_none(), "序号到位要翻开闸门");
+
+        // 新账号开始听：上一账号的 a / b 都不许回来，之前攒的时长也不能带
+        // 过来。空档也算不进新账号——切曲那一拍的 delta 只记给上一首，而上一首
+        // 已被清空（没有落点），新曲从 0 起算；超长单拍另有 MAX_TICK_MS 截断。
+        let t_new = t0 + Duration::from_millis(35_000);
+        reporter.observe_at(&snapshot("c", 0.0, true), t_new);
+        reporter.observe_at(
+            &snapshot("c", 1.0, true),
+            t_new + Duration::from_millis(1000),
+        );
+        let played = reporter.played_media();
+        assert_eq!(played.len(), 1, "新账号只有新曲这一条，a/b 不能翻出来");
+        assert_eq!(played[0].media_id, "c");
+        assert_eq!(
+            played[0].played_ms, 1000,
+            "换号前攒的时长不能算给新账号，c 只记这一拍"
+        );
+    }
+
+    #[test]
+    fn reset_gate_waits_for_engine_forget_confirmation() {
+        // 线上顺序：reset → UI 线程同步清出空拍 → 队列里的旧 Load 写回旧曲目
+        // → Stop 落地。空拍不能当作 Stop 已处理的证据，否则旧曲目会被按
+        // 新账号重新起报。
+        let mut reporter = PlayReporter::silent(Settings::default());
+        let t0 = Instant::now();
+        reporter.observe_at(&snapshot("a", 0.0, true), t0);
+        reporter.observe_at(&snapshot("a", 1.0, true), t0 + Duration::from_millis(1000));
+        reporter.reset_identity(Settings::default(), 1);
+        assert_eq!(gate_target(&reporter), Some(1), "重置要拉起观察闸门");
+
+        // UI 线程同步清完、音频线程还没处理 Stop：空拍不能翻开闸门。
+        reporter.observe_at(&empty_at_seq(0), t0 + Duration::from_millis(2000));
+        assert_eq!(gate_target(&reporter), Some(1), "Stop 未落地时空拍不能开闸");
+
+        // 旧装载把 "a" 写回快照，闸门仍然关着。
+        reporter.observe_at(&snapshot_at_seq("a", 0), t0 + Duration::from_millis(3000));
+        assert!(
+            reporter.current.is_none(),
+            "闸门关着时旧曲目不能被认成新账号的新播放"
+        );
+        assert!(
+            reporter.played_media().is_empty(),
+            "闸门关着时旧曲目不能进历史"
+        );
+
+        // Stop 落地，序号推进到 1——闸门翻开。
+        reporter.observe_at(&empty_at_seq(1), t0 + Duration::from_millis(4000));
+        assert!(reporter.gate.is_none());
+
+        // 之后新账号的歌正常走账。
+        reporter.observe_at(&snapshot("b", 0.0, true), t0 + Duration::from_millis(5000));
+        reporter.observe_at(&snapshot("b", 1.0, true), t0 + Duration::from_millis(6000));
+        let played = reporter.played_media();
+        assert_eq!(played.len(), 1, "闸门翻开后只认新账号的曲目");
+        assert_eq!(played[0].media_id, "b");
+        assert_eq!(played[0].played_ms, 1000);
+    }
+
+    #[test]
+    fn reset_gate_times_out_if_engine_never_confirms() {
+        // 引擎不推进序号（锁坏了 / 线程卡死）时不能永久关闸，否则换号后
+        // 所有播放上报都静默丢失。超时那一拍只放行、不认曲，下一拍恢复。
+        let mut reporter = PlayReporter::silent(Settings::default());
+        let t0 = Instant::now();
+        reporter.observe_at(&snapshot("a", 0.0, true), t0);
+        reporter.reset_identity(Settings::default(), 1);
+
+        reporter.observe_at(&snapshot_at_seq("a", 0), t0 + Duration::from_secs(10));
+        assert!(reporter.gate.is_none(), "超时后闸门必须翻开，不能永久静默");
+        assert!(
+            reporter.current.is_none(),
+            "超时那一拍只放行，不把残留曲目认成新播放"
+        );
+
+        reporter.observe_at(&snapshot("b", 0.0, true), t0 + Duration::from_secs(11));
+        assert_eq!(
+            reporter.current.as_ref().map(|c| c.track_id.as_str()),
+            Some("b"),
+            "超时放行后新账号的播放要能恢复上报"
+        );
     }
 }

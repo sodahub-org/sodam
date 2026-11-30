@@ -48,6 +48,9 @@ pub(crate) const QUEUE_STOPPED_TEXT: &str = "设置没法保存了，重启应�
 /// 既不是网络也不是写入的失败（例如本地编码出错）：不指责任何一方，只说重试。
 pub(crate) const RETRY_TEXT: &str = "出现了一点问题，请重试。";
 
+/// 测速超时的文案（i18n key）：词典里要有英文条目，别让英文界面只显示「失败」。
+pub(crate) const SIGNER_MEASURE_TIMEOUT_TEXT: &str = "测速超时：DNS 解析或网络长时间无响应";
+
 const COVER_MAILBOX_CAPACITY: usize = MAX_QUEUE;
 
 /// 渲染闭包够不到 `Root`，把封面需求丢进这个邮箱；`request` 顺带叫醒消费循环。
@@ -820,6 +823,21 @@ impl ConfigPollRequest {
 impl Root {
     /// 构造根视图：加载配置、建立会话、恢复播放模式并起心跳。
     pub fn new(cx: &mut Context<Self>) -> Self {
+        Self::build(cx, PlaybackEngine::with_volume)
+    }
+
+    /// 测试用构造：不接真实音频设备。
+    ///
+    /// Windows 上 cpal 的 COM 初始化/析构在进程退出时撞车，会把整个测试进程带走
+    /// （STATUS_ACCESS_VIOLATION）。core 的音频单测早就在走同一个注入缝
+    /// （`PlaybackEngine::with_output`），这次把它收成公开的 `with_no_device`，
+    /// 应用层测试用它。
+    #[cfg(test)]
+    pub fn new_without_audio(cx: &mut Context<Self>) -> Self {
+        Self::build(cx, PlaybackEngine::with_no_device)
+    }
+
+    fn build(cx: &mut Context<Self>, make_engine: impl FnOnce(f32) -> PlaybackEngine) -> Self {
         let config_path = Settings::config_path();
         // 安全加载：坏文件绝不覆盖。备份可用就从备份继续、坏文件改名保留并告诉
         // 用户在哪；否则默认值启动并提示出错的大致位置。恢复编排收在领域层（#185）。
@@ -836,7 +854,7 @@ impl Root {
         // 设置页的「详细日志」要覆盖启动就生效：日志出口在 `main` 里已建好，
         // 这里补上开关状态（环境变量那一路已在出口初始化时读过，两者取并集）。
         log_outlet::set_global_detailed(settings.detailed_logs);
-        let engine = PlaybackEngine::with_volume(settings.volume);
+        let engine = make_engine(settings.volume);
         settings.volume = engine.snapshot().volume;
         // 首次运行要落盘（用户可以直接编辑 config.json 换签名服务 / 钉死设备指纹）。
         // 旧行为保存的是补过环境变量的这份设置；内容交给写队列里的回存，不在 UI 线程写。
@@ -1217,16 +1235,13 @@ impl Root {
                 (13.0, wrap_line, 8.0),
             ]
             .into_iter()
-            .map(|(start, text, duration)| sodam_core::models::LyricLine {
-                start_seconds: start,
-                end_seconds: start + duration,
-                text: text.to_string(),
+            .map(|(start, text, duration)| {
                 // 前 70% 的字只占 40% 时长，最后 30% 的字占 60% 时长。
                 //
                 // 真实歌词里每字的演唱时长差异很大（拖长音 vs 快词）。这样构造能
                 // 回归两件事：末字不能"唰"一下掠过（按字推进才对），以及末字
                 // 恰好走到行结束。
-                words: {
+                let words = {
                     let chars: Vec<char> = text.chars().collect();
                     let split = (chars.len() * 7 / 10).max(1);
                     let mut words = Vec::with_capacity(chars.len());
@@ -1246,8 +1261,8 @@ impl Root {
                         at += span;
                     }
                     words
-                },
-                has_word_timeline: true,
+                };
+                LyricLine::new(start, start + duration, text.to_string(), words, true)
             })
             .collect::<Vec<_>>();
             // 歌词页在没有当前曲目时会提前返回占位页，所以样张模式也塞一首假曲目。
@@ -1266,7 +1281,7 @@ impl Root {
             root.lyrics_active = root
                 .lyrics
                 .iter()
-                .rposition(|line| position >= line.start_seconds);
+                .rposition(|line| position >= line.start_seconds());
             root.nav = Nav::Lyrics;
             cx.notify();
         }
@@ -2367,7 +2382,7 @@ impl Render for Root {
             let active = self
                 .lyrics
                 .iter()
-                .rposition(|line| position >= line.start_seconds)
+                .rposition(|line| position >= line.start_seconds())
                 .or_else(|| (!self.lyrics.is_empty()).then_some(0));
             self.lyrics_active = active;
             // 用户刚手动滚过就让位，别把视图拽回去（官方同样是滚轮后 5 秒内不跟随）。

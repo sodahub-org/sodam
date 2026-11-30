@@ -10,6 +10,12 @@ license = "AGPL-3.0-or-later"
 repository = "https://github.com/sodahub-org/sodam"
 authors = ["sodahub-org"]
 
+[workspace.lints.clippy]
+# 远端字节只能走 sodam-core 的 decode 统一入口（尺寸与分配上限都在那里），
+# 禁止项在 clippy.toml。crate 要受这条约束，得在自己的 Cargo.toml 里写
+# `[lints] workspace = true`——少了那行，这道禁令对它不生效。
+disallowed_methods = "deny"
+
 [workspace.dependencies]
 # sodahub-org/gpui：fork 自 sonorahq/gpui（Zed gpui 新代码库），
 # sonora 的丝滑滚动（Glide + Scroller + 自绘滚动条）就建立在它之上。
@@ -27,3 +33,8 @@ ureq = { version = "2.12", default-features = false, features = ["tls", "gzip"] 
 # rev 锁的是具体提交，main 会继续往前走。b60422e 起签名器失败会按服务端给的
 # 时长重试一次，一过性的 TLS 断连与 5xx 不再直接报错。
 libresoda = { git = "https://github.com/sodahub-org/libresoda.git", rev = "b60422e" }
+
+# 0.20 的 symphonia 解码器遇到「MP4 容器 + FLAC」会在初始化 seek 时报错并 panic
+# （rodio 内部 unreachable!()）；0.22 已修好，实测可直接解码 libresoda 解密后的文件。
+# 测试另在 dev-dependencies 里叠加 wav，正式产物不带这个解码器。
+rodio = { version = "0.22", default-features = false, features = ["playback", "flac", "mp3", "mp4"] }

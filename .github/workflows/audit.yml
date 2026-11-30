@@ -1,0 +1,131 @@
+name: Audit
+
+# 依赖漏洞检查单独一条 workflow。不塞进 ci.yml：那边是三平台构建矩阵，
+# 每周定时会白跑一遍；这里只读 Cargo.lock、不编译，正常几十秒。
+#
+# 已知盲区（数字随锁文件变化）：当前 39 个包来自 7 个 git 源（gpui、libresoda、
+# wgpu 等），cargo-audit 只查 crates.io，这些包查不到；只能靠 commit rev 锁版本 + 人工 review。
+#
+# 不加 -D warnings：真漏洞才红，unmaintained / unsound 只警告。
+# 忽略名单在 .cargo/audit.toml，每条都写了理由。
+
+on:
+  # 跟着依赖和审计配置走：改依赖必然改 Cargo.lock（CI 用 --locked 跑，不同步锁文件
+  # 会直接红），改 Cargo.toml 里 lints、features 这类不动锁文件的就不跑；改这份
+  # workflow 或用忽略名单也要跑一次。漏洞库更新而仓库没动的交给定时任务（最坏等一周）。
+  push:
+    branches: [main]
+    paths:
+      - "Cargo.lock"
+      - ".cargo/audit.toml"
+      - ".github/workflows/audit.yml"
+  pull_request:
+    paths:
+      - "Cargo.lock"
+      - ".cargo/audit.toml"
+      - ".github/workflows/audit.yml"
+  schedule:
+    - cron: "0 3 * * 1" # 每周一 03:00 UTC
+
+permissions:
+  contents: read
+
+concurrency:
+  group: audit-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  cargo-audit:
+    name: cargo-audit
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
+        with:
+          tool: cargo-audit@0.23.0
+
+      # 不查 yanked：那步要额外拉 crates.io 索引（几百个请求），跟「只读 Cargo.lock」不符，
+      # 而且 yanked 只警告不拦。真漏洞和 unmaintained / unsound 告警照常。
+      - name: Audit dependencies
+        run: cargo audit --no-yanked
+
+      # cargo-audit 0.23.0 不支持配置里的 warn_unused_ignores（0.24 起默认开），
+      # 这里用一份不带忽略名单的 JSON 报告顶上：忽略项不再命中就给一条 warning。
+      # TODO(0.24): 删掉本步。
+      - name: Check stale audit ignores
+        run: |
+          python3 - <<'PY'
+          import json, os, subprocess, tempfile
+
+          def escape(text):
+              return str(text).replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
+
+          def step_summary(line):
+              path = os.environ.get("GITHUB_STEP_SUMMARY")
+              if not path:
+                  return
+              try:
+                  with open(path, "a", encoding="utf-8") as handle:
+                      handle.write(f"- {line}\n")
+              except OSError:
+                  pass  # summary 只是锦上添花，写不了不影响门禁
+
+          def skip(reason):
+              print(f"::warning title=Stale audit ignore check::{escape(reason)}")
+              one_line = str(reason).replace("\n", " ")
+              step_summary(f"⚠️ 失效忽略检查跳过：{one_line}")
+              raise SystemExit(0)
+
+          try:
+              import tomllib
+
+              lockfile = os.path.abspath("Cargo.lock")
+              with tempfile.TemporaryDirectory() as workdir:
+                  # 换个目录跑，避开 .cargo/audit.toml，被忽略的条目才会重新出现
+                  report = subprocess.run(
+                      ["cargo", "audit", "--json", "--no-yanked", "--file", lockfile],
+                      cwd=workdir, capture_output=True, text=True,
+                  )
+              if not report.stdout.strip():
+                  skip(f"cargo audit 没输出 JSON，跳过检查：{report.stderr}")
+
+              with open(".cargo/audit.toml", "rb") as handle:
+                  ignored = tomllib.load(handle)["advisories"]["ignore"]
+              data = json.loads(report.stdout)
+              found = {item["advisory"]["id"] for item in data["vulnerabilities"]["list"]}
+              for items in data["warnings"].values():
+                  for item in items:
+                      advisory = item.get("advisory")
+                      if advisory:
+                          found.add(advisory["id"])
+          except Exception as error:  # 工具升级或报告结构变化时只提醒，别把门禁弄红
+              skip(f"读配置或解析报告失败，跳过检查：{error}")
+
+          # 忽略名单里既有裸 id，也有 { id = "...", package = "..." } 的表写法：
+          # 统一取出 id 再比。缺 id 的条目单独提醒并跳过，别拿 None 去比。
+          ignored_ids = set()
+          skipped_invalid = 0
+          for entry in ignored:
+              if isinstance(entry, dict):
+                  advisory_id = entry.get("id")
+                  if not advisory_id:
+                      skipped_invalid += 1
+                      print("::warning title=Invalid audit ignore::忽略条目缺 id 字段，检查 .cargo/audit.toml")
+                      continue
+                  ignored_ids.add(advisory_id)
+              else:
+                  ignored_ids.add(entry)
+
+          stale = [advisory for advisory in ignored_ids if advisory not in found]
+          if stale:
+              for advisory in stale:
+                  print(f"::warning title=Unused audit ignore::{escape(advisory)} 不再命中 Cargo.lock，删掉 .cargo/audit.toml 里的条目")
+              extra = f"，另有 {skipped_invalid} 条缺 id 已跳过" if skipped_invalid else ""
+              step_summary(f"⚠️ 失效忽略检查：{len(stale)} 条忽略项不再命中，删掉对应条目{extra}")
+          elif skipped_invalid:
+              step_summary(f"⚠️ 失效忽略检查：{len(ignored_ids)} 条仍命中，{skipped_invalid} 条缺 id 已跳过")
+          else:
+              step_summary(f"✅ 失效忽略检查：{len(ignored_ids)} 条忽略项仍命中")
+          PY

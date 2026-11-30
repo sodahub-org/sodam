@@ -7,6 +7,10 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 
+[lints]
+# 继承工作区的 clippy 约束：解码禁令（clippy.toml）要靠这行才生效。
+workspace = true
+
 [dependencies]
 libresoda.workspace = true
 serde.workspace = true
@@ -20,6 +24,9 @@ futures-channel.workspace = true
 # 封面在落盘前先缩到列表需要的大小：GPUI 在主线程解码图片，
 # 直接塞原始大图会让长列表首帧卡住。
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp", "gif"] }
-# 0.20 的 symphonia 解码器遇到「MP4 容器 + FLAC」会在初始化 seek 时报错并 panic
-# （rodio 内部 unreachable!()）；0.22 已修好，实测可直接解码 libresoda 解密后的文件
-rodio = { version = "0.22", default-features = false, features = ["playback", "flac", "mp3", "mp4"] }
+rodio.workspace = true
+
+[dev-dependencies]
+# 测试要一段合法音频才能把「装载成功」跑到：运行期现造 WAV，
+# wav 解码只在测试构建里打开，正式产物不带。
+rodio = { workspace = true, features = ["wav"] }

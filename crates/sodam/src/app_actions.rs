@@ -43,7 +43,8 @@ use std::time::SystemTime;
 use super::{
     apply_verify_window_result, status_label, verify_window_step, BatchUpgradeProgress, LoginState,
     Nav, QueueOrigin, Root, SceneModesState, VerifyWindowState, VerifyWindowStep,
-    QUEUE_STOPPED_TEXT, REMOTE_TEXT, RETRY_TEXT, ROW_BATCH, SAVE_TEXT, STARTUP_SAVE_TEXT,
+    QUEUE_STOPPED_TEXT, REMOTE_TEXT, RETRY_TEXT, ROW_BATCH, SAVE_TEXT, SIGNER_MEASURE_TIMEOUT_TEXT,
+    STARTUP_SAVE_TEXT,
 };
 use sodam_core::queue::{PlayMode, Queue};
 
@@ -199,7 +200,7 @@ where
             return Poll::Ready(result);
         }
         if let Poll::Ready(()) = timeout_task.as_mut().poll(task_cx) {
-            return Poll::Ready(Err("测速超时：DNS 解析或网络长时间无响应".to_string()));
+            return Poll::Ready(Err(SIGNER_MEASURE_TIMEOUT_TEXT.to_string()));
         }
         Poll::Pending
     })
@@ -416,7 +417,11 @@ impl Root {
         if sodam_core::Settings::is_builtin_signer(&service.url) {
             return;
         }
-        let removed_name = sodam_core::signers::signer_display_name(&service.url);
+        // 兜底：列表里的条目今天都过了校验、展示名必然是主机名；这里仍过一遍
+        // 词典，是防将来列表里出现脏条目时把中文占位原样打出来。
+        let removed_name = self
+            .language
+            .localized_or_raw(sodam_core::signers::signer_display_name(&service.url));
         let removed_url = service.url.trim().to_string();
         // 编辑前的运行时镜像：归一化不能替用户换掉正在用的服务（四审 L335）。
         let effective = (
@@ -456,7 +461,11 @@ impl Root {
             cx.notify();
             return;
         }
-        let name = sodam_core::signers::signer_display_name(&url);
+        // 兜底：地址刚过校验、展示名必然是主机名；这里仍过一遍词典，与删除、
+        // 面板显示保持一致——将来出现脏条目时不会把中文占位原样打出来。
+        let name = self
+            .language
+            .localized_or_raw(sodam_core::signers::signer_display_name(&url));
         // 编辑前的运行时镜像：加一条服务不该把 env 选中的生效服务换掉（四审 L335）。
         let effective = (
             self.settings.signer_url.clone(),
@@ -1078,7 +1087,7 @@ impl Root {
                         let next_start = root
                             .lyrics
                             .iter()
-                            .map(|line| line.start_seconds)
+                            .map(|line| line.start_seconds())
                             .filter(|start| *start > snapshot.position_seconds)
                             .fold(f64::INFINITY, f64::min);
                         let next_start = next_start.is_finite().then_some(next_start);
@@ -1209,7 +1218,7 @@ impl Root {
         let active = self
             .lyrics
             .iter()
-            .rposition(|line| position_seconds >= line.start_seconds)
+            .rposition(|line| position_seconds >= line.start_seconds())
             .or(Some(0));
         self.lyrics_active = active;
         // 用户在手动浏览时不抢滚动位置：只有自动跟随才动。
@@ -1786,6 +1795,9 @@ impl Root {
                                         root.session = Some(Session::new(&root.settings));
                                     }
                                 }
+                                // 新账号的 Cookie 已经生效：旧账号的曲目、历史、
+                                // user_id 和在途装载全部收掉，新账号的歌只记在新账号头上。
+                                root.reset_playback_for_new_identity();
                                 // 扫码登录成功：解除登出记号，环境变量补全恢复（#192）。
                                 root.env_cookie_opted_out = false;
                                 // 换了一份登录凭据：旧账号的不可播结论与逐曲冷却
@@ -3631,6 +3643,9 @@ impl Root {
                     }
                 };
                 if done {
+                    // 登出已落盘：播放、上报账本、队列和账号态都由
+                    // clear_identity_state 一次清干净，旧账号的曲目和历史
+                    // 不跟着下一个登录的人走。
                     root.clear_identity_state(cx);
                     // 备份不用在这里再写一次：保存本身在写锁内已经刷新过（#185）。
                     if sodam_core::config::env_cookie_present() {
@@ -3659,22 +3674,37 @@ impl Root {
         self.sync_scenes_list();
     }
 
+    /// 换了登录身份后把旧账号的播放侧状态收干净（登录成功与登出共用）。
+    ///
+    /// * 上报器换账本：曲目、历史、播放状态、`user_id` 一并清掉；
+    /// * 引擎停止并清掉曲目身份（登录会停掉当前播放）；
+    /// * 在途装载全部作废：点播下载、引擎装载、进度计时、换队（推荐 / 歌单 / 电台）；
+    /// * 旧账号的播放错误、落闸状态、连续失败计数和推荐失败文案不带到新账号。
+    fn reset_playback_for_new_identity(&mut self) {
+        let forget_seq = self.engine.stop_and_forget();
+        self.play_reporter
+            .reset_identity(self.settings.clone(), forget_seq);
+        self.pending_engine_load = None;
+        self.progress_token = None;
+        self.playback_error = None;
+        // 首页直接读这个字段显示；留着会让新账号一进门就看到旧账号的失败屏。
+        self.recommendation_error = None;
+        self.playing = false;
+        // 旧账号落闸 / 连败计数是它自己的播放预算，不能算到新账号头上。
+        self.playback_halted = false;
+        self.consecutive_failures = 0;
+        self.pending_track = None;
+        self.play_seq = self.play_seq.wrapping_add(1);
+        self.abandon_queue_switch();
+    }
+
     /// 旧身份的界面状态清理：播放停住、队列与账号/收藏清空、回到设置页。
     ///
     /// 退出登录与「外部把 Cookie 清空了」（热重载）共用这一份，不做保存。
     fn clear_identity_state(&mut self, cx: &mut Context<Self>) {
-        self.engine.stop();
-        self.playing = false;
-        self.pending_track = None;
-        self.playback_error = None;
-        // 推进播放请求序号：正在下载的旧身份装载回来会被序号检查拒绝，
-        // 否则清空队列后旧下载成功仍会把旧曲目塞回引擎（#185）。
-        self.play_seq = self.play_seq.wrapping_add(1);
-        self.recommendation_error = None;
-        // 在飞的队列请求（推荐 / 听歌模式 / 歌单 / 电台）一并作废：旧回调过了自己的
-        // 检查仍会重建队列并开始装载，退出/换号后还能把旧队列播起来，人也被从设置页
-        // 拽回歌词页。请求序号、加载态、`switching_queue` 都由这一处收。
-        self.abandon_queue_switch();
+        // 播放侧的动作和重新登录共用一个入口：连快照里的曲目身份一起清，
+        // 在途装载（点播 / 换队）也一并按序号作废。
+        self.reset_playback_for_new_identity();
         // 不可播结论与逐曲冷却按账号 × 会话隔离：退出后旧账号的结论一条都不留。
         // 在途预取回来后按代数丢弃，不能再写回这些已经清空的表。
         self.invalidate_identity_conclusions();
@@ -6944,6 +6974,72 @@ mod view_takeover_tests {
         }
     }
 
+    /// 换登录身份必须作废在飞的换队装载，并保住挡住串号的几行。
+    ///
+    /// 在途点播、引擎装载、进度计时、落闸和连败计数删了也不会让别的测试变红，
+    /// 但都会把旧账号的状态带进新账号，一并钉住。
+    ///
+    /// 登录前发起的推荐 / 歌单 / 电台装载带着旧 Cookie 在飞，回来时序号若还对得上
+    /// 就会换队列并直接开播——旧账号的内容在新账号名下播出来。这些行只在
+    /// `reset_playback_for_new_identity` 里调（登录与登出共用那个入口），
+    /// 删掉其他测试照样绿，靠这条源码守卫钉住。
+    #[test]
+    fn identity_reset_abandons_pending_queue_switch() {
+        let source = include_str!("app_actions.rs");
+        let body = body_of(source, "fn reset_playback_for_new_identity");
+        // 去掉空白再匹配：rustfmt 折行不该让守卫失效。
+        let compact: String = body.split_whitespace().collect();
+        assert!(
+            compact.contains("self.abandon_queue_switch();"),
+            "换身份要作废在飞的换队装载，否则旧账号的内容在新账号名下开播"
+        );
+        for (line, why) in [
+            ("self.engine.stop_and_forget()", "旧曲目要连曲目身份停掉"),
+            (
+                "self.play_seq=self.play_seq.wrapping_add(1);",
+                "在途下载回来后不能认领",
+            ),
+            ("self.playback_error=None;", "旧账号的错误不能带到新账号"),
+            (
+                "self.recommendation_error=None;",
+                "旧账号的推荐失败屏不能带到新账号",
+            ),
+            ("self.playing=false;", "界面不能还显示在播"),
+            (
+                "self.pending_track=None;",
+                "在途点播不清会吞掉新账号的播放点击",
+            ),
+            ("self.pending_engine_load=None;", "在途引擎装载不能留着等"),
+            ("self.progress_token=None;", "在途进度计时不能留着等"),
+            (
+                "self.playback_halted=false;",
+                "旧账号的落闸不能挡住新账号续播",
+            ),
+            (
+                "self.consecutive_failures=0;",
+                "旧账号的连败计数不能记到新账号头上",
+            ),
+        ] {
+            assert!(compact.contains(line), "{line} 不能删：{why}");
+        }
+        // 顺序与实参：先取引擎的忘掉请求序号，再原样交给 reset_identity 当闸门目标。
+        let stop_at = compact
+            .find("letforget_seq=self.engine.stop_and_forget();")
+            .expect("reset 要先取 forget_seq");
+        let reset_at = compact
+            .find("self.play_reporter.reset_identity(self.settings.clone(),forget_seq);")
+            .expect("reset_identity 要拿 forget_seq 当闸门目标");
+        assert!(stop_at < reset_at, "先取 forget_seq，再 reset_identity");
+        // 登出那条路靠同一个入口覆盖，不许再单独调一遍。
+        let logout: String = body_of(source, "fn clear_identity_state")
+            .split_whitespace()
+            .collect();
+        assert!(
+            !logout.contains("self.abandon_queue_switch();"),
+            "已经在 reset 里作废过了，重复调用要删"
+        );
+    }
+
     /// 旧轮询任务靠代际作废：忘了发新代际、或者漏了回写前的校验，守卫等于没有（#353）。
     ///
     /// 这些都在异步回调里，没有真机跑不出来；退一步守住"结构性"的那几行。
@@ -7289,7 +7385,7 @@ mod playback_budget_tests {
 fn line_undergoing_reveal(line: &LyricLine, position: f64) -> bool {
     // 下界同样重要：第一句开始前 `lyrics_active` 会回退到 0，
     // 只判上界会让**前奏阶段**也按 60fps 重绘，而画面完全不变。
-    line.has_word_timeline && position >= line.start_seconds && position < line.end_seconds
+    line.has_word_timeline && position >= line.start_seconds() && position < line.end_seconds()
 }
 
 /// 没有走字动画时，下一拍该睡多久。
@@ -7509,17 +7605,17 @@ mod tests {
     }
 
     fn line(start: f64, end: f64, has_word_timeline: bool) -> LyricLine {
-        LyricLine {
-            start_seconds: start,
-            end_seconds: end,
-            text: "测试".to_string(),
-            words: vec![LyricWord {
+        LyricLine::new(
+            start,
+            end,
+            "测试".to_string(),
+            vec![LyricWord {
                 start_seconds: start,
                 end_seconds: end,
                 text: "测试".to_string(),
             }],
             has_word_timeline,
-        }
+        )
     }
 
     /// 只有"有逐字轴且还没走到行尾"才算需要 60fps。
@@ -7795,8 +7891,10 @@ mod queue_switch_callback_tests {
 
     fn open_root(cx: &mut TestAppContext) -> gpui::Entity<Root> {
         write_sandbox_config();
-        let root = cx.new(Root::new);
-        // Root::new 会按窗口外观把全局主题写掉（生产行为），而 theme.rs 的测试
+        // 不接真实音频设备：Windows 上 cpal 的 COM 初始化/析构撞车会让整个测试
+        // 进程崩掉（STATUS_ACCESS_VIOLATION）。生产构造走 `Root::new`。
+        let root = cx.new(Root::new_without_audio);
+        // 构造根视图会按窗口外观把全局主题写掉（生产行为），而 theme.rs 的测试
         // 读的就是这个全局——构造完立刻恢复进程默认值，别让并行的 theme 用例
         // 撞上被改掉的全局。
         theme::set_theme(ThemeKind::Dark);

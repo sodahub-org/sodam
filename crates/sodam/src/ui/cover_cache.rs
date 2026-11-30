@@ -25,8 +25,14 @@ const CACHE_BYTES: usize = 64 * 1024 * 1024;
 const CACHE_ITEMS: usize = 512;
 /// 解码边长向上取整到 64 的倍数（2 的幂会让像素数最多翻 4 倍）。
 const EDGE_STEP: u32 = 64;
-/// 解码边长上限：只用来拦住几千像素的本地原图整张保留。
-const MAX_SAMPLE_EDGE: u32 = 4096;
+/// 解码边长上限：列表缩略图 40pt、卡片封面 156pt，最大的真实请求是歌词页那面
+/// 封面（`min(40vh, 30vw)`，3 倍屏约 1500 物理像素）。
+///
+/// 钳到 2048：歌词页那面封面在 2560×1440 的窗口上是 576pt、3 倍屏 1728 物理
+/// 像素，钳到 1024 就是凭空少一档分辨率。单张纹理 2048²×4 = 16 MiB。
+/// 原先跟「原图 4096」一样取 4096，万一某处按大尺寸要图，缓存里就会留下一张
+/// 4096²×4 = 64 MiB 的纹理，八张并排就是半个 GB。
+const MAX_SAMPLE_EDGE: u32 = 2048;
 
 type Key = (Resource, u32);
 
@@ -75,9 +81,39 @@ impl Asset for CoverLoader {
             };
             // 非栅格（SVG 图标之类）交给 gpui 的 svg 渲染器。
             let Ok(format) = image::guess_format(&bytes) else {
+                // 矢量图没有像素，渲染成本全看它声明的画布：先读尺寸，超了就不给它
+                // 进渲染器的机会（30000×30000 铺开就是几个 GB）。
+                let size = match sodam_core::decode::svg_verdict(
+                    &bytes,
+                    sodam_core::decode::MAX_IMAGE_EDGE,
+                ) {
+                    sodam_core::decode::SvgVerdict::Within(size) => size,
+                    sodam_core::decode::SvgVerdict::TooLarge => {
+                        log_svg_rejected("too_large", &source.resource, source.edge);
+                        return Err(ImageCacheError::Asset(
+                            "矢量图声明尺寸超过上限，已跳过渲染".into(),
+                        ));
+                    }
+                    sodam_core::decode::SvgVerdict::NotSvg => {
+                        log_svg_rejected("not_svg", &source.resource, source.edge);
+                        return Err(ImageCacheError::Asset(
+                            "不是可识别的矢量图，已跳过渲染".into(),
+                        ));
+                    }
+                    sodam_core::decode::SvgVerdict::Unsupported => {
+                        log_svg_rejected("unsupported_dtd", &source.resource, source.edge);
+                        return Err(ImageCacheError::Asset(
+                            "矢量图声明里有无法处理的 DTD/实体，已跳过渲染".into(),
+                        ));
+                    }
+                };
+                // 按显示尺寸渲染：声明画布比目标边长大就按比例缩小，
+                // 否则一张 4096×4096 的矢量图会渲出 64 MiB 的纹理。
+                let scale = svg_render_scale(&size, source.edge);
                 return svg_renderer
-                    .render_single_frame(&bytes, 1.0)
+                    .render_single_frame(&bytes, scale)
                     .map_err(|err| {
+                        log_svg_rejected("render_failed", &source.resource, source.edge);
                         ImageCacheError::Asset(format!("渲染矢量图失败：{err}").into())
                     });
             };
@@ -87,15 +123,73 @@ impl Asset for CoverLoader {
     }
 }
 
+/// 矢量图被拒的原因留一条日志：错误只进缓存，用户那边看不见。
+///
+/// 带路径与目标边长：封面一多，只给 reason 查不出是哪张被拒的。
+fn log_svg_rejected(reason: &str, resource: &Resource, edge: u32) {
+    // 资源标识只在真被拒时才拼：热路径上不做用不上的分配。
+    let label = match resource {
+        Resource::Path(path) => path.to_string_lossy().to_string(),
+        Resource::Embedded(path) => path.to_string(),
+        Resource::Uri(uri) => uri.to_string(),
+    };
+    let edge = edge.to_string();
+    log_event(
+        LogLevel::Warn,
+        LogTopic::App,
+        "cover_cache_svg_rejected",
+        &[
+            ("reason", reason),
+            ("path", label.as_str()),
+            ("edge", edge.as_str()),
+        ],
+    );
+}
+
 /// 解码 + 居中裁方 + 缩到 `edge` + RGBA→BGRA（gpui 要 BGRA）。
 fn decode_resized(
     bytes: &[u8],
     format: ImageFormat,
     edge: u32,
 ) -> Result<RgbaImage, ImageCacheError> {
-    let image = image::load_from_memory_with_format(bytes, format)
+    let image = sodam_core::decode::image_bytes_with_format(bytes, format)
         .map_err(|err| ImageCacheError::Image(Arc::new(err)))?;
     Ok(artwork_frame(image, edge))
+}
+
+/// 矢量图按目标边长渲染的比例。
+///
+/// 声明画布比目标边长小就按原尺寸渲（`edge` 是 0 表示不缩）；大就按比例缩，
+/// 让渲出来的纹理跟栅格那条路一样是「按显示尺寸解码」。
+fn svg_render_scale(size: &sodam_core::decode::SvgSize, edge: u32) -> f32 {
+    if edge == 0 {
+        return 1.0;
+    }
+    // 只有能当渲染尺寸用的两维才算比例：绝对长度，或百分比按 `viewBox` 折算
+    // （渲染器对百分比也是拿 `viewBox` 当内禀尺寸）。相对单位（`1em`）退回
+    // `viewBox` 的是假尺寸——渲染器会把 `1em` 解析成 12px，拿它算比例会算出
+    // 0 像素的短边，所以那种情况按原尺寸渲。
+    if !size.scaled {
+        return 1.0;
+    }
+    let (Some(width), Some(height)) = (size.width, size.height) else {
+        return 1.0;
+    };
+    let shortest = width.min(height);
+    let longest = width.max(height);
+    if shortest <= 0.0 || longest <= 0.0 {
+        return 1.0;
+    }
+    let target = edge as f64 / longest;
+    // 短边至少留 2 像素：渲染器按比例算像素时会取整，短边截成 0 就直接渲染
+    // 失败（InvalidSize）。这是对渲染器缩放的保守假设，不猜它的内部常数。
+    // 缩不到位（目标比例会把短边压到 2 像素以下）就不缩，交给渲染器按原尺寸画。
+    let floor = 2.0 / shortest;
+    if target < floor {
+        1.0
+    } else {
+        target.min(1.0) as f32
+    }
 }
 
 /// 裁成中心正方形并缩到 `edge`；原图不大于 `edge`（或 `edge == 0`）时保持原样。
@@ -444,6 +538,58 @@ mod tests {
             DynamicImage::ImageRgba8(RgbaImage::from_pixel(32, 32, image::Rgba([1, 2, 3, 255])));
         let out = artwork_frame(image, 128);
         assert_eq!((out.width(), out.height()), (32, 32));
+    }
+
+    /// 矢量图按目标边长缩着渲：声明画布比目标大就按比例缩，
+    /// 小于等于目标就按原尺寸渲。
+    #[test]
+    fn svg_render_scale_follows_the_requested_edge() {
+        let size =
+            |bytes: &[u8]| sodam_core::decode::svg_declared_size(bytes).expect("应读出声明尺寸");
+        let big = br#"<svg xmlns="http://www.w3.org/2000/svg" width="4096" height="4096"></svg>"#;
+        assert!((svg_render_scale(&size(big), 256) - 0.0625).abs() < 1e-6);
+        let small = br#"<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64"></svg>"#;
+        assert_eq!(svg_render_scale(&size(small), 256), 1.0);
+        // edge = 0 是「不缩」的兜底调用。
+        assert_eq!(svg_render_scale(&size(big), 0), 1.0);
+        // 没有声明尺寸就不知道该缩多少，按原尺寸渲。
+        assert_eq!(
+            svg_render_scale(&sodam_core::decode::SvgSize::default(), 256),
+            1.0
+        );
+    }
+
+    /// 细长图（4096×1）按目标边长缩下去会让短边被截成 0 像素，渲染直接失败：
+    /// 缩不到短边 2 像素时干脆不缩，交给渲染器按原尺寸画。
+    #[test]
+    fn svg_render_scale_keeps_the_short_side_at_least_two_pixels() {
+        let px = |width: f64, height: f64| sodam_core::decode::SvgSize {
+            width: Some(width),
+            height: Some(height),
+            scaled: true,
+        };
+        let wide = px(4096.0, 1.0);
+        assert_eq!(svg_render_scale(&wide, 256), 1.0, "短边留不住就不缩");
+        let tall = px(1.0, 4096.0);
+        assert_eq!(svg_render_scale(&tall, 256), 1.0, "竖着的细长图同理");
+        // 正常比例不受影响。
+        let square = px(4096.0, 4096.0);
+        assert!((svg_render_scale(&square, 256) - 0.0625).abs() < 1e-6);
+        // 相对单位（`1em`）退回 viewBox 得到的是假尺寸，不拿来算比例。
+        let estimated = sodam_core::decode::SvgSize {
+            width: Some(4096.0),
+            height: Some(4096.0),
+            scaled: false,
+        };
+        assert_eq!(svg_render_scale(&estimated, 256), 1.0);
+        // 百分比按 viewBox 折算出来的尺寸能算比例（渲染器也这么算）：
+        // `width="100%" viewBox="0 0 4096 4096"` 要按目标边长缩，否则渲出 64 MiB 纹理。
+        let percent = sodam_core::decode::SvgSize {
+            width: Some(4096.0),
+            height: Some(4096.0),
+            scaled: true,
+        };
+        assert!((svg_render_scale(&percent, 256) - 0.0625).abs() < 1e-6);
     }
 
     fn decoded_1x1() -> Result<Arc<RenderImage>, ImageCacheError> {

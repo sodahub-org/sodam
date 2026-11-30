@@ -1,5 +1,7 @@
 /target*
-/.cargo
+# 本地 cargo 配置不入库，audit 忽略名单例外
+/.cargo/*
+!/.cargo/audit.toml
 *.log
 .DS_Store
 
