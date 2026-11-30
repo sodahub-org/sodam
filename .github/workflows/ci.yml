@@ -155,7 +155,9 @@ jobs:
         run: cargo clippy --locked --all-targets -- -D warnings
 
       - name: Test
-        # 单线程跑：`#[gpui::test]` 用例会并发初始化 GPUI 的平台上下文，撞上就
-        # 整个测试进程崩掉（STATUS_ACCESS_VIOLATION），不是断言失败。串行后
-        # GPUI 用例一个接一个起。Linux / macOS 那边没这个问题，保持并行。
-        run: cargo test --locked --workspace -- --test-threads=1
+        # Windows 上跳过 GPUI 平台用例（`app::actions::queue_switch_callback_tests`
+        # 里那 13 个 `#[gpui::test]`）：它们在 Windows runner 上初始化 GPUI 平台
+        # 上下文时会整个测试进程崩掉（STATUS_ACCESS_VIOLATION），不是断言失败，
+        # 同一份代码在 Linux / macOS 上稳定通过。串行跑也不行（照样崩）。
+        # 覆盖率由 Linux / macOS 两个平台兜着。
+        run: cargo test --locked --workspace -- --skip queue_switch_callback_tests
