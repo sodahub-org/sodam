@@ -135,6 +135,10 @@ TrackItem + cache path
 - 扫码登录成功那一次例外：界面线程当场写盘，否则「登录成功后三秒内退出」会丢 Cookie。
 - 排队落盘的快照 Cookie 一律沿用盘上那份（`Settings::save_queued_to`）：登录、登出之外
   的保存带不回旧身份，慢一拍落盘也不会把刚登进去的新 Cookie 换掉。
+- 环境变量补进来的 Cookie 与签名密码**只在内存生效**（#358）：六个存文件入口都先取
+  `Settings::persisted_snapshot`，归一化时把这两样剥掉，`config.json` 和它的备份里永远
+  没有它们。扫码登录真拿到的 Cookie 才落盘——写回前先摘掉「来自环境变量」那个标记。
+  真正写主文件的 `Settings::save_to_locked` 是私有的，新加的主文件写入绕不过这一步。
 - 普通设置写失败在下一拍（心跳热档 200ms / 空闲档 1s）进状态行；启动期回存失败由托盘的
   100ms 拍报告，退出等待期间不消费这条提示。所有配置写入用同一进程内锁和同目录原子替换。
 - `cache` 默认限制音频为 10 GiB，设置页可调整；维护在后台线程跑，不在渲染线程扫盘。
@@ -174,7 +178,20 @@ TrackItem + cache path
   都读不到才整行说读不到，一棵读不到、另一棵是空时仍写可读树的 0，并标明另一棵读不到。
   当前音频真超限且音频读不全时，上限行提示「上限可能暂时没生效」；否则当前和上次都超限
   才提示上次没删到，维护中或欠账时隐藏旧结论。手动清空返回 `cache::ClearReport`，提示里
-  说清这一轮有没有读全。
+  说清这一轮有没有读全。手动清空只认缓存根的直接子目录（`cache::clear_subdir`，
+  `audio::clear_cache` 传的就是 `<缓存根>/audio` 与 `<缓存根>/covers`）：目标在缓存根之外、
+  就是缓存根本身、或名字里带 `..`／再往下一层时一个文件都不删；目标本身不是真目录
+  （被换成了指向别处的符号链接或 Windows junction）也不删——那种情况下 `read_dir` 会
+  跟过去，删的就是别人的树。判定分两步：先把两边 `canonicalize` 到底核一遍前缀，
+  解析不出来也算拒绝，再确认那确实是个目录。被拒的目录数记在 `ClearReport::refused` 里，状态行
+  照实说「有个别缓存目录清不掉」，不报成「已清干净」；日志分四条：路径不在根下、或
+  解析后落在根外 `cache_clear_refused_outside_root`，解析本身失败
+  `cache_clear_resolution_failed`，不是真目录 `cache_clear_refused_not_directory`，
+  元数据读不出 `cache_clear_metadata_failed`。
+  递归删除那层（`cache::clear_in`）不对外。这道闸挡的是「调用方传错路径」和「目标不是
+  真目录」，挡不住「缓存根本身指错」：`SODAM_CACHE_DIR` 指到家目录时，清的仍是
+  `<家目录>/audio` 这一层。根下的贡献者图 `contributors.svg` 不走这道闸，它由
+  `contributors::remove_contributors_svg` 按缓存根拼固定文件名。
   规模基准一条命令：`cargo run --release -p sodam-core --example cache_bench`，造
   1000 / 5000 / 20000 个文件各跑一轮，输出耗时、扫描文件数、删除数、歌曲数、封面数；入口
   `cache::maintain_in` 使用指定临时目录，不碰全局缓存根、不清账本、不写维护日志/mark，也不

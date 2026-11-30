@@ -63,9 +63,10 @@ fn main() {
                 if matches!(result.status, libresoda::model::QRLoginStatus::Success)
                     && !result.cookie.trim().is_empty()
                 {
+                    // 走登录写回那条路：它会先摘掉「Cookie 来自环境变量」的标记再落盘，
+                    // 直接赋值 `cookie` 再 `save()` 会被当成环境变量凭据清掉。
                     let mut updated = settings.clone();
-                    updated.cookie = result.cookie.trim().to_string();
-                    match updated.save() {
+                    match updated.apply_login_cookie(&result.cookie) {
                         Ok(()) => println!("★ 登录成功，Cookie 已写入 ~/.config/sodam/config.json"),
                         Err(err) => println!("★ 登录成功，但保存配置失败: {err}"),
                     }
