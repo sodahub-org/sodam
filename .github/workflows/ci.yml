@@ -187,7 +187,10 @@ jobs:
               joined = "\n".join(lines)
               found = []
               for match in ALLOW.finditer(joined):
-                  if "clippy::disallowed_methods" not in match.group(1):
+                  # disallowed_methods 属于 clippy::style 组，allow/expect 一个组名
+                  # （clippy::all / clippy::style）同样能把它压掉，要一起算作豁免。
+                  tokens = {token.strip() for token in match.group(1).split(",")}
+                  if not tokens & {"clippy::disallowed_methods", "clippy::all", "clippy::style"}:
                       continue
                   line_index = joined.count("\n", 0, match.start())
                   found.append(line_index + 1)
