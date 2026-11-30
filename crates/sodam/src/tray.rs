@@ -233,7 +233,7 @@ pub mod linux {
                     Ok(image) => Ok(image),
                     Err(err) => Err(format!("{err}")),
                 })
-                .map_err(|err| {
+                .inspect_err(|err| {
                     // 封面读不出来只影响那一行，但不留痕的话没人知道是超限还是
                     // 文件坏了（超限是 decode 的上限拦的，报错文案里能看出来）。
                     sodam_core::log_outlet::log_event(
@@ -242,7 +242,6 @@ pub mod linux {
                         "tray_cover_decode_failed",
                         &[("error", err.as_str())],
                     );
-                    err
                 })
                 .ok()
                 .map(|image| {
