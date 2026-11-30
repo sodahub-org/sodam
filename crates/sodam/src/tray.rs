@@ -232,7 +232,7 @@ pub mod linux {
                 .and_then(|bytes| {
                     sodam_core::decode::image_bytes(&bytes).map_err(|err| err.to_string())
                 })
-                .inspect_err(|err| log_cover_decode_failed(err))
+                .inspect_err(|err| log_cover_failed("tray_cover_decode_failed", err))
                 .ok()
                 .map(|image| {
                     let thumbnail = image.thumbnail(COVER, COVER);
@@ -498,7 +498,7 @@ pub fn create_status_item(
                     cover_cache = Some((path.clone(), mtime, Some(icon.clone())));
                     Some(icon)
                 }
-                CoverIcon::Undecodable => {
+                CoverIcon::DecodeFailed | CoverIcon::IconFailed => {
                     // 这份内容解不出来：记下来，等文件换了（mtime 变）再试。
                     cover_cache = Some((path.clone(), mtime, None));
                     None
@@ -525,30 +525,33 @@ pub fn create_status_item(
 
 /// 封面读不出来只影响那一行，但不留痕的话没人知道是超限还是文件坏了
 /// （超限是 decode 的上限拦的，报错文案里能看出来）。
-fn log_cover_decode_failed(error: &str) {
+fn log_cover_failed(event: &str, error: &str) {
     sodam_core::log_outlet::log_event(
         sodam_core::log_outlet::LogLevel::Warn,
         sodam_core::log_outlet::LogTopic::App,
-        "tray_cover_decode_failed",
+        event,
         &[("error", error)],
     );
 }
 
-/// 读本地缓存的封面，缩到菜单行尺寸并转成菜单图标。
-///
-/// 注意类型：菜单项要的是 `tray_icon::menu::Icon`，和状态栏自己的 `tray_icon::Icon`
-/// 不是一个类型。失败返回 `None`：那一行只显示文字，不因为封面读不出来影响整个菜单。
 /// 菜单封面读出来了吗。
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 enum CoverIcon {
     /// 解出来了。
     Ready(tray_icon::menu::Icon),
     /// 读到了字节但解不出来（超限、坏文件）：这份内容不会自己变好。
-    Undecodable,
+    DecodeFailed,
+    /// 解出来了但做不成菜单图标（RGBA 尺寸对不上）：同上，内容不会自己变好。
+    IconFailed,
     /// 文件读不到（正被占用、正在清理）：下次再试。
     Unavailable,
 }
 
+/// 读本地缓存的封面，缩到菜单行尺寸并转成菜单图标。
+///
+/// 注意类型：菜单项要的是 `tray_icon::menu::Icon`，和状态栏自己的 `tray_icon::Icon`
+/// 不是一个类型。读不到（文件正被占用）和解不出来（超限、坏文件）是两回事，
+/// 见 [`CoverIcon`]：前者下次再试，后者这份内容不会自己变好。
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 fn cover_icon(path: &std::path::Path) -> CoverIcon {
     let Ok(bytes) = std::fs::read(path) else {
@@ -558,8 +561,8 @@ fn cover_icon(path: &std::path::Path) -> CoverIcon {
         Ok(image) => image,
         Err(err) => {
             let detail = err.to_string();
-            log_cover_decode_failed(&detail);
-            return CoverIcon::Undecodable;
+            log_cover_failed("tray_cover_decode_failed", &detail);
+            return CoverIcon::DecodeFailed;
         }
     }
     .thumbnail(COVER, COVER)
@@ -567,7 +570,11 @@ fn cover_icon(path: &std::path::Path) -> CoverIcon {
     let (width, height) = image.dimensions();
     match tray_icon::menu::Icon::from_rgba(image.into_raw(), width, height) {
         Ok(icon) => CoverIcon::Ready(icon),
-        Err(_) => CoverIcon::Undecodable,
+        Err(err) => {
+            let detail = err.to_string();
+            log_cover_failed("tray_cover_icon_failed", &detail);
+            CoverIcon::IconFailed
+        }
     }
 }
 

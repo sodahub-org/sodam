@@ -165,8 +165,11 @@ fn probe_svg(bytes: &[u8]) -> SvgProbe {
     let view_box = attr(&attrs, "viewBox").and_then(view_box_size);
 
     // 百分比接 viewBox 的对应边折算；相对单位（em / ex）算不出像素，当没写。
+    // 负的长度按「读不出」处理：规范里这种值不渲染，放行无害；带着负数去比
+    // 上限反而会算出「小于上限」这种看着安全的错觉。
     let resolve = |length: Length, basis: Option<f64>| match length {
-        Length::Px(pixels) => Some(pixels),
+        Length::Px(pixels) if pixels > 0.0 => Some(pixels),
+        Length::Px(_) => None,
         Length::Percent(percent) => basis.map(|basis| percent / 100.0 * basis),
         Length::Unknown => None,
     };
@@ -201,8 +204,16 @@ fn find_open_tag(text: &str) -> Option<&str> {
             cursor = start + end + "-->".len();
             continue;
         }
+        if rest.starts_with("<!DOCTYPE") {
+            // DOCTYPE 整条吃完：内部子集 `[...]` 与引号里的 `>` 都不算声明结束
+            // （`<!DOCTYPE svg [<!ENTITY decoy '> <svg width="24"/>'>]>` 里
+            // 藏着假标签，只跳到第一个 `>` 会选中它）。
+            let end = skip_declaration(rest)?;
+            cursor = start + end;
+            continue;
+        }
         if rest.starts_with("<?") || rest.starts_with("<!") {
-            // XML 声明 / DOCTYPE：跳到下一个 `>`。
+            // XML 声明 / 其它声明：跳到下一个 `>`。
             let end = rest.find('>')?;
             cursor = start + end + 1;
             continue;
@@ -223,6 +234,33 @@ fn find_open_tag(text: &str) -> Option<&str> {
         let after = &rest[1 + name.len()..];
         let end = find_tag_end(after)?;
         return Some(&after[..end]);
+    }
+    None
+}
+
+/// 一条声明（DOCTYPE）的结束位置：引号里的 `>` 与内部子集 `[...]` 都不算结束。
+fn skip_declaration(text: &str) -> Option<usize> {
+    let bytes = text.as_bytes();
+    let mut index = 0;
+    let mut quote: Option<u8> = None;
+    let mut subset = 0usize;
+    while index < bytes.len() {
+        let byte = bytes[index];
+        if let Some(open) = quote {
+            if byte == open {
+                quote = None;
+            }
+            index += 1;
+            continue;
+        }
+        match byte {
+            b'"' | b'\'' => quote = Some(byte),
+            b'[' => subset += 1,
+            b']' => subset = subset.saturating_sub(1),
+            b'>' if subset == 0 => return Some(index + 1),
+            _ => {}
+        }
+        index += 1;
     }
     None
 }
@@ -276,7 +314,11 @@ fn parse_attrs(tag: &str) -> Vec<(&str, &str)> {
         let name = &rest[..name_end];
         rest = &rest[name_end..];
         // `width = "30000"` 这种等号前后带空格的写法 XML 允许，一样要认。
-        let Some(after_eq) = rest.trim_start().strip_prefix('=') else {
+        // 空白在这里就吃掉（写回 `rest`），别留到下一轮再 trim 一遍——一长段空白
+        // 配一个畸形属性会让这里退化成平方级扫描。
+        let trimmed = rest.trim_start();
+        rest = trimmed;
+        let Some(after_eq) = rest.strip_prefix('=') else {
             continue;
         };
         let (value, tail) = read_value(after_eq.trim_start());
@@ -640,6 +682,39 @@ mod tests {
             None,
             "非正的 viewBox 读不出尺寸"
         );
+    }
+
+    /// 负的长度（`width="-30000"`）同样按「读不出尺寸」处理：不是漏判，
+    /// 是规范里这种值本来就不渲染。
+    #[test]
+    fn a_negative_length_is_treated_as_undeclared() {
+        let svg = br#"<svg width="-30000" height="-30000"></svg>"#;
+        assert!(svg_within_limit(svg, MAX_IMAGE_EDGE));
+        let size = svg_declared_size(svg);
+        assert_eq!(size.map(|size| size.largest()), None, "负的长度读不出尺寸");
+    }
+
+    /// DOCTYPE 内部子集里可以藏一个假的 `<svg>`：要选的是真正的根元素。
+    #[test]
+    fn a_decoy_svg_inside_a_doctype_is_not_the_root() {
+        let svg = br#"<!DOCTYPE svg [<!ENTITY decoy '> <svg width="24" height="24"/>'>]>
+<svg xmlns="http://www.w3.org/2000/svg" width="30000" height="30000"/>"#;
+        assert!(!svg_within_limit(svg, MAX_IMAGE_EDGE));
+        // 真的小根元素仍然放行。
+        let svg = br#"<!DOCTYPE svg [<!ENTITY decoy 'x'>]>
+<svg xmlns="http://www.w3.org/2000/svg" width="32" height="32"/>"#;
+        assert!(svg_within_limit(svg, MAX_IMAGE_EDGE));
+    }
+
+    /// 畸形属性（长空白 + 没有等号）不能让解析退化成平方级扫描：
+    /// 64 KiB 窗口里的空白一次吃掉，解析次数与长度成正比。
+    #[test]
+    fn a_malformed_attribute_does_not_blow_up_the_scan() {
+        let mut svg = String::from("<svg");
+        svg.push_str(&" ".repeat(4096));
+        svg.push_str("x width=\"32\" height=\"32\"></svg>");
+        let bytes = svg.as_bytes();
+        assert!(svg_within_limit(bytes, MAX_IMAGE_EDGE));
     }
 
     /// 带命名空间前缀的 SVG 也是矢量图；`<svgfoo>` 不是。

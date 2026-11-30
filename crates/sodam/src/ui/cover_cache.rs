@@ -164,7 +164,16 @@ fn svg_render_scale(size: &sodam_core::decode::SvgSize, edge: u32) -> f32 {
     if declared <= 0.0 {
         return 1.0;
     }
-    (edge as f64 / declared).clamp(0.0, 1.0) as f32
+    let mut scale = (edge as f64 / declared).clamp(0.0, 1.0);
+    // 渲染器把比例乘 2（`SMOOTH_SVG_SCALE_FACTOR`）再取整，宽或高被截成 0 就
+    // 直接渲染失败（InvalidSize）。细长图（如 4096×1）要保底：短边至少 1 像素。
+    if let (Some(width), Some(height)) = (size.width, size.height) {
+        let shortest = width.min(height);
+        if shortest > 0.0 {
+            scale = scale.max(1.0 / (2.0 * shortest));
+        }
+    }
+    scale as f32
 }
 
 /// 裁成中心正方形并缩到 `edge`；原图不大于 `edge`（或 `edge == 0`）时保持原样。
@@ -532,6 +541,29 @@ mod tests {
             svg_render_scale(&sodam_core::decode::SvgSize::default(), 256),
             1.0
         );
+    }
+
+    /// 细长图（4096×1）按目标边长缩下去会让短边被截成 0 像素，渲染直接失败：
+    /// 比例要保底到短边至少 1 像素（渲染器内部还会把比例乘 2）。
+    #[test]
+    fn svg_render_scale_keeps_the_short_side_at_least_one_pixel() {
+        let wide = sodam_core::decode::SvgSize {
+            width: Some(4096.0),
+            height: Some(1.0),
+        };
+        let scale = svg_render_scale(&wide, 256);
+        assert!(scale >= 0.5, "短边要留得住：{scale}");
+        let tall = sodam_core::decode::SvgSize {
+            width: Some(1.0),
+            height: Some(4096.0),
+        };
+        assert!(svg_render_scale(&tall, 256) >= 0.5, "竖着的细长图同理");
+        // 正常比例不受影响。
+        let square = sodam_core::decode::SvgSize {
+            width: Some(4096.0),
+            height: Some(4096.0),
+        };
+        assert!((svg_render_scale(&square, 256) - 0.0625).abs() < 1e-6);
     }
 
     fn decoded_1x1() -> Result<Arc<RenderImage>, ImageCacheError> {

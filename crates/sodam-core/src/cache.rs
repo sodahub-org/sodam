@@ -1264,7 +1264,21 @@ pub(crate) fn discard_staged_family(target: &Path) {
         if is_lock(&path) {
             continue;
         }
-        let _ = std::fs::remove_file(&path);
+        // 删不掉要留痕：Windows 上文件正被占用时会失败，那份超大的字节会留在
+        // 盘上，下次播放再判一遍。只记「超限」一条日志的话，看不出它还在。
+        if let Err(err) = std::fs::remove_file(&path) {
+            if err.kind() != std::io::ErrorKind::NotFound {
+                crate::log_outlet::log_event(
+                    crate::log_outlet::LogLevel::Warn,
+                    crate::log_outlet::LogTopic::App,
+                    "staged_discard_failed",
+                    &[
+                        ("path", path.to_string_lossy().as_ref()),
+                        ("error", err.to_string().as_str()),
+                    ],
+                );
+            }
+        }
     }
 }
 

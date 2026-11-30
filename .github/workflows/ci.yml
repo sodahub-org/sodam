@@ -32,12 +32,6 @@ jobs:
       - name: clippy.toml 的禁令必须真的拦得住
         run: |
           set -euo pipefail
-          # 工作区有没有真的把这条 lint 设成 deny：剔掉注释行再匹配，
-          # 免得匹配到被注释掉的配置。
-          if ! grep -v '^[[:space:]]*#' Cargo.toml | grep -q 'disallowed_methods = "deny"'; then
-            echo "::error::工作区没把 disallowed_methods 设成 deny：禁令配了也不拦"
-            exit 1
-          fi
           # 每个 crate 都要 opt-in 工作区的 lints（只查 [lints] 段：文件里
           # `xxx.workspace = true` 的依赖声明一抓一大把）。
           for crate in crates/*/Cargo.toml; do
@@ -48,9 +42,15 @@ jobs:
           done
           # 放行点：只允许出现在这几个文件里，而且不能是 crate 级的
           # `#![allow(...)]`——那种写法会把整个 crate 的禁令关掉，文件名单却
-          # 一个字没变。内层属性看它所在的作用域：不在任何 mod 块里 = 文件顶层。
+          # 一个字没变。
+          #
+          # 判作用域不靠数花括号：`'` 在 Rust 里是生命周期不是字符串引号，
+          # 全局计数会被 `<'a>` 之类的签名带偏。规则按语义来：内层属性出现在
+          # 文件里**第一个 item 之前** = 文件顶层（crate 级），之后 = 某个
+          # mod 块里（模块级）。
           python3 - <<'GUARD'
           import pathlib, sys
+          import tomllib
 
           allowed_files = {
               "crates/sodam-core/src/decode.rs",
@@ -59,25 +59,39 @@ jobs:
               "crates/sodam/src/tray.rs",
           }
 
+          # 工作区的 lint 级别按 TOML 读：grep 认不出「注释掉的那行」和
+          # 「真正生效的那行」哪个才是 deny。
+          with open("Cargo.toml", "rb") as handle:
+              manifest = tomllib.load(handle)
+          level = (
+              manifest.get("workspace", {})
+              .get("lints", {})
+              .get("clippy", {})
+              .get("disallowed_methods")
+          )
+          if level != "deny":
+              print(f"::error::workspace.lints.clippy.disallowed_methods 是 {level!r}，不是 deny：禁令配了也不拦")
+              sys.exit(1)
+
 
           def without_noise(line):
-              """去掉注释与字符串字面量：注释里提到 allow 不算放行，
-              字符串里的花括号也不算作用域。"""
+              """去掉注释与字符串字面量：注释里提到 allow 不算放行。
+              只认双引号字符串——Rust 里单引号是生命周期（`<'a>`）不是字符串。"""
               out = []
-              quote = None
+              in_string = False
               index = 0
               while index < len(line):
                   char = line[index]
-                  if quote:
+                  if in_string:
                       if char == chr(92):
                           index += 2
                           continue
-                      if char == quote:
-                          quote = None
+                      if char == chr(34):
+                          in_string = False
                       index += 1
                       continue
-                  if char in chr(34) + chr(39):
-                      quote = char
+                  if char == chr(34):
+                      in_string = True
                       index += 1
                       continue
                   if char == "/" and index + 1 < len(line) and line[index + 1] == "/":
@@ -90,15 +104,17 @@ jobs:
           hits = {}
           for path in sorted(pathlib.Path("crates").rglob("*.rs")):
               name = path.as_posix()
-              depth = 0
+              seen_item = False
               for number, raw in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
                   line = without_noise(raw)
                   if "allow(clippy::disallowed_methods)" in line:
                       hits.setdefault(name, []).append(number)
-                      if line.lstrip().startswith("#![") and depth == 0:
+                      if line.lstrip().startswith("#![") and not seen_item:
                           print(f"::error::{name}:{number} 是 crate 级放行，会把整个 crate 的禁令关掉")
                           sys.exit(1)
-                  depth += line.count("{") - line.count("}")
+                  # 文件里第一个 item 之前的内层属性属于文件顶层。
+                  if line and not line[:1].isspace() and not line.lstrip().startswith("#!"):
+                      seen_item = True
           if not hits:
               print("::error::解码禁令一个放行点都没有了：确认是有意为之")
               sys.exit(1)
@@ -140,13 +156,16 @@ jobs:
           }
           PROBE
           cd "$probe"
-          cargo clippy > clippy.log 2>&1 || true
+          status=0
+          cargo clippy > clippy.log 2>&1 || status=$?
           cat clippy.log
-          if grep -qE 'could not compile|error\[E|failed to parse manifest|no such command|failed to run custom build command' clippy.log; then
-            echo "::error::探针 crate 自己没编起来，先查上面这段日志，不是禁令路径的问题"
+          hits="$(grep -c 'disallowed method' clippy.log || true)"
+          # 探针自己没跑起来（依赖拉不下来、manifest 解析错、磁盘满…）与「禁令没
+          # 命中」是两码事：前者 cargo clippy 退出码非 0 且日志里一条命中都没有。
+          if [ "$status" -ne 0 ] && [ "$hits" -eq 0 ]; then
+            echo "::error::探针 crate 自己没跑起来（cargo clippy 退出码 $status），先查上面这段日志，不是禁令路径的问题"
             exit 1
           fi
-          hits="$(grep -c 'disallowed method' clippy.log || true)"
           if [ "$hits" -lt 4 ]; then
             echo "::error::clippy.toml 的解码禁令只拦下 $hits/4 条：路径写法不对（clippy 对命不中的路径不吭声）"
             exit 1
