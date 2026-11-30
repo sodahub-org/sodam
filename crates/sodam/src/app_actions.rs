@@ -6975,6 +6975,27 @@ mod view_takeover_tests {
         }
     }
 
+    /// 换登录身份必须作废在飞的换队装载（#355）。
+    ///
+    /// 登录前发起的推荐 / 歌单 / 电台装载带着旧 Cookie 在飞，回来时序号若还对得上
+    /// 就会换队列并直接开播——旧账号的内容在新账号名下播出来。这行只在
+    /// `reset_playback_for_new_identity` 里调（登录与登出共用那个入口），
+    /// 没有别的测试碰它，删掉也不红，靠这条源码守卫钉住。
+    #[test]
+    fn identity_reset_abandons_pending_queue_switch() {
+        let source = include_str!("app_actions.rs");
+        assert!(
+            body_of(source, "fn reset_playback_for_new_identity")
+                .contains("self.abandon_queue_switch();"),
+            "换身份要作废在飞的换队装载，否则旧账号的内容在新账号名下开播"
+        );
+        // 登出那条路靠同一个入口覆盖，不许再单独调一遍。
+        assert!(
+            !body_of(source, "fn clear_identity_state").contains("self.abandon_queue_switch();"),
+            "已经在 reset 里作废过了，重复调用要删"
+        );
+    }
+
     /// 旧轮询任务靠代际作废：忘了发新代际、或者漏了回写前的校验，守卫等于没有（#353）。
     ///
     /// 这些都在异步回调里，没有真机跑不出来；退一步守住"结构性"的那几行。
