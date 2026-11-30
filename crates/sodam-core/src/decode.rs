@@ -404,10 +404,8 @@ fn read_value(text: &str) -> (&str, &str) {
     }
 }
 
-/// 按属性名取值。先找**完全同名**的，找不到再退回带命名空间前缀的（`s:width` 按本地名）。
-///
-/// 先精确后前缀是必须的：`<svg x:width="32" width="30000">` 里渲染器不认未知前缀、
-/// 用的是不带前缀的 30000；如果先匹配到 `x:width` 的 32 就放行了，等于开了个口子。
+/// 按属性名取值。先找**完全同名**的，找不到再退回带命名空间前缀的（按本地名）。
+/// 先精确后前缀是因为渲染器只认不带前缀的 `width`/`height`/`viewBox`，前缀名只是兜底。
 fn attr<'a>(attrs: &[(&'a str, &'a str)], name: &str) -> Option<&'a str> {
     if let Some((_, value)) = attrs.iter().find(|(key, _)| *key == name) {
         return Some(value);
@@ -511,9 +509,6 @@ fn digits(bytes: &[u8], from: usize) -> usize {
 /// 内部实体按声明值递归展开（`n` 的值里还能再引用别的实体），但有深度、展开次数、
 /// 总量三道上限；展开不了（环、太深、太多次、超总量）时原样留下 `&`，交给调用方
 /// 按「读不出 → 可疑」处理。
-///
-/// 次数上限是必须的：只限输出长度会被「32 条实体、每条塞几十处引用」的分支爆炸
-/// 拖死（几次递归就能放大成天文数字），闸门跑在封面/贡献者墙的解析路径上。
 fn decode_refs(value: &str, entities: &[(String, String)]) -> String {
     let mut budget = MAX_ENTITY_WORK;
     decode_refs_at(value, entities, 0, &mut budget)
@@ -570,7 +565,7 @@ fn decode_refs_at(
 const MAX_ENTITY_EXPANSION: usize = 4096;
 /// 内部实体声明的嵌套展开深度上限（防 `<!ENTITY a "&a;">` 这种环）。
 const MAX_ENTITY_DEPTH: usize = 8;
-/// 一次展开允许的实体递归总次数：防分支爆炸（只限输出长度挡不住次数放大）。
+/// 实体展开次数上限：只限输出长度挡不住互相引用的指数放大，超了留下 `&` 按读不出处理。
 const MAX_ENTITY_WORK: usize = 256;
 /// 内部实体声明最多认这么多个。
 const MAX_ENTITY_COUNT: usize = 32;
@@ -1074,6 +1069,26 @@ mod tests {
 <!DOCTYPE svg [<!ENTITY m "30000"><!ENTITY n "&m;">]>
 <svg xmlns="http://www.w3.org/2000/svg" width="&n;" height="&n;"></svg>"#;
         assert!(!svg_within_limit(big, MAX_IMAGE_EDGE));
+    }
+
+    /// 实体互相成倍引用会指数放大：只限输出长度/深度挡不住次数，预算耗尽要按可疑拒绝，
+    /// 用例本身还得秒回（预算有界，不会真去展开 4^4）。
+    #[test]
+    fn entity_expansion_budget_stops_branching_documents() {
+        let mut svg = String::from("<?xml version=\"1.0\"?>\n<!DOCTYPE svg [");
+        svg.push_str("<!ENTITY e4 \"30000\">");
+        for (outer, inner) in [(0, 1), (1, 2), (2, 3), (3, 4)] {
+            let value = format!("&e{inner};").repeat(4);
+            svg.push_str(&format!("<!ENTITY e{outer} \"{value}\">"));
+        }
+        svg.push_str("]>\n");
+        svg.push_str(
+            "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"&e0;\" height=\"&e0;\"></svg>",
+        );
+        assert!(matches!(
+            svg_verdict(svg.as_bytes(), MAX_IMAGE_EDGE),
+            SvgVerdict::Unsupported
+        ));
     }
 
     /// `viewBox` 的数字表允许相邻：`0 0 30000+30000` 是四个数。
