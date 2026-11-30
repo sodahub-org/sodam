@@ -1033,7 +1033,7 @@ mod tests {
         ));
     }
 
-    /// 带命名空间前缀的宽高（`s:width`）渲染器照样认，闸门也得按本地名判断。
+    /// 前缀写法（`s:width`）渲染器多半不认，但闸门仍按本地名兜底查一遍，宁可多拦。
     #[test]
     fn namespace_qualified_dimensions_are_still_checked() {
         let big =
