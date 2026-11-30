@@ -62,6 +62,11 @@ pub struct PlayReporter {
     last_observe: Instant,
     /// 上一拍是否在播（识别「播放 → 暂停」）。
     was_playing: bool,
+    /// 换身份后的观察闸门：`true` 表示还没见过空曲目快照，此间喂来的
+    /// 非空 `track_id` 都是旧身份的残留（音频线程队列里排着的旧装载），
+    /// 一律不认——不建 current、不计时、不进历史。第一次空拍把闸门
+    /// 翻回 `false`，之后的曲目才属于新身份。
+    ignore_tracks_until_empty: bool,
     /// 是否真的发网络请求（单测里关掉，避免真发埋点）。
     emit: bool,
 }
@@ -76,6 +81,7 @@ impl PlayReporter {
             records: Vec::new(),
             last_observe: Instant::now(),
             was_playing: false,
+            ignore_tracks_until_empty: false,
             emit: true,
         }
     }
@@ -105,8 +111,11 @@ impl PlayReporter {
     /// 新账号的第一首歌会接着旧账号的账算，旧账号的历史也会被抄进
     /// `played_media`，等于把歌记到了别人头上。
     ///
-    /// 调用方要同时清掉引擎快照里的曲目（`PlaybackEngine::stop_and_forget`），
-    /// 不然下一拍心跳看见快照里有曲目，会把旧歌当成新账号的新播放重新起报。
+    /// 调用方要同时清掉引擎快照里的曲目（`PlaybackEngine::stop_and_forget`）。
+    /// 清完之后引擎那边还有一个残余窗口：队列里排着的旧装载被处理时会把旧
+    /// `track_id` 写回快照，到 `Stop` 真正落地才收掉。这期间心跳看到的任何
+    /// 非空曲目都是旧身份的残留，所以重置同时拉起观察闸门（见
+    /// [`ignore_tracks_until_empty`][]），第一拍空快照确认安全后才重新收曲。
     pub fn reset_identity(&mut self, settings: Settings) {
         self.identity = identity_for(&settings);
         self.settings = settings;
@@ -114,6 +123,7 @@ impl PlayReporter {
         self.records.clear();
         self.was_playing = false;
         self.last_observe = Instant::now();
+        self.ignore_tracks_until_empty = true;
     }
 
     /// 喂一拍播放快照（UI 心跳热档 200ms、空闲档 1s）。
@@ -128,6 +138,19 @@ impl PlayReporter {
             .as_millis()
             .min(MAX_TICK_MS as u128) as i64;
         self.last_observe = now;
+
+        // 0) 换身份后的观察闸门：重置刚做完时，引擎快照要么已经清空（UI 线程
+        //    同步清），要么还压着旧曲目（队列里排着的旧装载，到 Stop 落地才
+        //    收掉）。中间这些拍里的非空曲目全是旧身份的残留，不能起报也不能
+        //    计时——第一拍空快照确认安全后，闸门翻开，之后才是新账号的歌。
+        //    `was_playing` 不动（保持 reset 时的 false），免得空拍时误走
+        //    「播放 → 暂停」的结算路径。
+        if self.ignore_tracks_until_empty {
+            if snapshot.track_id.is_empty() {
+                self.ignore_tracks_until_empty = false;
+            }
+            return;
+        }
 
         // 1) 曲目变化：结束上一首，开始新的一首。
         let snapshot_id = snapshot.track_id.trim();
@@ -547,7 +570,8 @@ mod tests {
         );
 
         // 重置后引擎快照还会喂来空曲目（调用方把 track_id 清了）：
-        // 这一拍什么都不能记，也不该把空快照当成切换。
+        // 这一拍什么都不能记，也不该把空快照当成切换。同时这一拍是观察闸门
+        // 的安全确认：闸门翻开，之后来的曲目才算新账号的。
         reporter.observe_at(
             &PlaybackSnapshot::default(),
             t0 + Duration::from_millis(5000),
@@ -555,6 +579,7 @@ mod tests {
         assert!(reporter.current.is_none(), "空快照不能建出新曲目");
         assert!(reporter.played_media().is_empty(), "空快照不能翻出旧历史");
         assert_eq!(reporter.played_ms(), 0, "空快照不能记出时长");
+        assert!(!reporter.ignore_tracks_until_empty, "首拍空快照要翻开闸门");
 
         // 新账号开始听：上一账号的 a / b 都不许回来，之前攒的时长也不能带
         // 过来。空档也算不进新账号——切曲那一拍的 delta 只记给上一首，而上一首
@@ -572,5 +597,44 @@ mod tests {
             played[0].played_ms, 1000,
             "换号前攒的时长不能算给新账号，c 只记这一拍"
         );
+    }
+
+    #[test]
+    fn reset_gate_swallows_stale_track_snapshots() {
+        // 回归：reset 之后音频线程队列里排着的旧装载被处理时，会把旧 track_id
+        // 写回快照，到 Stop 真正落地才收掉。中间的心跳看见旧曲目不能起报——
+        // 否则旧账号那首歌就记进新账号（CodeRabbit 指出的窗口）。
+        let mut reporter = PlayReporter::silent(Settings::default());
+        let t0 = Instant::now();
+        reporter.observe_at(&snapshot("a", 0.0, true), t0);
+        reporter.observe_at(&snapshot("a", 1.0, true), t0 + Duration::from_millis(1000));
+        reporter.reset_identity(Settings::default());
+        assert!(reporter.ignore_tracks_until_empty, "重置要拉起观察闸门");
+
+        // 第一拍：旧装载刚把 "a" 写回快照（playing 还在），心跳恰好跑到。
+        reporter.observe_at(&snapshot("a", 1.0, true), t0 + Duration::from_millis(2000));
+        assert!(
+            reporter.current.is_none(),
+            "闸门关着时旧曲目不能被认成新账号的新播放"
+        );
+        assert!(
+            reporter.played_media().is_empty(),
+            "闸门关着时旧曲目不能进历史"
+        );
+
+        // 第二拍：Stop 落地，快照被清空——闸门翻开。
+        reporter.observe_at(
+            &PlaybackSnapshot::default(),
+            t0 + Duration::from_millis(3000),
+        );
+        assert!(!reporter.ignore_tracks_until_empty);
+
+        // 之后新账号的歌正常走账。
+        reporter.observe_at(&snapshot("b", 0.0, true), t0 + Duration::from_millis(4000));
+        reporter.observe_at(&snapshot("b", 1.0, true), t0 + Duration::from_millis(5000));
+        let played = reporter.played_media();
+        assert_eq!(played.len(), 1, "闸门翻开后只认新账号的曲目");
+        assert_eq!(played[0].media_id, "b");
+        assert_eq!(played[0].played_ms, 1000);
     }
 }
