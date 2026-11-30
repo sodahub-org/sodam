@@ -102,7 +102,17 @@ jobs:
           except Exception as error:  # 工具升级或报告结构变化时只提醒，别把门禁弄红
               skip(f"读配置或解析报告失败，跳过检查：{error}")
 
-          stale = [advisory for advisory in ignored if advisory not in found]
+          # 忽略名单里既有裸 id，也有 { id = "...", package = "..." } 的表写法：
+          # 统一取 id 再比（dict 和裸 str 混着没法做集合比较）。归一化本身
+          # 不会失败，不需要再裹 try；`ignored` 若缺字段，上面读配置的 try 已兜住。
+          ignored_ids = set()
+          for entry in ignored:
+              if isinstance(entry, dict):
+                  ignored_ids.add(entry.get("id"))
+              else:
+                  ignored_ids.add(entry)
+
+          stale = [advisory for advisory in ignored_ids if advisory not in found]
           if stale:
               for advisory in stale:
                   print(f"::warning title=Unused audit ignore::{escape(advisory)} 不再命中 Cargo.lock，删掉 .cargo/audit.toml 里的条目")

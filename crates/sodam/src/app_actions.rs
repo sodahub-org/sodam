@@ -3689,6 +3689,9 @@ impl Root {
         self.pending_engine_load = None;
         self.progress_token = None;
         self.playback_error = None;
+        // 旧账号的推荐失败文案不能带到新账号名下：首页直接读这个字段显示，
+        // 留着会让 B 一进门就看到 A 的失败屏，也不会自动重拉推荐。
+        self.recommendation_error = None;
         self.engine.stop_and_forget();
         self.playing = false;
         self.pending_track = None;
@@ -3705,7 +3708,6 @@ impl Root {
         // 播放侧的动作和重新登录共用一个入口：连快照里的曲目身份一起清，
         // 在途装载（点播 / 换队）也一并按序号作废。
         self.reset_playback_for_new_identity();
-        self.recommendation_error = None;
         // 不可播结论与逐曲冷却按账号 × 会话隔离：退出后旧账号的结论一条都不留。
         // 在途预取回来后按代数丢弃，不能再写回这些已经清空的表。
         self.invalidate_identity_conclusions();
