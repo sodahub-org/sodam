@@ -2956,6 +2956,9 @@ mod tests {
             !settings.signer_active_dropped,
             "删掉生效的那条后标记要清掉"
         );
+        // env 接管的那台被删：env 资格与绑定地址一并撤销，不能再让它顶回来。
+        assert!(!settings.signer_env_selected, "env 资格要撤掉");
+        assert!(settings.signer_env_url.is_empty(), "绑定地址要清空");
     }
 
     /// 一个 env 都没设时，「目的地不明」这个标记不该被写进配置文件：它讲的是 env
