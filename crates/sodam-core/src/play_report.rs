@@ -330,14 +330,7 @@ impl PlayReporter {
         let identity = self.identity.clone();
         spawn(settings, move |soda| {
             let effective = effective_identity(soda, &identity);
-            log_report(
-                "identity",
-                &media.id,
-                &format!(
-                    "user_id={:?} device_id={:?}",
-                    effective.user_id, effective.device_id
-                ),
-            );
+            log_report("identity", &media.id, &identity_log_text(&effective));
             // 写「最近播放」：手机 / 其它端的历史播放读的就是这条
             // （`append_recently_played_media`，与埋点/播放计数是不同接口）。
             log_report(
@@ -449,6 +442,11 @@ fn describe(result: libresoda::Result<serde_json::Value>) -> String {
         }
         Err(err) => format!("err {err}"),
     }
+}
+
+/// 身份日志不记账号 ID 和设备指纹，只留非敏感的运行环境信息。
+fn identity_log_text(identity: &ApplogIdentity) -> String {
+    format!("os={:?} app={:?}", identity.os_name, identity.app_version)
 }
 
 fn log_report(kind: &str, track_id: &str, result: &str) {
@@ -579,6 +577,22 @@ mod tests {
     }
 
     #[test]
+    fn identity_log_keeps_ids_out() {
+        let identity = ApplogIdentity {
+            user_id: "u-123".into(),
+            device_id: "FP-MUST-NOT-LEAK".into(),
+            os_name: "test-os".into(),
+            ..Default::default()
+        };
+
+        let text = identity_log_text(&identity);
+        assert!(text.contains("test-os"));
+        assert!(!text.contains("u-123"));
+        assert!(!text.contains("FP-MUST-NOT-LEAK"));
+        assert!(!text.contains("user_id"));
+        assert!(!text.contains("device_id"));
+    }
+
     fn reset_identity_clears_current_and_history() {
         let mut reporter = PlayReporter::silent(Settings::default());
         let t0 = Instant::now();

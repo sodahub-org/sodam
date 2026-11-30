@@ -8,8 +8,8 @@
 //! - 级别仅 ERROR / WARN / INFO / DEBUG；时间戳带本地时区偏移；
 //! - 首版六个话题：player / prefetch / audio / report / media / app；
 //! - 旧的环境变量开关（`SODAM_*_LOG`）只决定「写到多细」，把所属话题提到 DEBUG；
-//! - 写盘前切断 URL 查询串，抹去 Cookie、Authorization、x-helios、x-medusa 与签名 token；
-//! - 账号 user_id 在 Info 级不写，只在 Debug 级写；
+//! - 写盘前切断 URL 查询串，抹去 Cookie、Authorization、x-helios、x-medusa、签名 token 与设备身份；
+//! - 账号 user_id 和设备身份（device_id / iid / fp / install_id）任何级别都不写进日志；
 //! - 连续重复的行折叠并附计数，避免错误风暴把日志撑爆。
 
 use std::collections::VecDeque;
@@ -56,7 +56,7 @@ pub enum Platform {
 /// 约束规则：
 /// - 仅支持 ERROR / WARN / INFO / DEBUG 四种级别；
 /// - 不提供「完全关闭日志」的选项，至少 ERROR 级不可关闭；
-/// - 账号 user_id 仅在 DEBUG 级输出，INFO/WARN/ERROR 级不输出。
+/// - 账号 user_id 任何级别都不输出。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum LogLevel {
     Debug = 1,
@@ -397,9 +397,19 @@ pub fn format_field(key: &str, value: &str) -> String {
     format!("{key}={}", escape_field_value(value))
 }
 
-/// 判断是否为凭据类敏感字段键。
+/// 判断是否为凭据 / 设备身份类敏感字段键。
 pub fn is_sensitive_credential_key(key: &str) -> bool {
     let lower = key.to_ascii_lowercase();
+    // 签名设备身份是一整套：device_id / iid / fp / install_id，账号 ID 也一样。
+    // 只挡其中一个，剩下的参数哪天被拼进日志就漏了。
+    let is_device_identity = matches!(lower.as_str(), "device_id" | "iid" | "fp" | "install_id")
+        || lower.ends_with("_device_id")
+        || lower.ends_with("-device_id")
+        || lower.ends_with("_install_id")
+        || lower.ends_with("-install_id");
+    if is_user_id_key(&lower) || is_device_identity {
+        return true;
+    }
     lower == "cookie"
         || lower == "set-cookie"
         || lower.ends_with("cookie")
@@ -428,7 +438,7 @@ pub fn is_user_id_key(key: &str) -> bool {
     lower == "user_id" || lower == "uid" || lower == "account_id"
 }
 
-/// 对文本行彻底剔除 Cookie、Authorization、x-helios、x-medusa 与签名 token。
+/// 对文本行彻底剔除 Cookie、Authorization、x-helios、x-medusa、签名 token 与设备指纹。
 pub fn redact_sensitive_credentials(text: &str) -> String {
     let url_redacted = crate::failure::redact_url_secrets(text);
     let lower = url_redacted.to_ascii_lowercase();
@@ -436,7 +446,14 @@ pub fn redact_sensitive_credentials(text: &str) -> String {
         || lower.contains("authorization")
         || lower.contains("x-helios")
         || lower.contains("x-medusa")
-        || lower.contains("token");
+        || lower.contains("token")
+        || lower.contains("device_id")
+        || lower.contains("iid")
+        || lower.contains("fp")
+        || lower.contains("install_id")
+        || lower.contains("user_id")
+        || lower.contains("uid")
+        || lower.contains("account_id");
 
     if !has_sensitive {
         return url_redacted;
@@ -515,6 +532,13 @@ pub fn redact_sensitive_credentials(text: &str) -> String {
                     while sep < len && (bytes[sep] == b' ' || bytes[sep] == b'\t') {
                         sep += 1;
                     }
+                    // JSON 写法 `"device_id":"值"`：键被引号包着，隔一个引号才是冒号。
+                    // 嵌进 result 字段时引号会转义成 \"，这里也要认。
+                    if sep < len && bytes[sep] == b'"' {
+                        sep += 1;
+                    } else if sep + 1 < len && bytes[sep] == b'\\' && bytes[sep + 1] == b'"' {
+                        sep += 2;
+                    }
                     if sep < len
                         && (bytes[sep] == b':' || bytes[sep] == b'=')
                         && is_sensitive_credential_key(cand)
@@ -533,10 +557,18 @@ pub fn redact_sensitive_credentials(text: &str) -> String {
                 j += 1;
             }
 
-            // 2. 处理引号包裹的值（支持转义字符）
-            if j < len && (bytes[j] == b'"' || bytes[j] == b'\'') {
-                let quote = bytes[j];
-                j += 1;
+            // 2. 处理引号包裹的值（支持转义字符）。
+            // 日志字段值里的引号经过 escape_field_value 会写成 \"，
+            // 不认它就会被脱敏成半截，指纹留在 [REDACTED] 后面。
+            let escaped_quote =
+                j + 1 < len && bytes[j] == b'\\' && (bytes[j + 1] == b'"' || bytes[j + 1] == b'\'');
+            if escaped_quote || (j < len && (bytes[j] == b'"' || bytes[j] == b'\'')) {
+                let quote = if escaped_quote {
+                    bytes[j + 1]
+                } else {
+                    bytes[j]
+                };
+                j += if escaped_quote { 2 } else { 1 };
                 let mut escaped = false;
                 while j < len {
                     let b = bytes[j];
@@ -545,6 +577,21 @@ pub fn redact_sensitive_credentials(text: &str) -> String {
                         let ch = url_redacted[j..].chars().next().unwrap();
                         j += ch.len_utf8();
                     } else if b == b'\\' {
+                        // 只有值边界上的 \" 才算收尾：内部的 \" 要跳过，否则 token:"a\"b"
+                        // 只遮住半截。嵌套 JSON 的值后面常跟 } / ]，也算边界。
+                        // 冒号不在此列：值里出现 \": 时截在这里会把后半截留在日志里。
+                        if j + 1 < len && bytes[j + 1] == quote {
+                            let after = j + 2;
+                            if after >= len
+                                || matches!(
+                                    bytes[after],
+                                    b' ' | b'\t' | b'"' | b';' | b',' | b'}' | b']'
+                                )
+                            {
+                                j += 2;
+                                break;
+                            }
+                        }
                         escaped = true;
                         j += 1;
                     } else if b == quote {
@@ -651,11 +698,9 @@ pub fn redact_sensitive_credentials(text: &str) -> String {
     out
 }
 
-fn scrub_user_id_if_not_debug(line: &str) -> String {
-    if line.split(' ').nth(1) == Some("DEBUG") {
-        return line.to_string();
-    }
-
+/// 抹掉独立的账号 ID 字段（user_id / uid / account_id）。
+/// 嵌在 JSON 或复合字段里的由 `redact_sensitive_credentials` 负责。
+fn scrub_user_id(line: &str) -> String {
     let mut out = String::with_capacity(line.len());
     let bytes = line.as_bytes();
     let len = bytes.len();
@@ -739,9 +784,6 @@ impl<'a> LogRecord<'a> {
     }
 
     pub fn field(mut self, key: &'a str, value: impl ToString) -> Self {
-        if is_user_id_key(key) && self.level != LogLevel::Debug {
-            return self;
-        }
         if is_sensitive_credential_key(key) {
             return self;
         }
@@ -1285,8 +1327,8 @@ impl LogOutlet {
             redacted
         };
 
-        // 3. user_id 在非 DEBUG 级别不写入
-        let sanitized = scrub_user_id_if_not_debug(&sanitized);
+        // 3. 独立的账号 ID 字段整段抹掉；嵌在 JSON / result 里的由上面的脱敏处理。
+        let sanitized = scrub_user_id(&sanitized);
 
         // 4. 投递给写盘线程：重复行折叠与文件 IO 都在那边完成
         self.send_line(sanitized);
@@ -1946,6 +1988,99 @@ mod tests {
     }
 
     #[test]
+    fn test_device_id_is_sensitive_key_and_redacted_in_text() {
+        assert!(is_sensitive_credential_key("device_id"));
+        assert!(is_sensitive_credential_key("DEVICE_ID"));
+        assert!(is_sensitive_credential_key("login_device_id"));
+        assert!(is_sensitive_credential_key("iid"));
+        assert!(is_sensitive_credential_key("fp"));
+        assert!(is_sensitive_credential_key("login_install_id"));
+        assert!(is_sensitive_credential_key("install_id"));
+        assert!(!is_sensitive_credential_key("device"));
+
+        let redacted = redact_sensitive_credentials("device_id=FP-SHOULD-NOT-LEAK");
+        assert!(!redacted.contains("FP-SHOULD-NOT-LEAK"));
+        assert!(redacted.contains("[REDACTED]"));
+
+        let redacted = redact_sensitive_credentials("install_id=INSTALL-SHOULD-NOT-LEAK");
+        assert!(!redacted.contains("INSTALL-SHOULD-NOT-LEAK"));
+        assert!(redacted.contains("[REDACTED]"));
+    }
+
+    #[test]
+    fn test_device_id_field_never_reaches_log_file() {
+        let temp = tempfile::tempdir().unwrap();
+        let outlet = LogOutlet::new(temp.path().to_path_buf());
+        outlet.set_detailed(true);
+        outlet.log(
+            LogLevel::Debug,
+            LogTopic::Report,
+            "identity",
+            &[("device_id", "FP-SHOULD-NOT-LEAK")],
+        );
+        outlet.flush();
+
+        let content = fs::read_to_string(outlet.log_file_path()).unwrap();
+        assert!(!content.contains("FP-SHOULD-NOT-LEAK"));
+        assert!(!content.contains("device_id="));
+    }
+
+    #[test]
+    fn test_escaped_quote_inside_value_does_not_cut_redaction_short() {
+        let redacted = redact_sensitive_credentials(r#"token:"SHARED_A\"SHARED_B""#);
+        assert!(!redacted.contains("SHARED_A"));
+        assert!(!redacted.contains("SHARED_B"));
+    }
+
+    #[test]
+    fn test_device_id_inside_result_field_is_redacted() {
+        let temp = tempfile::tempdir().unwrap();
+        let outlet = LogOutlet::new(temp.path().to_path_buf());
+        outlet.set_detailed(true);
+
+        // 模拟 play_report 的真实写法：身份拼进 result 字段，落盘时引号被转义。
+        outlet.log(
+            LogLevel::Debug,
+            LogTopic::Report,
+            "report_result",
+            &[
+                ("kind", "identity"),
+                ("track_id", "t1"),
+                ("result", r#"user_id="u1" device_id="FP-INSIDE-FIELD""#),
+            ],
+        );
+        // 服务端回包里的 JSON 写法同样不能漏。
+        outlet.write_line(r#"{"device_id":"FP-IN-JSON"}"#);
+        outlet.flush();
+
+        let content = fs::read_to_string(outlet.log_file_path()).unwrap();
+        assert!(!content.contains("FP-INSIDE-FIELD"));
+        assert!(!content.contains("FP-IN-JSON"));
+    }
+
+    #[test]
+    fn test_nested_json_redaction_keeps_the_rest_of_the_field() {
+        // describe() 把回包塞进 result 时，JSON 里的引号会被转义成 \"。
+        let raw = r#"result="{\"data\":{\"device_id\":\"SECRET_FP\"},\"code\":0}""#;
+        let redacted = redact_sensitive_credentials(raw);
+        assert!(!redacted.contains("SECRET_FP"));
+        assert!(
+            redacted.contains("code"),
+            "回包后面的字段不能被吃掉: {redacted}"
+        );
+        assert!(
+            redacted.contains(r#"[REDACTED]}"#),
+            "嵌套结构的收尾括号要留下: {redacted}"
+        );
+        assert!(redacted.ends_with('"'), "字段收尾引号要留下: {redacted}");
+
+        // 值里的 \": 不是边界：从这里截断会把后半截留在日志里。
+        let with_colon = redact_sensitive_credentials(r#"token:"SECRET_A\":SECRET_B""#);
+        assert!(!with_colon.contains("SECRET_A"));
+        assert!(!with_colon.contains("SECRET_B"));
+    }
+
+    #[test]
     fn test_author_and_other_legitimate_fields_not_redacted() {
         let temp = tempfile::tempdir().unwrap();
         let outlet = LogOutlet::new(temp.path().to_path_buf());
@@ -1989,52 +2124,80 @@ mod tests {
     }
 
     #[test]
-    fn test_user_id_omitted_in_info_and_included_in_debug() {
+    fn test_user_id_never_reaches_log_file() {
         let temp = tempfile::tempdir().unwrap();
         let outlet = LogOutlet::new(temp.path().to_path_buf());
         outlet.set_level(LogLevel::Debug);
 
-        // 1. INFO 级别：user_id 必须被剔除（即使内容中包含 "DEBUG" 文本）
+        // INFO 和 DEBUG 的字段里都不能有 user_id。
         let info_record = LogRecord::new(LogLevel::Info, LogTopic::Player, "start")
             .field("query", "DEBUG mode")
             .field("user_id", "user_10001")
             .field("track_id", "song_999");
         outlet.record(&info_record);
 
-        // 2. DEBUG 级别：user_id 允许输出
         let debug_record = LogRecord::new(LogLevel::Debug, LogTopic::Player, "debug_trace")
             .field("user_id", "user_10001")
             .field("track_id", "song_999");
         outlet.record(&debug_record);
 
-        // 3. user_id 带空格且引号包裹时必须被整段剔除，不能遗漏后半截
-        outlet.set_level(LogLevel::Info);
+        // 手写行里的 user_id 也要抹掉，带空格引号时不能漏后半截。
         outlet.write_line(
             r#"2026-10-25T12:00:00.000+08:00 INFO player play user_id="abc 123" track=7"#,
+        );
+        outlet.write_line(
+            r#"2026-10-25T12:00:00.000+08:00 DEBUG player play user_id="abc 123" track=8"#,
         );
 
         outlet.flush();
 
         let content = fs::read_to_string(outlet.log_file_path()).unwrap();
         let lines: Vec<&str> = content.lines().collect();
-        assert_eq!(lines.len(), 3);
+        assert_eq!(lines.len(), 4);
 
-        // 第一行 INFO：无 user_id
         assert!(lines[0].contains("INFO player start"));
         assert!(!lines[0].contains("user_10001"));
         assert!(lines[0].contains(r#"query="DEBUG mode""#));
         assert!(lines[0].contains("track_id=song_999"));
 
-        // 第二行 DEBUG：有 user_id
         assert!(lines[1].contains("DEBUG player debug_trace"));
-        assert!(lines[1].contains("user_id=user_10001"));
+        assert!(!lines[1].contains("user_10001"));
         assert!(lines[1].contains("track_id=song_999"));
 
-        // 第三行 INFO：带空格引号 user_id="abc 123" 整段剔除，不漏 123"
+        // user_id 连键带值被替成 [REDACTED]，占位符会留在原位置。
         assert!(!lines[2].contains("user_id"));
         assert!(!lines[2].contains("123\""));
         assert!(!lines[2].contains("abc"));
-        assert!(lines[2].contains("INFO player play track=7"));
+        assert!(lines[2].contains("INFO player play"));
+        assert!(lines[2].contains("track=7"));
+        assert!(lines[2].contains("[REDACTED]"));
+
+        assert!(!lines[3].contains("user_id"));
+        assert!(!lines[3].contains("abc"));
+        assert!(lines[3].contains("DEBUG player play"));
+        assert!(lines[3].contains("track=8"));
+        assert!(lines[3].contains("[REDACTED]"));
+    }
+
+    #[test]
+    fn test_user_id_in_json_field_is_redacted() {
+        let temp = tempfile::tempdir().unwrap();
+        let outlet = LogOutlet::new(temp.path().to_path_buf());
+        outlet.set_detailed(true);
+        // 服务端回包塞进 result 字段后，JSON 里的引号会被转义。
+        outlet.log(
+            LogLevel::Debug,
+            LogTopic::Report,
+            "report_result",
+            &[
+                ("kind", "identity"),
+                ("result", r#"{"user_id":"UID-IN-JSON"}"#),
+            ],
+        );
+        outlet.flush();
+
+        let content = fs::read_to_string(outlet.log_file_path()).unwrap();
+        assert!(!content.contains("UID-IN-JSON"));
     }
 
     #[test]
@@ -2186,7 +2349,7 @@ mod tests {
     #[test]
     fn test_user_id_scrub_with_quotes() {
         let raw = r#"2026-10-25T12:00:00.000+08:00 INFO player play user_id="abc 123" track=7"#;
-        let scrubbed = scrub_user_id_if_not_debug(raw);
+        let scrubbed = scrub_user_id(raw);
         assert!(!scrubbed.contains("user_id"));
         assert!(!scrubbed.contains("123\""));
         assert!(!scrubbed.contains("abc"));
@@ -2196,7 +2359,7 @@ mod tests {
         );
 
         let raw_escaped = r#"2026-10-25T12:00:00.000+08:00 WARN player play user_id="user \"special\" 99" status=ok"#;
-        let scrubbed_escaped = scrub_user_id_if_not_debug(raw_escaped);
+        let scrubbed_escaped = scrub_user_id(raw_escaped);
         assert!(!scrubbed_escaped.contains("user_id"));
         assert!(!scrubbed_escaped.contains("special"));
         assert_eq!(
