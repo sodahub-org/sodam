@@ -13,5 +13,7 @@ disallowed-methods = [
     { path = "image::load_from_memory", reason = "改用 sodam_core::decode::image_bytes（带尺寸与分配上限）" },
     { path = "image::load_from_memory_with_format", reason = "改用 sodam_core::decode::image_bytes_with_format（带尺寸与分配上限）" },
     { path = "image::load", reason = "它收的是 reader：先把字节读出来，再走 sodam_core::decode::image_bytes" },
+    { path = "image::open", reason = "它按路径直接解码、不吃尺寸与分配上限：先把字节读出来，再走 sodam_core::decode::image_bytes" },
+    { path = "image::ImageReader::open", reason = "它按路径打开、绕过 decode 闸门：单独读字节再走 sodam_core::decode::image_bytes" },
     { path = "image::ImageReader::decode", reason = "改用 sodam_core::decode::image_bytes（带尺寸与分配上限）" },
 ]
