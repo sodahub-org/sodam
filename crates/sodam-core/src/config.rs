@@ -3451,6 +3451,10 @@ mod tests {
             !settings.signer_env_selected,
             "删掉生效服务后必须撤销 env 资格"
         );
+        assert!(
+            settings.signer_env_url.is_empty(),
+            "绑定地址也要清空，不能留着一条指向已删服务的记录"
+        );
 
         // 重启：重新补 env，绝不能把已删地址又激活。
         let mut restarted = settings.clone();
