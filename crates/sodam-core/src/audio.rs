@@ -25,7 +25,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 // 本地文件失效之后没有任何自动重取，要用户按下播放才会重新取流。
 const TRACK_FILE_UNREADABLE: &str = "这首歌的文件读不出来，请重新播放。";
 const AUDIO_DEVICE_UNAVAILABLE: &str = "音频设备不可用，请重新播放。";
-/// 音频线程已退出时的兜底文案。改它要同时改 ui/i18n.rs 的两处手写 key
+/// 音频线程已退出时的兜底文案。改它要同时改 `crates/sodam/src/ui/i18n.rs` 的两处手写 key
 /// （`english_text` 和 `engine_error`），结尾不带句号；`engine_error` 的
 /// match 臂不在静态扫 key 的守卫覆盖范围内，改漏了不会有人变红。
 const AUDIO_THREAD_GONE: &str = "音频线程已退出，请重启应用";
