@@ -70,8 +70,8 @@ pub enum LoadOutcome {
     /// 解析成功（已做旧格式迁移、数值钳制与字段容错）。
     ///
     /// `needs_write_back` 表示内存里的修正需要写回文件：旧格式迁移、签名服务
-    /// 列表归一化，或「env 绑定目的地不明」标记翻转——后者的后果一样是盘上的
-    /// 配置得跟着变。
+    /// 列表归一化、「env 绑定目的地不明」标记翻转，或写出了绑定地址
+    /// （`signer_env_url`）——这些都是落盘的字段，改了盘上就得跟着变。
     Loaded {
         settings: Settings,
         needs_write_back: bool,
@@ -2819,6 +2819,34 @@ mod tests {
         assert_ne!(second.signer_token, "my-private-token");
     }
 
+    /// 写出绑定地址（`signer_env_url`）也算一次「要回存」：这个字段是落盘的，
+    /// 盘上有了它，文件就得跟着更新。
+    #[test]
+    fn writing_env_binding_counts_as_write_back() {
+        let _lock = crate::env_test_lock();
+        let _url = RestoredEnv::remove("QISHUI_SIGNER_URL");
+        let _token = RestoredEnv::set("QISHUI_SIGNER_TOKEN", "env-token");
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        // 盘上已经迁移好（列表齐全、地址合法），env 资格也在，只有绑定地址为空：
+        // 这次加载唯一的改动就是写出绑定地址。
+        let json = format!(
+            r#"{{"signers":[{{"url":"{DEFAULT_SIGNER_URL}","token":"{DEFAULT_SIGNER_TOKEN}"}},{{"url":"{BUILTIN_COMMUNITY_SIGNER_URL}","token":"{BUILTIN_COMMUNITY_SIGNER_TOKEN}"}},{{"url":"https://a.example/sign","token":""}}],"active_signer":2,"signer_env_selected":true,"signer_url":"https://a.example/sign","signer_token":""}}"#
+        );
+        std::fs::write(&path, json).expect("write");
+
+        let LoadOutcome::Loaded {
+            settings,
+            needs_write_back,
+        } = Settings::try_load_from(&path)
+        else {
+            panic!("合法 JSON 应为 Loaded");
+        };
+        assert!(needs_write_back, "写出绑定地址要算一次回存");
+        assert_eq!(settings.signer_env_url, "https://a.example/sign");
+    }
+
     /// 一个 env 都没设时，「目的地不明」这个标记不该被写进配置文件：它讲的是 env
     /// 的 token 是给哪台服务的，没有 env 就没这回事。写了会卡住以后的用户——地址改
     /// 对了、只给 token 也绑不上，只能去设置页手动选一次服务。
@@ -3837,7 +3865,7 @@ mod tests {
                 needs_write_back,
             } => {
                 assert_eq!(settings.cookie, "sessionid_ss=x");
-                // #321：扁平的 signer_url/token 首载会迁移成服务列表，算一次回存。
+                // 扁平的 signer_url/token 首载会迁移成服务列表，算一次回存。
                 assert!(needs_write_back, "签名服务列表迁移后需要回存");
                 assert!(!settings.signers.is_empty());
             }
