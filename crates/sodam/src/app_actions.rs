@@ -1786,10 +1786,8 @@ impl Root {
                                         root.session = Some(Session::new(&root.settings));
                                     }
                                 }
-                                // 新账号的 Cookie 已经生效：旧账号的曲目、历史和 user_id 都清掉，
-                                // 换回一份干净的账本，新账号的歌只记在新账号头上。
-                                // 方法里连引擎快照、在途装载和逐曲状态一起收，防止
-                                // 只清一半又把旧歌捡回来。
+                                // 新账号的 Cookie 已经生效：旧账号的曲目、历史、
+                                // user_id 和在途装载全部收掉，新账号的歌只记在新账号头上。
                                 root.reset_playback_for_new_identity();
                                 // 扫码登录成功：解除登出记号，环境变量补全恢复（#192）。
                                 root.env_cookie_opted_out = false;
@@ -3667,37 +3665,24 @@ impl Root {
         self.sync_scenes_list();
     }
 
-    /// 换了登录身份后把旧账号的播放全部收干净（重新登录成功也走这里）。
+    /// 换了登录身份后把旧账号的播放侧状态收干净（登录成功与登出共用）。
     ///
-    /// 一件事的五个动作合成一个入口，调一半等于白调：
-    /// * 上报器整份换账本（曲目、历史、`user_id`、设置）；
-    /// * 引擎连曲目身份一起停掉——正在放的那首已经按旧账号计了小半段，
-    ///   剩下的不能再算给新账号；快照不清的话下一拍心跳会把旧歌按新账号
-    ///   重新起报；
-    /// * 推进 `play_seq` 并清 `pending_track`：登录前点播还在下载的那次装载
-    ///   回来不能认领，否则刚停掉的旧歌会被旧 Cookie 下载回来重新播；
-    /// * `pending_engine_load` / `progress_token` 跟着作废，别等一个永远不会
-    ///   来的装载；
-    /// * 作废在飞的换队装载（推荐 / 歌单 / 电台）：请求里带的是旧 Cookie，
-    ///   回来时序号还对得上就会换队列并直接开播，旧账号的内容就在新账号
-    ///   名下播出来了。
-    ///
-    /// 行为上等于「登录会停掉当前播放」：旧账号的歌在新账号名下没有能记准的
-    /// 账，在换身份这一刻收掉是最干净的切法，与登出行为一致。
+    /// * 上报器换账本：曲目、历史、播放状态、`user_id` 一并清掉；
+    /// * 引擎停止并清掉曲目身份（登录会停掉当前播放）；
+    /// * 在途装载全部作废：点播下载、引擎装载、进度计时、换队（推荐 / 歌单 / 电台）；
+    /// * 旧账号的播放错误与推荐失败文案不带到新账号。
     fn reset_playback_for_new_identity(&mut self) {
-        self.play_reporter.reset_identity(self.settings.clone());
+        let forget_seq = self.engine.stop_and_forget();
+        self.play_reporter
+            .reset_identity(self.settings.clone(), forget_seq);
         self.pending_engine_load = None;
         self.progress_token = None;
         self.playback_error = None;
-        // 旧账号的推荐失败文案不能带到新账号名下：首页直接读这个字段显示，
-        // 留着会让 B 一进门就看到 A 的失败屏，也不会自动重拉推荐。
+        // 首页直接读这个字段显示；留着会让新账号一进门就看到旧账号的失败屏。
         self.recommendation_error = None;
-        self.engine.stop_and_forget();
         self.playing = false;
         self.pending_track = None;
         self.play_seq = self.play_seq.wrapping_add(1);
-        // 在飞的换队装载一并作废：回调回来对不上序号就整份丢弃，加载态由
-        // 这一步收走，不会被作废的请求永久挂住。
         self.abandon_queue_switch();
     }
 
@@ -6977,20 +6962,35 @@ mod view_takeover_tests {
         }
     }
 
-    /// 换登录身份必须作废在飞的换队装载（#355）。
+    /// 换登录身份必须作废在飞的换队装载，并保住挡住串号的几行。
     ///
     /// 登录前发起的推荐 / 歌单 / 电台装载带着旧 Cookie 在飞，回来时序号若还对得上
-    /// 就会换队列并直接开播——旧账号的内容在新账号名下播出来。这行只在
+    /// 就会换队列并直接开播——旧账号的内容在新账号名下播出来。这些行只在
     /// `reset_playback_for_new_identity` 里调（登录与登出共用那个入口），
-    /// 没有别的测试碰它，删掉也不红，靠这条源码守卫钉住。
+    /// 删掉其他测试照样绿，靠这条源码守卫钉住。
     #[test]
     fn identity_reset_abandons_pending_queue_switch() {
         let source = include_str!("app_actions.rs");
+        let body = body_of(source, "fn reset_playback_for_new_identity");
         assert!(
-            body_of(source, "fn reset_playback_for_new_identity")
-                .contains("self.abandon_queue_switch();"),
+            body.contains("self.abandon_queue_switch();"),
             "换身份要作废在飞的换队装载，否则旧账号的内容在新账号名下开播"
         );
+        for (line, why) in [
+            ("self.engine.stop_and_forget()", "旧曲目要连曲目身份停掉"),
+            (
+                "self.play_seq = self.play_seq.wrapping_add(1);",
+                "在途下载回来后不能认领",
+            ),
+            ("self.playback_error = None;", "旧账号的错误不能带到新账号"),
+            (
+                "self.recommendation_error = None;",
+                "旧账号的推荐失败屏不能带到新账号",
+            ),
+            ("self.playing = false;", "界面不能还显示在播"),
+        ] {
+            assert!(body.contains(line), "{line} 不能删：{why}");
+        }
         // 登出那条路靠同一个入口覆盖，不许再单独调一遍。
         assert!(
             !body_of(source, "fn clear_identity_state").contains("self.abandon_queue_switch();"),

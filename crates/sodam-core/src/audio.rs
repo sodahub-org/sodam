@@ -62,6 +62,10 @@ pub struct PlaybackSnapshot {
     pub(crate) seek_pending: bool,
     /// 最近处理完的装载请求（成功/失败都会更新），UI 不再只用 track_id 判断完成。
     pub load_seq: u64,
+    /// 「忘掉曲目」落地的序号：音频线程处理 `Stop { forget: true }` 时 +1，
+    /// 音频线程已退出（发送失败）时由 `stop_and_forget` 当场推进。
+    /// 上报器见到它到位才恢复收曲，证明排在 Stop 之前的装载都已处理完。
+    pub forget_seq: u64,
 }
 
 impl PlaybackSnapshot {
@@ -241,16 +245,21 @@ impl PlaybackEngine {
         sequence
     }
 
-    fn send(&self, command: Command) {
-        if let Err(err) = self.tx.send(command) {
-            let message = "音频线程已退出，请重启应用".to_string();
-            if let Command::Load {
-                track, sequence, ..
-            } = err.0
-            {
-                load_failed(&self.snapshot, &track, sequence, message);
-            } else {
-                set_error(&self.snapshot, message);
+    /// 发命令；音频线程已退出时把错误写进快照并返回 `false`。
+    fn send(&self, command: Command) -> bool {
+        match self.tx.send(command) {
+            Ok(()) => true,
+            Err(err) => {
+                let message = "音频线程已退出，请重启应用".to_string();
+                if let Command::Load {
+                    track, sequence, ..
+                } = err.0
+                {
+                    load_failed(&self.snapshot, &track, sequence, message);
+                } else {
+                    set_error(&self.snapshot, message);
+                }
+                false
             }
         }
     }
@@ -271,22 +280,29 @@ impl PlaybackEngine {
         self.send(Command::Stop { forget: false });
     }
 
-    /// 连快照里的曲目身份一起清掉（`stop` 只停音频，`track_id` 还留着）。
+    /// 停止播放，并把曲目身份从快照里清掉（`stop` 只停音频，身份还留着）。
     ///
-    /// 退出登录 / 换号后走这里：UI 的下一拍心跳会拿空 `track_id` 喂播放上报，
-    /// 上报器就不会把已经换过账号的旧曲目重新认成当前曲目、再发一轮 start。
+    /// 先发 Stop 再同步清快照：Stop 排在已有装载之后，音频线程处理完它才算
+    /// 真正忘掉；同步清让发命令到处理之间心跳也读不到旧曲目。
     ///
-    /// 清两遍，各挡一个窗口：
-    /// * UI 线程先同步清一遍——命令是异步的，音频线程醒过来之前心跳就可能
-    ///   跑一拍，这时快照必须已经是空的，不然旧曲目会按新身份重新起报；
-    ///   音频线程已退出的极端情况下，send 失败，这一遍就是唯一会生效的清。
-    /// * 音频线程处理 Stop 时（`forget` 标志）再清一遍——排在 Stop 之前的
-    ///   Load 会把旧曲目写回快照，只有队列里这一次清才挡得住。
-    pub fn stop_and_forget(&self) {
+    /// 返回忘掉落地后的 `forget_seq`。音频线程处理 Stop 时把计数推到它；
+    /// 音频线程已退出（发送失败）则当场推进。上报器拿它当闸门，见到计数
+    /// 到位才恢复收曲。
+    pub fn stop_and_forget(&self) -> u64 {
+        let target = self
+            .snapshot
+            .lock()
+            .map(|snap| snap.forget_seq.wrapping_add(1))
+            .unwrap_or(1);
+        let sent = self.send(Command::Stop { forget: true });
         if let Ok(mut snap) = self.snapshot.lock() {
             clear_playback_state(&mut snap);
+            if !sent {
+                // 没有音频线程会来处理 Stop，忘掉在同步清里就算落地。
+                snap.forget_seq = target;
+            }
         }
-        self.send(Command::Stop { forget: true });
+        target
     }
 
     pub fn set_volume(&self, volume: f32) {
@@ -356,10 +372,7 @@ fn initial_volume(saved: f32, override_value: Option<&str>) -> f32 {
         .clamp(0.0, 1.0)
 }
 
-/// 把快照里「这是哪首歌」的几个字段清掉（时长、进度一并归零）。
-///
-/// 换账号 / 登出后调用：曲目身份一空，UI 心跳喂给上报器的就是空曲目，
-/// 旧账号的歌不会再被认成当前曲目重新起报。
+/// 清掉曲目身份和时长；播放进度由 `stop_playback_state` 归零。
 fn forget_current_track(snap: &mut PlaybackSnapshot) {
     snap.track_id.clear();
     snap.title.clear();
@@ -377,10 +390,9 @@ fn stop_playback_state(snap: &mut PlaybackSnapshot) {
     snap.position_seconds = 0.0;
 }
 
-/// 停止 + 连曲目身份一起忘掉：换账号 / 登出的那份终态。
+/// 停止播放态并把曲目身份清空（track_id/title/quality/duration 归零）。
 ///
-/// UI 线程（`stop_and_forget`）和音频线程（`Stop { forget: true }`）都调它，
-/// 同一个不变量只此一份——以后加字段改这一处就行，不会出现两遍清对不齐。
+/// UI 线程（`stop_and_forget`）和音频线程（`Stop { forget: true }`）共用的同一份。
 fn clear_playback_state(snap: &mut PlaybackSnapshot) {
     stop_playback_state(snap);
     forget_current_track(snap);
@@ -791,6 +803,7 @@ fn audio_thread(
                         // 连曲目身份一起清：排在 Stop 之前的 Load 可能刚把旧曲目
                         // 写回快照，这里在音频线程同一把锁里统一收掉。
                         clear_playback_state(&mut snap);
+                        snap.forget_seq = snap.forget_seq.wrapping_add(1);
                     } else {
                         stop_playback_state(&mut snap);
                     }
@@ -1413,19 +1426,10 @@ mod tests {
 
     #[test]
     fn stop_and_forget_clears_the_snapshot_immediately() {
-        // 回归：命令是异步的，音频线程处理 Stop 之前心跳就可能跑一拍。
-        // 同步那遍清空必须在 stop_and_forget 返回时就已经生效——否则旧曲目
-        // 会带着旧 track_id 被按新账号重新起报。
-        //
-        // 没有音频线程：rx 绑给 `_rx`、活到测试结束，命令进缓冲区、send
-        // 成功，但没人处理它——快照不会被任何别的路径改写，`playing` /
-        // `finished` 就只有 `clear_playback_state` 能清。别图省事改成
-        // `let (tx, _)`：`_` 会立刻丢掉接收端，send 失败走 `record_error`，
-        // 它自己就会把这两项写成 false，断言白测。
-        //
-        // 本测试 send 成功、不走 `record_error`（它才会写 `error` /
-        // `error_seq`），这两项保持默认；`clear_playback_state` 也不清它们，
-        // 所以不在断言范围。
+        // 命令是异步的：这里没有音频线程消费，`stop_and_forget` 返回时快照
+        // 必须已经被同步清空。`_rx` 要活到测试结束；写成 `_` 会立刻丢掉接收端，
+        // send 失败走 `record_error`，playing/finished 的断言就测不出同步清。
+        // 错误字段不在断言范围：这条路径不写 error。
         let (tx, _rx) = channel();
         let engine = PlaybackEngine {
             tx,
@@ -1484,8 +1488,11 @@ mod tests {
             snap.track_id.is_empty(),
             "send 失败时同步那遍也要把曲目身份清掉"
         );
-        // send 失败会走 set_error 记一条错误文案：这是既有的兜底行为，
-        // 不是这条路径的问题，这里只确认它确实发生（快照的 error 出口还活着）。
+        assert_eq!(
+            snap.forget_seq, 1,
+            "没有音频线程推进序号，忘掉要当场算落地，闸门才不会被永久卡住"
+        );
+        // send 失败会走 set_error 记一条错误文案：既有兜底行为，这里只确认它还活着。
         assert!(!snap.error.is_empty());
     }
 
@@ -1509,13 +1516,15 @@ mod tests {
         );
         // Load 还在队列里就发忘掉：命令队列 FIFO，忘掉会排在 Load 之后处理。
         engine.stop_and_forget();
-        // 等真正的终态：Load 已被处理（load_seq 前进）**且**快照为空（Stop 的
-        // 忘掉也处理完）。只等 load_seq 会在 Stop 处理前放行，撞上 Load 刚写
-        // 回的旧曲目，测试偶发假失败。
+        // 等终态：Load 已处理（load_seq 前进）、快照为空、Stop 已落地
+        // （forget_seq 前进）。次序由命令队列 FIFO 保证，这里按住最终结果。
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
         loop {
             let snap = engine.snapshot();
-            if (snap.load_seq >= 1 && snap.track_id.is_empty() && !snap.playing)
+            if (snap.load_seq >= 1
+                && snap.forget_seq >= 1
+                && snap.track_id.is_empty()
+                && !snap.playing)
                 || std::time::Instant::now() > deadline
             {
                 break;
@@ -1524,6 +1533,10 @@ mod tests {
         }
         let snap = engine.snapshot();
         assert!(snap.load_seq >= 1, "排队的 Load 要先于断言被处理");
+        assert!(
+            snap.forget_seq >= 1,
+            "Stop 没落地（或等待超时），忘掉序号应当已经推进"
+        );
         assert!(
             snap.track_id.is_empty(),
             "排队的旧装载不能在忘掉之后写回曲目身份"
