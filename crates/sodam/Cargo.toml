@@ -12,7 +12,8 @@ name = "sodam"
 path = "src/main.rs"
 
 [lints]
-# 继承工作区的 clippy 约束：解码禁令（clippy.toml）要靠这行才生效。
+# 继承工作区的检查规则（网上的图片不许直接解码，名单在 clippy.toml）。
+# 少了这行，规则对这个子项目不生效。
 workspace = true
 
 [dependencies]
