@@ -26,6 +26,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 /// 就不实：本地文件失效之后没有任何自动重取，要用户按下播放才会重新取流。
 const TRACK_FILE_UNREADABLE: &str = "这首歌的文件读不出来，请重新播放。";
 const AUDIO_DEVICE_UNAVAILABLE: &str = "音频设备不可用，请重新播放。";
+const AUDIO_THREAD_GONE: &str = "音频线程已退出，请重启应用";
 
 /// 播放器状态快照（UI 每帧读这个，加锁时间极短）。
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -65,10 +66,9 @@ pub struct PlaybackSnapshot {
     /// 「忘掉曲目」落地的序号：音频线程处理 `Stop { forget: true }` 时 +1，
     /// 音频线程已退出（发送失败）时由 `stop_and_forget` 当场推进。
     /// 上报器见到它到位才恢复收曲，证明排在 Stop 之前的装载都已处理完。
-    pub forget_seq: u64,
-    /// 已发起的「忘掉曲目」请求数。`stop_and_forget` 每调一次 +1 并拿它当
-    /// 目标序号；用请求数而不是落地值，连续两次 reset 在第一个 Stop 落地前
-    /// 也能拿到两个不同的目标，第二个闸门不会被第一个 Stop 提前打开。
+    pub(crate) forget_seq: u64,
+    /// 已发起的「忘掉曲目」请求数：`stop_and_forget` 每调一次 +1，
+    /// 作为上报器闸门的目标序号。
     pub(crate) forget_requested: u64,
 }
 
@@ -251,7 +251,7 @@ impl PlaybackEngine {
 
     fn send(&self, command: Command) {
         if let Err(err) = self.tx.send(command) {
-            let message = "音频线程已退出，请重启应用".to_string();
+            let message = AUDIO_THREAD_GONE.to_string();
             if let Command::Load {
                 track, sequence, ..
             } = err.0
@@ -286,7 +286,8 @@ impl PlaybackEngine {
     ///
     /// 返回这次忘掉的请求序号。音频线程处理 Stop 时把 `forget_seq` 推到它；
     /// 音频线程已退出（发送失败）则当场推进。上报器拿它当闸门，见到序号
-    /// 到位才恢复收曲。
+    /// 到位才恢复收曲。用请求数发号：连续两次 reset 时，即使第一个 Stop
+    /// 还没落地，第二个也会拿到更大的目标，不会被提前开闸。
     pub fn stop_and_forget(&self) -> u64 {
         let target = self
             .snapshot
@@ -302,7 +303,7 @@ impl PlaybackEngine {
             if !sent {
                 // 没有音频线程会来处理 Stop：忘掉在同步清里就算落地，
                 // 顺手把「音频线程已退出」写给界面（上面那遍清会连错误一起清掉）。
-                record_error(&mut snap, "音频线程已退出，请重启应用".to_string());
+                record_error(&mut snap, AUDIO_THREAD_GONE.to_string());
                 snap.forget_seq = target;
             }
         }

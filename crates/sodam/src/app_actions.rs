@@ -3670,7 +3670,7 @@ impl Root {
     /// * 上报器换账本：曲目、历史、播放状态、`user_id` 一并清掉；
     /// * 引擎停止并清掉曲目身份（登录会停掉当前播放）；
     /// * 在途装载全部作废：点播下载、引擎装载、进度计时、换队（推荐 / 歌单 / 电台）；
-    /// * 旧账号的播放错误与推荐失败文案不带到新账号。
+    /// * 旧账号的播放错误、落闸状态、连续失败计数和推荐失败文案不带到新账号。
     fn reset_playback_for_new_identity(&mut self) {
         let forget_seq = self.engine.stop_and_forget();
         self.play_reporter
@@ -3681,6 +3681,9 @@ impl Root {
         // 首页直接读这个字段显示；留着会让新账号一进门就看到旧账号的失败屏。
         self.recommendation_error = None;
         self.playing = false;
+        // 旧账号落闸 / 连败计数是它自己的播放预算，不能算到新账号头上。
+        self.playback_halted = false;
+        self.consecutive_failures = 0;
         self.pending_track = None;
         self.play_seq = self.play_seq.wrapping_add(1);
         self.abandon_queue_switch();
@@ -6972,28 +6975,49 @@ mod view_takeover_tests {
     fn identity_reset_abandons_pending_queue_switch() {
         let source = include_str!("app_actions.rs");
         let body = body_of(source, "fn reset_playback_for_new_identity");
+        // 去掉空白再匹配：rustfmt 折行不该让守卫失效。
+        let compact: String = body.split_whitespace().collect();
         assert!(
-            body.contains("self.abandon_queue_switch();"),
+            compact.contains("self.abandon_queue_switch();"),
             "换身份要作废在飞的换队装载，否则旧账号的内容在新账号名下开播"
         );
         for (line, why) in [
             ("self.engine.stop_and_forget()", "旧曲目要连曲目身份停掉"),
             (
-                "self.play_seq = self.play_seq.wrapping_add(1);",
+                "self.play_seq=self.play_seq.wrapping_add(1);",
                 "在途下载回来后不能认领",
             ),
-            ("self.playback_error = None;", "旧账号的错误不能带到新账号"),
+            ("self.playback_error=None;", "旧账号的错误不能带到新账号"),
             (
-                "self.recommendation_error = None;",
+                "self.recommendation_error=None;",
                 "旧账号的推荐失败屏不能带到新账号",
             ),
-            ("self.playing = false;", "界面不能还显示在播"),
+            ("self.playing=false;", "界面不能还显示在播"),
+            (
+                "self.playback_halted=false;",
+                "旧账号的落闸不能挡住新账号续播",
+            ),
+            (
+                "self.consecutive_failures=0;",
+                "旧账号的连败计数不能记到新账号头上",
+            ),
         ] {
-            assert!(body.contains(line), "{line} 不能删：{why}");
+            assert!(compact.contains(line), "{line} 不能删：{why}");
         }
+        // 顺序与实参：先取引擎的忘掉请求序号，再原样交给 reset_identity 当闸门目标。
+        let stop_at = compact
+            .find("letforget_seq=self.engine.stop_and_forget();")
+            .expect("reset 要先取 forget_seq");
+        let reset_at = compact
+            .find("self.play_reporter.reset_identity(self.settings.clone(),forget_seq);")
+            .expect("reset_identity 要拿 forget_seq 当闸门目标");
+        assert!(stop_at < reset_at, "先取 forget_seq，再 reset_identity");
         // 登出那条路靠同一个入口覆盖，不许再单独调一遍。
+        let logout: String = body_of(source, "fn clear_identity_state")
+            .split_whitespace()
+            .collect();
         assert!(
-            !body_of(source, "fn clear_identity_state").contains("self.abandon_queue_switch();"),
+            !logout.contains("self.abandon_queue_switch();"),
             "已经在 reset 里作废过了，重复调用要删"
         );
     }

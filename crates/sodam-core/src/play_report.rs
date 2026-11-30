@@ -117,9 +117,10 @@ impl PlayReporter {
     /// 换账号：清掉当前曲目、历史记录和播放状态，换成新账号的设置。
     ///
     /// 登录成功和登出都走这里；新账号的 `user_id` 等账号信息读回后再补。
-    /// `forget_seq_target` 是引擎忘掉曲目落地后的序号
-    /// （`PlaybackEngine::stop_and_forget` 的返回值）：到点前喂来的曲目一律
-    /// 忽略，免得把排队旧装载写回的旧曲目记到新账号头上。
+    /// `forget_seq_target` 是引擎这次的忘掉请求序号
+    /// （`PlaybackEngine::stop_and_forget` 的返回值）：音频线程处理完 Stop 后
+    /// 快照里的 `forget_seq` 才追到它，到点前喂来的曲目一律忽略。两个计数
+    /// 必须一一对应——命令要是可能被丢掉，闸门会提前开。
     pub fn reset_identity(&mut self, settings: Settings, forget_seq_target: u64) {
         self.identity = identity_for(&settings);
         self.settings = settings;
