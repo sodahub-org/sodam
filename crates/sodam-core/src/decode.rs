@@ -1,6 +1,6 @@
 //! 远端字节的解码闸门：解码只有这一个入口，上限也只有这一份。
 //!
-//! 宽高上限（[`MAX_IMAGE_EDGE`]）和单次分配上限（[`MAX_DECODE_BYTES`]）收在
+//! 宽高上限（[`MAX_IMAGE_EDGE`]）和输出缓冲预算（[`MAX_DECODE_BYTES`]）收在
 //! 一起，超限的字节一律当解码失败，界面显示占位图，不会把内存吃满。
 //!
 //! 矢量图没有像素，先读它声明的尺寸（[`svg_within_limit`]）：真按 30000×30000
@@ -15,11 +15,11 @@ use image::{DynamicImage, ImageError, ImageFormat};
 /// 单边像素上限。超过它的图不显示。
 pub const MAX_IMAGE_EDGE: u32 = 4096;
 
-/// 单次解码允许分配的上限：256 MiB。
+/// 单次解码的输出缓冲预算：256 MiB（尽力而为，不是硬上限）。
 ///
 /// 4096×4096 的 8 位 RGBA 是 64 MiB，16 位图翻到 128 MiB，都在这条线内。
-/// 注意这条在 `image` 里是「非严格」限制：只有 PNG 解码器真按它卡分配，
-/// JPEG / GIF / WebP 只吃尺寸检查。所以真正兜底的是 [`MAX_IMAGE_EDGE`]。
+/// `image` 对每种格式都会先按这条预算预留输出缓冲（GIF 还会把临时帧也算进去），
+/// 但各解码器自己的内部临时分配它管不全。所以真正兜底的是 [`MAX_IMAGE_EDGE`]。
 pub const MAX_DECODE_BYTES: u64 = 256 * 1024 * 1024;
 
 /// 只读前这么多字节找 `<svg>` 标签。正常文档的开头就是它；再往前是
@@ -68,6 +68,12 @@ pub struct SvgSize {
     /// 走 `viewBox` 折算或相对单位（`1em`）折算出来的尺寸只是估计值：渲染器
     /// 按自己的规则解析（`1em` = 12px），拿估计值算渲染比例会算出 0 像素的短边。
     pub exact: bool,
+    /// 两维都能当成**渲染尺寸**来算比例：绝对长度，或百分比按 `viewBox` 折算
+    /// （渲染器对百分比也是拿 `viewBox` 当内禀尺寸）。
+    ///
+    /// 相对单位（`1em` / `ex`）退回 `viewBox` 得到的不算——那不是渲染器真正会
+    /// 用的尺寸。`exact` 为真时 `scaled` 一定为真；反过来不一定。
+    pub scaled: bool,
 }
 
 impl SvgSize {
@@ -185,10 +191,10 @@ fn probe_svg(bytes: &[u8]) -> SvgProbe {
         Length::Unknown => None,
     };
     // 解不出来的那一维退回 viewBox 的对应边：它不精确，但比放行安全。
-    let width =
-        resolve(width, view_box.map(|(width, _)| width)).or(view_box.map(|(width, _)| width));
-    let height =
-        resolve(height, view_box.map(|(_, height)| height)).or(view_box.map(|(_, height)| height));
+    let resolved_width = resolve(width, view_box.map(|(width, _)| width));
+    let resolved_height = resolve(height, view_box.map(|(_, height)| height));
+    let width = resolved_width.or(view_box.map(|(width, _)| width));
+    let height = resolved_height.or(view_box.map(|(_, height)| height));
 
     if width.is_none() && height.is_none() {
         return SvgProbe::Undeclared;
@@ -196,10 +202,14 @@ fn probe_svg(bytes: &[u8]) -> SvgProbe {
     // 绝对长度才算「精确」：相对单位与百分比折算出来的都是估计值。
     let exact = matches!(width_length, Length::Px(value) if value > 0.0)
         && matches!(height_length, Length::Px(value) if value > 0.0);
+    // 能拿来算渲染比例的两维：绝对长度，或百分比按 viewBox 折算（渲染器同样
+    // 拿 viewBox 当内禀尺寸）。相对单位退回 viewBox 的不算，那是假尺寸。
+    let scaled = resolved_width.is_some() && resolved_height.is_some();
     SvgProbe::Declared(SvgSize {
         width,
         height,
         exact,
+        scaled,
     })
 }
 
@@ -525,35 +535,64 @@ const MAX_ENTITY_COUNT: usize = 32;
 /// 只收字面量值（带引号的），参数实体与外部实体不收。渲染器（usvg）会解析
 /// DTD 并展开实体，所以闸门也得展开，否则 `width="&n;"` 在我们眼里是未知、
 /// 在渲染器眼里是 30000。
+///
+/// 两处较真：
+/// * 注释里写的 `<!ENTITY ...>` 只是说明文字，不是声明——整段跳过，免得「文档
+///   里提到的旧尺寸」被当真、把小图误拒；
+/// * 一处畸形（名字后没空白、引号没闭合）只跳过这一处，别把后面所有合法声明
+///   一并丢掉——渲染器未必跟这里一样容错，丢一条就等于放行一个大值。
 fn internal_entities(text: &str) -> Vec<(String, String)> {
+    const KEYWORD: &str = "<!ENTITY";
     let mut entities = Vec::new();
     let mut rest = text;
-    while let Some(index) = rest.find("<!ENTITY") {
-        // `<!ENTITY` 后面有空白：先跳过它再读名字。
-        let tail = rest[index + "<!ENTITY".len()..].trim_start();
-        let Some(name_end) = tail.find(char::is_whitespace) else {
-            break;
-        };
-        let name = tail[..name_end].trim().to_string();
-        let after_name = &tail[name_end..];
-        let Some(quote_start) = after_name.find(['"', '\'']) else {
-            break;
-        };
-        let quote = after_name.as_bytes()[quote_start];
-        let value_start = quote_start + 1;
-        let Some(value_end) = after_name[value_start..].find(quote as char) else {
-            break;
-        };
-        if name.is_empty() || entities.len() >= MAX_ENTITY_COUNT {
-            break;
+    while let Some(index) = rest.find(KEYWORD) {
+        // 这个 `<!ENTITY` 落在一段注释里：跳到注释之后再找。
+        if let Some(open) = rest[..index].rfind("<!--") {
+            if let Some(close) = rest[open + 4..].find("-->") {
+                let comment_end = open + 4 + close + 3;
+                if comment_end > index {
+                    rest = &rest[comment_end..];
+                    continue;
+                }
+            }
         }
-        entities.push((
-            name,
-            after_name[value_start..value_start + value_end].to_string(),
-        ));
-        rest = &after_name[value_start + value_end + 1..];
+        // 只跳过这一次 `<!ENTITY`，后面的合法声明照收；读成功后也从关键字之后
+        // 继续找（不是从值之后），避免畸形值时反复命中同一条里层的 `<!ENTITY`。
+        let after = &rest[index + KEYWORD.len()..];
+        if let Some((name, value)) = parse_entity(after) {
+            entities.push((name, value));
+            if entities.len() >= MAX_ENTITY_COUNT {
+                break;
+            }
+        }
+        rest = after;
     }
     entities
+}
+
+/// 读一条 `<!ENTITY` 之后的 `name "value"`；读不下去返回 `None`。
+fn parse_entity(text: &str) -> Option<(String, String)> {
+    let tail = text.trim_start();
+    let name_end = tail.find(char::is_whitespace)?;
+    let name = tail[..name_end].trim();
+    // 名字里混进引号 / 尖括号说明这处是畸形写法（比如 `n"30000"` 没空格），
+    // 不能当合法声明收下。
+    if name.is_empty()
+        || !name.chars().all(|character| {
+            character.is_alphanumeric() || matches!(character, '_' | '-' | '.' | ':')
+        })
+    {
+        return None;
+    }
+    let after_name = &tail[name_end..];
+    let quote_start = after_name.find(['"', '\''])?;
+    let quote = after_name.as_bytes()[quote_start];
+    let value_start = quote_start + 1;
+    let value_end = after_name[value_start..].find(quote as char)?;
+    Some((
+        name.to_string(),
+        after_name[value_start..value_start + value_end].to_string(),
+    ))
 }
 
 fn decode_entity(entity: &str) -> Option<char> {
@@ -848,6 +887,27 @@ mod tests {
 <!DOCTYPE svg [<!ENTITY n "32">]>
 <svg xmlns="http://www.w3.org/2000/svg" width="&n;" height="&n;"></svg>"#;
         assert!(svg_within_limit(svg, MAX_IMAGE_EDGE));
+    }
+
+    /// 注释里写着的 `<!ENTITY ...>` 只是说明文字，不是声明：真声明是 32 就按 32 放行。
+    #[test]
+    fn an_entity_mentioned_in_a_comment_is_not_a_declaration() {
+        let svg = br#"<?xml version="1.0"?>
+<!DOCTYPE svg [
+<!-- old: <!ENTITY n "9000"> -->
+<!ENTITY n "32">
+]>
+<svg xmlns="http://www.w3.org/2000/svg" width="&n;" height="&n;"></svg>"#;
+        assert!(svg_within_limit(svg, MAX_IMAGE_EDGE));
+    }
+
+    /// 一处畸形的 `<!ENTITY`（名字后没空白）不能把后面的合法声明一起丢掉。
+    #[test]
+    fn a_malformed_entity_does_not_drop_later_ones() {
+        let svg = br#"<?xml version="1.0"?>
+<!DOCTYPE svg [<!ENTITY n"x"><!ENTITY n "30000">]>
+<svg xmlns="http://www.w3.org/2000/svg" width="&n;" height="&n;"></svg>"#;
+        assert!(!svg_within_limit(svg, MAX_IMAGE_EDGE));
     }
 
     /// `viewBox` 的数字表允许相邻：`0 0 30000+30000` 是四个数。

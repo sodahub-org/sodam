@@ -159,10 +159,11 @@ fn svg_render_scale(size: &sodam_core::decode::SvgSize, edge: u32) -> f32 {
     if edge == 0 {
         return 1.0;
     }
-    // 只有绝对尺寸能拿来算比例：`viewBox` 折算出来的、相对单位（`1em`）折算出来
-    // 的都是估计值，渲染器按自己的规则解析（`1em` = 12px），拿估计值算比例会
-    // 算出一个 0 像素的短边。
-    if !size.exact {
+    // 只有能当渲染尺寸用的两维才算比例：绝对长度，或百分比按 `viewBox` 折算
+    // （渲染器对百分比也是拿 `viewBox` 当内禀尺寸）。相对单位（`1em`）退回
+    // `viewBox` 的是假尺寸——渲染器会把 `1em` 解析成 12px，拿它算比例会算出
+    // 0 像素的短边，所以那种情况按原尺寸渲。
+    if !size.scaled {
         return 1.0;
     }
     let (Some(width), Some(height)) = (size.width, size.height) else {
@@ -560,6 +561,7 @@ mod tests {
             width: Some(width),
             height: Some(height),
             exact: true,
+            scaled: true,
         };
         let wide = exact(4096.0, 1.0);
         assert_eq!(svg_render_scale(&wide, 256), 1.0, "短边留不住就不缩");
@@ -568,13 +570,23 @@ mod tests {
         // 正常比例不受影响。
         let square = exact(4096.0, 4096.0);
         assert!((svg_render_scale(&square, 256) - 0.0625).abs() < 1e-6);
-        // 估计出来的尺寸（viewBox 折算、相对单位）不拿来算比例。
+        // 相对单位（`1em`）退回 viewBox 得到的是假尺寸，不拿来算比例。
         let estimated = sodam_core::decode::SvgSize {
             width: Some(4096.0),
             height: Some(4096.0),
             exact: false,
+            scaled: false,
         };
         assert_eq!(svg_render_scale(&estimated, 256), 1.0);
+        // 百分比按 viewBox 折算出来的尺寸能算比例（渲染器也这么算）：
+        // `width="100%" viewBox="0 0 4096 4096"` 要按目标边长缩，否则渲出 64 MiB 纹理。
+        let percent = sodam_core::decode::SvgSize {
+            width: Some(4096.0),
+            height: Some(4096.0),
+            exact: false,
+            scaled: true,
+        };
+        assert!((svg_render_scale(&percent, 256) - 0.0625).abs() < 1e-6);
     }
 
     fn decoded_1x1() -> Result<Arc<RenderImage>, ImageCacheError> {
