@@ -27,8 +27,8 @@ jobs:
         with:
           components: clippy
 
-      # 验证 clippy.toml 里的四条禁令路径能真的命中：路径写错时 clippy 不会报错，
-      # 禁令会悄悄失效。这里各写一次违规调用，命中不足 4 条就失败。
+      # 验证 clippy.toml 里的每条禁令路径都能真的命中：路径写错时 clippy 不会报错，
+      # 禁令会悄悄失效。探针里每条各写一次违规调用，命中数少于禁令条目数就失败。
       - name: clippy.toml 的禁令必须真的拦得住
         run: |
           set -euo pipefail
@@ -55,7 +55,10 @@ jobs:
           }
 
 
-          ALLOW = re.compile(r"allow\(\s*clippy::disallowed_methods\b")
+          # 匹配整个 allow(...) 的属性列表，再在里面找目标 lint：这样
+          # `allow(dead_code, clippy::disallowed_methods)`、跨行写法都能认，
+          # 不是只认 lint 紧跟在 allow( 后面那一种拼写。
+          ALLOW = re.compile(r"\ballow\(([^)]*)\)")
           RAW_START = re.compile(r"[bc]?r(#*)\"")
 
 
@@ -173,16 +176,26 @@ jobs:
           hits = {}
           for path in sorted(pathlib.Path("crates").rglob("*.rs")):
               name = path.as_posix()
+              lines = code_lines(path.read_text(encoding="utf-8"))
+              # 每行行首的花括号深度：判断 `#![allow]` 是不是 crate 级要用。
+              depths = []
               depth = 0
-              for number, line in enumerate(
-                  code_lines(path.read_text(encoding="utf-8")), 1
-              ):
-                  if ALLOW.search(line):
-                      hits.setdefault(name, []).append(number)
-                      if line.lstrip().startswith("#![") and depth == 0:
-                          print(f"::error::{name}:{number} 是 crate 级放行，会把整个 crate 的禁令关掉")
-                          sys.exit(1)
+              for line in lines:
+                  depths.append(depth)
                   depth += line.count("{") - line.count("}")
+              joined = "\n".join(lines)
+              found = []
+              for match in ALLOW.finditer(joined):
+                  if "clippy::disallowed_methods" not in match.group(1):
+                      continue
+                  line_index = joined.count("\n", 0, match.start())
+                  found.append(line_index + 1)
+                  is_inner = joined[max(0, match.start() - 3):match.start()] == "#!["
+                  if is_inner and depths[line_index] == 0:
+                      print(f"::error::{name}:{line_index + 1} 是 crate 级放行，会把整个 crate 的禁令关掉")
+                      sys.exit(1)
+              if found:
+                  hits[name] = found
           if not hits:
               print("::error::解码禁令一个放行点都没有了：确认是有意为之")
               sys.exit(1)
@@ -247,6 +260,20 @@ jobs:
             echo "::error::没从 crates/sodam-core/Cargo.toml 解析出 image 依赖：解码禁令自检失去意义，请确认 image 依赖还在"
             exit 1
           fi
+          # 命中下限从 clippy.toml 数出来：加一条禁令却没在探针里补调用，这里会红，
+          # 不会因为写死 4 而漏掉新加的路径。
+          expected="$(python3 - <<'COUNT'
+          import tomllib
+
+          with open("clippy.toml", "rb") as handle:
+              config = tomllib.load(handle)
+          print(len(config.get("disallowed-methods", [])))
+          COUNT
+          )"
+          if [ -z "$expected" ] || [ "$expected" -eq 0 ]; then
+            echo "::error::没从 clippy.toml 读到 disallowed-methods 条目"
+            exit 1
+          fi
           probe="$(mktemp -d)"
           {
             echo '[package]'
@@ -273,6 +300,8 @@ jobs:
               let _ = image::load_from_memory_with_format(&[], image::ImageFormat::Png);
               let _ = image::load(std::io::Cursor::new(&[]), image::ImageFormat::Png);
               let _ = image::ImageReader::new(std::io::Cursor::new(&[])).decode();
+              let _ = image::open("decode-guard-probe-missing");
+              let _ = image::ImageReader::open("decode-guard-probe-missing");
           }
           PROBE
           cd "$probe"
@@ -293,8 +322,8 @@ jobs:
             echo "::error::探针 crate 自己没跑起来（cargo clippy 退出码 $status），先查上面这段日志，不是禁令路径的问题"
             exit 1
           fi
-          if [ "$hits" -lt 4 ]; then
-            echo "::error::clippy.toml 的解码禁令只拦下 $hits/4 条：路径写法不对（clippy 对命不中的路径不吭声）"
+          if [ "$hits" -lt "$expected" ]; then
+            echo "::error::clippy.toml 的解码禁令只拦下 $hits/$expected 条：路径写法不对（clippy 对命不中的路径不吭声）"
             exit 1
           fi
 
