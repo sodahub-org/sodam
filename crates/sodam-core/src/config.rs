@@ -68,7 +68,14 @@ pub enum LoadOutcome {
     /// 文件不存在（携带内置默认值）。
     NotFound(Settings),
     /// 解析成功（已做旧格式迁移、数值钳制与字段容错）。
-    Loaded { settings: Settings, migrated: bool },
+    ///
+    /// `needs_write_back` 表示内存里的修正需要写回文件：旧格式迁移、签名服务
+    /// 列表归一化，或「env 绑定目的地不明」标记翻转——后者的后果一样是盘上的
+    /// 配置得跟着变。
+    Loaded {
+        settings: Settings,
+        needs_write_back: bool,
+    },
     /// 文件存在但读不出或解析失败。`error` 带大致出错位置，供界面提示。
     Corrupt { error: String },
 }
@@ -885,9 +892,10 @@ pub fn load_for_startup(path: &Path) -> StartupLoad {
             }
         }
         LoadOutcome::NotFound(settings) => startup_load_from(path, settings, false, true, baseline),
-        LoadOutcome::Loaded { settings, migrated } => {
-            startup_load_from(path, settings, migrated, false, baseline)
-        }
+        LoadOutcome::Loaded {
+            settings,
+            needs_write_back,
+        } => startup_load_from(path, settings, needs_write_back, false, baseline),
     }
 }
 
@@ -895,11 +903,11 @@ pub fn load_for_startup(path: &Path) -> StartupLoad {
 fn startup_load_from(
     path: &Path,
     settings: Settings,
-    migrated: bool,
+    needs_write_back: bool,
     first_run: bool,
     baseline: Option<crate::config_watch::Fingerprint>,
 ) -> StartupLoad {
-    let (settings, changed) = Settings::prepare_loaded(settings, migrated);
+    let (settings, changed) = Settings::prepare_loaded(settings, needs_write_back);
     StartupLoad {
         write_back: Some(StartupWriteBack {
             path: path.to_path_buf(),
@@ -997,7 +1005,10 @@ impl Settings {
                 return settings;
             }
             LoadOutcome::NotFound(settings) => Self::prepare_loaded(settings, false),
-            LoadOutcome::Loaded { settings, migrated } => Self::prepare_loaded(settings, migrated),
+            LoadOutcome::Loaded {
+                settings,
+                needs_write_back,
+            } => Self::prepare_loaded(settings, needs_write_back),
         };
         // 迁移/初始化后立刻落盘：用户下次打开配置文件看到的、以及设置页显示的，
         // 都是真正生效的那份。写失败不影响启动，内存里的值已经是迁移后的。
@@ -1042,8 +1053,8 @@ impl Settings {
     /// - 数值越界由 `normalize_playback` 钳制。
     /// - 只有语法层面的损坏（连 JSON 都不是、或结构对不上）才算 [`LoadOutcome::Corrupt`]。
     /// - 旧格式迁移只改内存值；是否回存由调用方决定：[`load_for_startup`] 把落盘
-    ///   推迟到写队列，[`Self::load_from`] 同步落盘；热重载路径拿到 `migrated`
-    ///   也不回写，避免外部编辑被立刻覆盖。
+    ///   推迟到写队列，[`Self::load_from`] 同步落盘；热重载路径拿到
+    ///   `needs_write_back` 也不回写，避免外部编辑被立刻覆盖。
     pub fn try_load_from(path: &Path) -> LoadOutcome {
         // 与保存共用同一把写锁：轮询读文件不会被并发保存的原子替换序列读到中间态。
         let _guard = SETTINGS_WRITE_LOCK
@@ -1133,9 +1144,13 @@ impl Settings {
                         !settings.signer_env_destination_unknown
                     };
                     settings.signer_env_destination_unknown = !destination_known;
-                    // 绑定地址在目的地已知且还没记过时写：写过的不覆盖，它记的是
-                    // token 当初绑定的服务，用户换服务时 token 不能跟着走。
-                    if destination_known && settings.signer_env_url.trim().is_empty() {
+                    // 绑定地址在「env 真的接管」「目的地已知」「还没记过」时才写：
+                    // 写过的不覆盖，它记的是 token 当初绑定的服务，用户换服务时
+                    // token 不能跟着走。env 没接管时写它只是没人配过的噪音。
+                    if settings.signer_env_selected
+                        && destination_known
+                        && settings.signer_env_url.trim().is_empty()
+                    {
                         let target = if env_url_present {
                             env_url.as_deref().unwrap_or_default()
                         } else {
@@ -1149,7 +1164,7 @@ impl Settings {
                 let unknown_changed = settings.signer_env_destination_unknown != unknown_before;
                 LoadOutcome::Loaded {
                     settings,
-                    migrated: migrated || signers_migrated || unknown_changed,
+                    needs_write_back: migrated || signers_migrated || unknown_changed,
                 }
             }
             Err(error) => LoadOutcome::Corrupt { error },
@@ -2817,8 +2832,12 @@ mod tests {
         let loaded = Settings::load_from(&path);
         assert!(!loaded.signer_env_destination_unknown);
         let text = std::fs::read_to_string(&path).expect("read back");
+        let value: serde_json::Value = serde_json::from_str(&text).expect("json");
         assert!(
-            !text.contains("signer_env_destination_unknown\":true"),
+            !value
+                .get("signer_env_destination_unknown")
+                .and_then(|item| item.as_bool())
+                .unwrap_or(false),
             "{text}"
         );
     }
@@ -3807,10 +3826,13 @@ mod tests {
 
         std::fs::write(&path, r#"{"cookie":"sessionid_ss=x"}"#).unwrap();
         match Settings::try_load_from(&path) {
-            LoadOutcome::Loaded { settings, migrated } => {
+            LoadOutcome::Loaded {
+                settings,
+                needs_write_back: migrated,
+            } => {
                 assert_eq!(settings.cookie, "sessionid_ss=x");
                 // #321：扁平的 signer_url/token 首载会迁移成服务列表，算一次迁移。
-                assert!(migrated, "签名服务列表迁移应记为 migrated");
+                assert!(migrated, "签名服务列表迁移应记为要回存");
                 assert!(!settings.signers.is_empty());
             }
             _ => panic!("合法 JSON 应为 Loaded"),
