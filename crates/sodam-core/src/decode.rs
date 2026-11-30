@@ -404,9 +404,14 @@ fn read_value(text: &str) -> (&str, &str) {
     }
 }
 
-/// 按属性名取值。带命名空间前缀的（`s:width`）按**本地名**匹配：渲染器认 SVG 命名
-/// 空间里的 `width`/`height`/`viewBox`，只认不带前缀的写法会漏判、被 `s:width` 绕过去。
+/// 按属性名取值。先找**完全同名**的，找不到再退回带命名空间前缀的（`s:width` 按本地名）。
+///
+/// 先精确后前缀是必须的：`<svg x:width="32" width="30000">` 里渲染器不认未知前缀、
+/// 用的是不带前缀的 30000；如果先匹配到 `x:width` 的 32 就放行了，等于开了个口子。
 fn attr<'a>(attrs: &[(&'a str, &'a str)], name: &str) -> Option<&'a str> {
+    if let Some((_, value)) = attrs.iter().find(|(key, _)| *key == name) {
+        return Some(value);
+    }
     attrs
         .iter()
         .find(|(key, _)| is_attr_named(key, name))
@@ -503,13 +508,23 @@ fn digits(bytes: &[u8], from: usize) -> usize {
 /// 渲染器读的是**展开后**的值：`width="&#51;0000"` 或 `width="&n;"`（`n` 声明成
 /// 数字/字符引用）在它眼里都是真实尺寸，这里不展开就是给上限留后门。
 ///
-/// 内部实体按声明值递归展开（`n` 的值里还能再引用别的实体），但有深度与总量上限；
-/// 展开不了（环、太深、超总量）时原样留下 `&`，交给调用方按「读不出 → 可疑」处理。
+/// 内部实体按声明值递归展开（`n` 的值里还能再引用别的实体），但有深度、展开次数、
+/// 总量三道上限；展开不了（环、太深、太多次、超总量）时原样留下 `&`，交给调用方
+/// 按「读不出 → 可疑」处理。
+///
+/// 次数上限是必须的：只限输出长度会被「32 条实体、每条塞几十处引用」的分支爆炸
+/// 拖死（几次递归就能放大成天文数字），闸门跑在封面/贡献者墙的解析路径上。
 fn decode_refs(value: &str, entities: &[(String, String)]) -> String {
-    decode_refs_at(value, entities, 0)
+    let mut budget = MAX_ENTITY_WORK;
+    decode_refs_at(value, entities, 0, &mut budget)
 }
 
-fn decode_refs_at(value: &str, entities: &[(String, String)], depth: usize) -> String {
+fn decode_refs_at(
+    value: &str,
+    entities: &[(String, String)],
+    depth: usize,
+    budget: &mut usize,
+) -> String {
     if !value.contains('&') {
         return value.to_string();
     }
@@ -528,9 +543,11 @@ fn decode_refs_at(value: &str, entities: &[(String, String)], depth: usize) -> S
             rest = &tail[end + 1..];
             continue;
         }
+        let can_expand = depth < MAX_ENTITY_DEPTH && *budget > 0;
         match entities.iter().find(|(declared, _)| declared == name) {
-            Some((_, literal)) if depth < MAX_ENTITY_DEPTH => {
-                let expanded = decode_refs_at(literal, entities, depth + 1);
+            Some((_, literal)) if can_expand => {
+                *budget -= 1;
+                let expanded = decode_refs_at(literal, entities, depth + 1, budget);
                 if out.len() + expanded.len() <= MAX_ENTITY_EXPANSION {
                     out.push_str(&expanded);
                     rest = &tail[end + 1..];
@@ -553,6 +570,8 @@ fn decode_refs_at(value: &str, entities: &[(String, String)], depth: usize) -> S
 const MAX_ENTITY_EXPANSION: usize = 4096;
 /// 内部实体声明的嵌套展开深度上限（防 `<!ENTITY a "&a;">` 这种环）。
 const MAX_ENTITY_DEPTH: usize = 8;
+/// 一次展开允许的实体递归总次数：防分支爆炸（只限输出长度挡不住次数放大）。
+const MAX_ENTITY_WORK: usize = 256;
 /// 内部实体声明最多认这么多个。
 const MAX_ENTITY_COUNT: usize = 32;
 
@@ -1028,6 +1047,11 @@ mod tests {
         let small =
             br#"<svg xmlns:s="http://www.w3.org/2000/svg" s:width="32" s:height="32"></svg>"#;
         assert!(svg_within_limit(small, MAX_IMAGE_EDGE));
+        // 前缀写小、不带前缀的真名写大：渲染器用真名，闸门也得按真名的 30000 拒，
+        // 不能被先出现的 `x:width="32"` 带偏。
+        let trick =
+            br#"<svg xmlns:x="urn:x" x:width="32" x:height="32" width="30000" height="30000"></svg>"#;
+        assert!(!svg_within_limit(trick, MAX_IMAGE_EDGE));
     }
 
     /// 内部实体的值里再写字符引用（`&#51;0000`）：展开后按 30000 拦。
