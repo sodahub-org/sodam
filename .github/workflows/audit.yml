@@ -103,12 +103,15 @@ jobs:
               skip(f"读配置或解析报告失败，跳过检查：{error}")
 
           # 忽略名单里既有裸 id，也有 { id = "...", package = "..." } 的表写法：
-          # 统一取 id 再比（dict 和裸 str 混着没法做集合比较）。归一化本身
-          # 不会失败，不需要再裹 try；`ignored` 若缺字段，上面读配置的 try 已兜住。
+          # 统一取出 id 再比。缺 id 的条目单独提醒并跳过，别拿 None 去比。
           ignored_ids = set()
           for entry in ignored:
               if isinstance(entry, dict):
-                  ignored_ids.add(entry.get("id"))
+                  advisory_id = entry.get("id")
+                  if not advisory_id:
+                      print("::warning title=Invalid audit ignore::忽略条目缺 id 字段，检查 .cargo/audit.toml")
+                      continue
+                  ignored_ids.add(advisory_id)
               else:
                   ignored_ids.add(entry)
 
@@ -118,5 +121,5 @@ jobs:
                   print(f"::warning title=Unused audit ignore::{escape(advisory)} 不再命中 Cargo.lock，删掉 .cargo/audit.toml 里的条目")
               step_summary(f"⚠️ 失效忽略检查：{len(stale)} 条忽略项不再命中，删掉对应条目")
           else:
-              step_summary(f"✅ 失效忽略检查：{len(ignored)} 条忽略项仍命中")
+              step_summary(f"✅ 失效忽略检查：{len(ignored_ids)} 条忽略项仍命中")
           PY
