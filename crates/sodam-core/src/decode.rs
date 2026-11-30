@@ -1033,7 +1033,7 @@ mod tests {
         ));
     }
 
-    /// 前缀写法（`s:width`）渲染器多半不认，但闸门仍按本地名兜底查一遍，宁可多拦。
+    /// 带前缀的 `s:width` 闸门也按本地名兜底查一遍，宁可多拦。
     #[test]
     fn namespace_qualified_dimensions_are_still_checked() {
         let big =

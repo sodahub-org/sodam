@@ -29,7 +29,7 @@ jobs:
 
       # 验证 clippy.toml 里的每条禁令路径都能真的命中：路径写错时 clippy 不会报错，
       # 禁令会悄悄失效。探针里每条各写一次违规调用、再加一条 style 对照，
-      # 命中数对不上（等于 条目数+1）就失败。
+      # 命中数不等于 条目数 + 1 就失败。
       - name: clippy.toml 的禁令必须真的拦得住
         run: |
           set -euo pipefail
