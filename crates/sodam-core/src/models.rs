@@ -508,15 +508,13 @@ pub fn extrapolate_position(
 ///
 /// 超长的歌词在这里就裁掉（[`LYRICS_MAX_BYTES`] / [`LYRICS_MAX_LINES`] /
 /// [`LYRICS_MAX_WORDS`]）：一是渲染层拿到的行数有上限，二是解析本身不会被
-/// 十万行撑爆。裁剪只按字符边界切，绝不按字节切——按字节切会把一个汉字劈成
-/// 两半，`&str` 从此不能再用（本仓踩过这个坑）。
+/// 十万行撑爆。字节裁剪只按字符边界切、再退回行尾——按字节切会把一个汉字
+/// 劈成两半，`&str` 从此不能再用（本仓踩过这个坑）。行数按 `start_seconds`
+/// 排序后截前 [`LYRICS_MAX_LINES`] 行，留的是时间最早的那批，而不是文档里靠前的。
 pub fn parse_lrc(raw: &str) -> Vec<LyricLine> {
     let raw = truncate_lyrics(raw);
     let mut lines = Vec::new();
     for raw_line in raw.lines() {
-        if lines.len() >= LYRICS_MAX_LINES {
-            break;
-        }
         let mut rest = raw_line.trim();
         let mut start_seconds = None;
         let mut line_duration = None;
@@ -591,10 +589,12 @@ pub fn parse_lrc(raw: &str) -> Vec<LyricLine> {
     }
     lines.sort_by(|a, b| a.start_seconds.total_cmp(&b.start_seconds));
     lines.dedup_by(|a, b| a.start_seconds == b.start_seconds && a.text == b.text);
+    // 排序之后才截：留的是时间最早的那 2000 行，不是文档里靠前的 2000 行。
+    lines.truncate(LYRICS_MAX_LINES);
     lines
 }
 
-/// 把原文裁到 [`LYRICS_MAX_BYTES`] 以内，切在字符边界上。
+/// 把原文裁到 [`LYRICS_MAX_BYTES`] 以内：先退到字符边界，再退到行尾。
 fn truncate_lyrics(raw: &str) -> &str {
     if raw.len() <= LYRICS_MAX_BYTES {
         return raw;
@@ -603,7 +603,11 @@ fn truncate_lyrics(raw: &str) -> &str {
     while end > 0 && !raw.is_char_boundary(end) {
         end -= 1;
     }
-    &raw[..end]
+    // 切点落在一行中间时退回上一行尾：歌词宁可少一行，也别留半句。
+    match raw[..end].rfind('\n') {
+        Some(line_end) if line_end > 0 => &raw[..line_end],
+        _ => &raw[..end],
+    }
 }
 
 fn parse_lrc_time_tag(tag: &str) -> Option<f64> {
@@ -1093,6 +1097,17 @@ mod tests {
             .chars_revealed(1.0)
             .expect("裁断之后逐字轴还得能用");
         assert!(done <= total);
+    }
+
+    /// 512 KiB 的切点落在一行中间时，退回上一个完整行尾，别给渲染层留半句。
+    #[test]
+    fn truncate_lyrics_falls_back_to_a_line_boundary() {
+        let mut raw = String::from("[00:00.00]first\n");
+        raw.push_str("[00:00.00]");
+        raw.push_str(&"x".repeat(LYRICS_MAX_BYTES + 10));
+        let cut = truncate_lyrics(&raw);
+        assert!(cut.len() <= LYRICS_MAX_BYTES);
+        assert_eq!(cut, "[00:00.00]first", "切点落在行中间时要退到上一个完整行");
     }
 
     /// 没有声明行时长时，行尾由**全部**逐字标签决定：截掉第 500 个之后的词

@@ -1608,6 +1608,7 @@ impl Session {
             use crate::log_outlet::{log_event, LogLevel, LogTopic};
             let bytes = raw.len().to_string();
             let raw_line_count = raw_lines.to_string();
+            let kept_lines = lines.len().to_string();
             log_event(
                 LogLevel::Warn,
                 LogTopic::App,
@@ -1615,6 +1616,7 @@ impl Session {
                 &[
                     ("bytes", bytes.as_str()),
                     ("raw_lines", raw_line_count.as_str()),
+                    ("kept_lines", kept_lines.as_str()),
                 ],
             );
         }
