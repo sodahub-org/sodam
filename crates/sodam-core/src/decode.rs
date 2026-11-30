@@ -167,11 +167,13 @@ fn probe_svg(bytes: &[u8]) -> SvgProbe {
     // 文档自己声明的内部实体先收起来：渲染器会展开它们，闸门也得展开。
     let entities = internal_entities(&text);
     let attrs = parse_attrs(tag);
-    let width =
+    let width_length =
         attr(&attrs, "width").map_or(Length::Unknown, |value| parse_length(value, &entities));
-    let height =
+    let height_length =
         attr(&attrs, "height").map_or(Length::Unknown, |value| parse_length(value, &entities));
     let view_box = attr(&attrs, "viewBox").and_then(|value| view_box_size(value, &entities));
+    let width = width_length;
+    let height = height_length;
 
     // 百分比接 viewBox 的对应边折算；相对单位（em / ex）算不出像素，当没写。
     // 负的长度按「读不出」处理：规范里这种值不渲染，放行无害；带着负数去比
@@ -192,8 +194,8 @@ fn probe_svg(bytes: &[u8]) -> SvgProbe {
         return SvgProbe::Undeclared;
     }
     // 绝对长度才算「精确」：相对单位与百分比折算出来的都是估计值。
-    let exact = matches!(width, Length::Px(value) if value > 0.0)
-        && matches!(height, Length::Px(value) if value > 0.0);
+    let exact = matches!(width_length, Length::Px(value) if value > 0.0)
+        && matches!(height_length, Length::Px(value) if value > 0.0);
     SvgProbe::Declared(SvgSize {
         width,
         height,
