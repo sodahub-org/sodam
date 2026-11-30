@@ -1132,6 +1132,7 @@ impl Settings {
                 // 写进去反而会卡住以后——用户把地址改对了、只给 token 也绑不上，
                 // 只能去设置页手动选一次服务。
                 let unknown_before = settings.signer_env_destination_unknown;
+                let mut binding_changed = false;
                 if env_url_present || env_token_present {
                     let destination_known = if env_url_rejected {
                         // env 指的地址没过校验：token 原本是给那台服务的，目的地不明。
@@ -1157,6 +1158,7 @@ impl Settings {
                             settings.signer_url.as_str()
                         };
                         settings.signer_env_url = crate::signers::display_endpoint(target);
+                        binding_changed = true;
                     }
                 }
                 // 标记变了也要落盘：它记的是「env 的 token 目的地不明」，只在
@@ -1164,7 +1166,11 @@ impl Settings {
                 let unknown_changed = settings.signer_env_destination_unknown != unknown_before;
                 LoadOutcome::Loaded {
                     settings,
-                    needs_write_back: migrated || signers_migrated || unknown_changed,
+                    // 绑定地址也是落盘的字段：写了它，盘上就该跟着变。
+                    needs_write_back: migrated
+                        || signers_migrated
+                        || unknown_changed
+                        || binding_changed,
                 }
             }
             Err(error) => LoadOutcome::Corrupt { error },
@@ -3828,11 +3834,11 @@ mod tests {
         match Settings::try_load_from(&path) {
             LoadOutcome::Loaded {
                 settings,
-                needs_write_back: migrated,
+                needs_write_back,
             } => {
                 assert_eq!(settings.cookie, "sessionid_ss=x");
-                // #321：扁平的 signer_url/token 首载会迁移成服务列表，算一次迁移。
-                assert!(migrated, "签名服务列表迁移应记为要回存");
+                // #321：扁平的 signer_url/token 首载会迁移成服务列表，算一次回存。
+                assert!(needs_write_back, "签名服务列表迁移后需要回存");
                 assert!(!settings.signers.is_empty());
             }
             _ => panic!("合法 JSON 应为 Loaded"),
