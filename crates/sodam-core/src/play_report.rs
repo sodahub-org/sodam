@@ -593,6 +593,7 @@ mod tests {
         assert!(!text.contains("device_id"));
     }
 
+    #[test]
     fn reset_identity_clears_current_and_history() {
         let mut reporter = PlayReporter::silent(Settings::default());
         let t0 = Instant::now();
