@@ -1251,6 +1251,41 @@ pub(crate) fn staged_family_bytes(target: &Path) -> u64 {
         .fold(0u64, |sum, meta| sum.saturating_add(meta.len()))
 }
 
+/// 把一个暂存目标的整族文件删掉：交付目标自己，加上 libresoda 按同一目标
+/// 推导出来的那些名字（密文、记录）。
+///
+/// **锁文件不动**（同 [`remove_idle`] 那条规矩）：删掉正被挂着的锁，后到的
+/// 下载者会在同名位置另立一把新锁，两把锁罩同一个目标，互斥就破了。锁是
+/// 0 字节，留着不花钱。
+///
+/// 账不用这里记：调用方的 `StagedAttempt` 收尾时会按整族差额记账。
+pub(crate) fn discard_staged_family(target: &Path) {
+    for path in staged_family_paths(target) {
+        if is_lock(&path) {
+            continue;
+        }
+        // 删不掉要留痕：Windows 上文件正被占用时会失败，那份超大的字节会留在
+        // 盘上，下次播放再判一遍。只记「超限」一条日志的话，看不出它还在。
+        if let Err(err) = std::fs::remove_file(&path) {
+            if err.kind() != std::io::ErrorKind::NotFound {
+                // 与 `stage_cleanup_failed` 一样只打文件名：完整路径会把用户目录
+                // 带进日志。`String` 先绑到 `let` 上再取 `as_str()`，别借临时值。
+                let file = path
+                    .file_name()
+                    .map(|name| name.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                let error = err.to_string();
+                crate::log_outlet::log_event(
+                    crate::log_outlet::LogLevel::Warn,
+                    crate::log_outlet::LogTopic::App,
+                    "staged_discard_failed",
+                    &[("file", file.as_str()), ("error", error.as_str())],
+                );
+            }
+        }
+    }
+}
+
 /// 一次尝试结束（失败、取消、重试、没换成更好流）：只把暂存族这次的差额记进账。
 ///
 /// 不能把整族再加一遍——跨过一次看盘之后，`before` 那部分已经在扫描结论里了。
@@ -4895,6 +4930,34 @@ mod tests {
         ] {
             assert!(paths.contains(&PathBuf::from(expected)), "缺少 {expected}");
         }
+    }
+
+    /// 整族删干净：交付目标和它的密文、记录一起没，不留半截续传起点。
+    /// 锁文件按仓库的规矩不动。
+    #[test]
+    fn discard_staged_family_removes_every_member_but_the_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("1-lossless-normal.m4a");
+        for name in [
+            "1-lossless-normal.m4a",
+            "1-lossless-normal.m4a.part",
+            "1-lossless-normal.m4a.part.meta",
+            "1-lossless-normal.m4a.part.lock",
+        ] {
+            std::fs::write(dir.path().join(name), b"0123456789").unwrap();
+        }
+        discard_staged_family(&target);
+        for name in [
+            "1-lossless-normal.m4a",
+            "1-lossless-normal.m4a.part",
+            "1-lossless-normal.m4a.part.meta",
+        ] {
+            assert!(!dir.path().join(name).exists(), "{name} 还在");
+        }
+        assert!(
+            dir.path().join("1-lossless-normal.m4a.part.lock").exists(),
+            "锁文件永不删：删掉正被挂着的锁，互斥就破了"
+        );
     }
 
     /// 暂存族按盘上真实文件量字节：几份真文件相加，0 字节的锁不影响。

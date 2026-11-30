@@ -9,10 +9,351 @@ concurrency:
   group: ci-${{ github.ref }}
   cancel-in-progress: true
 
+# 这个工作流只读仓库、只跑检查：给最小权限，别让任何 job 拿到写权限。
+permissions:
+  contents: read
+
 jobs:
+  decode-guard:
+    name: 解码禁令自检
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      # 验证 clippy.toml 里的每条禁令路径都能真的命中：路径写错时 clippy 不会报错，
+      # 禁令会悄悄失效。探针里每条各写一次违规调用、再加一条 style 对照，
+      # 命中数不等于 条目数 + 1 就失败。
+      - name: clippy.toml 的禁令必须真的拦得住
+        run: |
+          set -euo pipefail
+          # opt-in 检查只放在下面的 python 里按 TOML 读：sed/grep 认不出
+          # `workspace  =  true`（等号带空格）这类等价写法，反而会挡住合法写法。
+          # 放行点：只允许出现在下面这几个文件里，而且不能是 crate 级的
+          # `#![allow(...)]`——那种写法会把整个 crate 的禁令关掉，文件名单却
+          # 一个字没变。
+          #
+          # 判作用域靠数花括号（跳过注释、字符串、字符字面量）：生命周期
+          # `<'a>` 不是字符串，不会把行尾的花括号吃掉。crate 级 = 不在任何
+          # 块里（深度 0），模块级 = 在某个 mod 块里（深度 > 0）。
+          python3 - <<'GUARD'
+          import pathlib
+          import re
+          import sys
+          import tomllib
+
+          allowed_files = {
+              "crates/sodam-core/src/decode.rs",
+              "crates/sodam-core/src/session.rs",
+              "crates/sodam/src/main.rs",
+              "crates/sodam/src/tray.rs",
+          }
+
+
+          # 匹配整个 allow(...) / expect(...) 的属性列表，再在里面找目标 lint：这样
+          # `allow(dead_code, clippy::disallowed_methods)`、跨行写法都能认，不是只认
+          # lint 紧跟在 allow( 后面那一种拼写。`expect` 同样能豁免这条 lint，得一起查；
+          # 负向环视排除 `x.expect(..)` 这类方法调用（前面是 `.` 或标识符）。
+          ALLOW = re.compile(r"(?<![.\w])(?:allow|expect)\(([^)]*)\)")
+          RAW_START = re.compile(r"[bc]?r(#*)\"")
+
+
+          def code_lines(text):
+              """按跨行状态机去掉注释、字符串与字符字面量，返回逐行的纯代码。
+
+              逐字符扫、状态跨行保持：块注释（可嵌套）、普通字符串、字符字面量与
+              raw 字符串（`r#"..."#`，井号数量任意）。只留代码里的花括号——
+              单行处理会把跨行 raw 字符串 / 块注释里的花括号算进作用域，深度就歪了。
+              """
+              result = []
+              block = 0
+              mode = None  # ("str" / "char", 引号) 或 ("raw", 井号数)
+              for line in text.split("\n"):
+                  line = line.rstrip("\r")
+                  out = []
+                  index = 0
+                  length = len(line)
+                  while index < length:
+                      char = line[index]
+                      if block > 0:
+                          if line.startswith("/*", index):
+                              block += 1
+                              index += 2
+                              continue
+                          if line.startswith("*/", index):
+                              block -= 1
+                              index += 2
+                              continue
+                          index += 1
+                          continue
+                      if mode is not None and mode[0] in ("str", "char"):
+                          if char == chr(92):
+                              index += 2
+                              continue
+                          if char == mode[1]:
+                              mode = None
+                          index += 1
+                          continue
+                      if mode is not None and mode[0] == "raw":
+                          if char == chr(34):
+                              cursor = index + 1
+                              closed = True
+                              for _ in range(mode[1]):
+                                  if cursor < length and line[cursor] == "#":
+                                      cursor += 1
+                                  else:
+                                      closed = False
+                                      break
+                              if closed:
+                                  mode = None
+                                  index = cursor
+                                  continue
+                          index += 1
+                          continue
+                      # 代码位置
+                      if line.startswith("//", index):
+                          break
+                      if line.startswith("/*", index):
+                          block = 1
+                          index += 2
+                          continue
+                      match = RAW_START.match(line, index)
+                      if match and (
+                          index == 0
+                          or not (line[index - 1].isalnum() or line[index - 1] == "_")
+                      ):
+                          mode = ("raw", len(match.group(1)))
+                          index = match.end()
+                          continue
+                      if char == chr(34):
+                          mode = ("str", chr(34))
+                          index += 1
+                          continue
+                      if char == chr(39):
+                          # 字符字面量（'x' / '\n'）与生命周期（'a）要分清。
+                          if (index + 1 < length and line[index + 1] == chr(92)) or (
+                              index + 2 < length and line[index + 2] == chr(39)
+                          ):
+                              mode = ("char", chr(39))
+                              index += 1
+                              continue
+                          out.append(char)
+                          index += 1
+                          continue
+                      out.append(char)
+                      index += 1
+                  result.append("".join(out))
+              return result
+
+
+          # 工作区的 lint 级别按 TOML 读：grep 认不出「注释掉的那行」和
+          # 「真正生效的那行」哪个才是 deny。
+          with open("Cargo.toml", "rb") as handle:
+              manifest = tomllib.load(handle)
+          level = (
+              manifest.get("workspace", {})
+              .get("lints", {})
+              .get("clippy", {})
+              .get("disallowed_methods")
+          )
+          if level != "deny":
+              print(f"::error::workspace.lints.clippy.disallowed_methods 是 {level!r}，不是 deny：禁令配了也不拦")
+              sys.exit(1)
+
+          # 每个 crate 都要 opt-in 工作区的 lints（按 TOML 读，别让写法细节
+          # ——注释掉的行、嵌套写法、`workspace = true` 的变体——绕过这道门）。
+          for manifest_path in sorted(pathlib.Path("crates").glob("*/Cargo.toml")):
+              with open(manifest_path, "rb") as handle:
+                  crate = tomllib.load(handle)
+              if crate.get("lints", {}).get("workspace") is not True:
+                  print(f"::error::{manifest_path} 没有 opt-in workspace lints：解码禁令对它不生效")
+                  sys.exit(1)
+
+          hits = {}
+          for path in sorted(pathlib.Path("crates").rglob("*.rs")):
+              name = path.as_posix()
+              lines = code_lines(path.read_text(encoding="utf-8"))
+              # 每行行首的花括号深度：判断 `#![allow]` 是不是 crate 级要用。
+              depths = []
+              depth = 0
+              for line in lines:
+                  depths.append(depth)
+                  depth += line.count("{") - line.count("}")
+              joined = "\n".join(lines)
+              found = []
+              for match in ALLOW.finditer(joined):
+                  # disallowed_methods 属于 clippy::restriction 组：allow/expect 这条 lint
+                  # 本身，或整个 restriction 组，都能把它压掉，都要算作豁免。
+                  tokens = {token.strip() for token in match.group(1).split(",")}
+                  if not tokens & {"clippy::disallowed_methods", "clippy::restriction"}:
+                      continue
+                  line_index = joined.count("\n", 0, match.start())
+                  found.append(line_index + 1)
+                  if depths[line_index] == 0:
+                      # 深度 0 的豁免只有一种安全形态：挂在具体 item 上的 `#[...]`。
+                      # 从 allow/expect 往前找最近的 `#`，紧跟 `!` 就是 crate 级内层属性——
+                      # `#![allow]`、`#![cfg_attr(.., allow(..))]`，单行多行都算。
+                      hash_index = joined.rfind("#", 0, match.start())
+                      if hash_index != -1 and joined[hash_index + 1:hash_index + 2] == "!":
+                          print(f"::error::{name}:{line_index + 1} 是 crate 级放行，会把整个 crate 的禁令关掉")
+                          sys.exit(1)
+              if found:
+                  hits[name] = found
+          if not hits:
+              print("::error::解码禁令一个放行点都没有了：确认是有意为之")
+              sys.exit(1)
+          if set(hits) != allowed_files:
+              print(f"::error::解码禁令的放行点变了：现在在 {sorted(hits)}，只允许在 {sorted(allowed_files)}")
+              sys.exit(1)
+          print("放行点检查通过：" + str(hits))
+          GUARD
+          # 探针要用主仓那个 image 依赖（版本与 feature 都一致）。按 TOML 解析，
+          # `image.workspace = true` 这种继承写法也认；解析不出来就报错——
+          # 依赖对不上时禁令验的就不是主仓真正在用的那一份，静默跳过没意义。
+          image_spec="$(python3 - <<'SPEC'
+          import tomllib
+
+          def toml_value(value):
+              if isinstance(value, bool):
+                  return "true" if value else "false"
+              if isinstance(value, (int, float)):
+                  return repr(value)
+              if isinstance(value, str):
+                  return chr(34) + value.replace(chr(34), chr(92) + chr(34)) + chr(34)
+              if isinstance(value, list):
+                  return "[" + ", ".join(toml_value(item) for item in value) + "]"
+              if isinstance(value, dict):
+                  return "{ " + ", ".join(
+                      f"{key} = {toml_value(item)}" for key, item in value.items()
+                  ) + " }"
+              return chr(34) + chr(34)
+
+
+          with open("Cargo.toml", "rb") as handle:
+              root = tomllib.load(handle)
+          with open("crates/sodam-core/Cargo.toml", "rb") as handle:
+              crate = tomllib.load(handle)
+          spec = crate.get("dependencies", {}).get("image")
+          # `image.workspace = true` 在 TOML 里是 { workspace = true } 这张表，
+          # 不是字符串 "workspace"。继承时把工作区那份拿过来，成员的 features 追加。
+          if isinstance(spec, dict) and spec.get("workspace") is True:
+              base = root.get("workspace", {}).get("dependencies", {}).get("image")
+              if isinstance(base, dict):
+                  merged = dict(base)
+                  for key, value in spec.items():
+                      if key == "workspace":
+                          continue
+                      if key == "features":
+                          features = list(merged.get("features", []))
+                          for feature in value:
+                              if feature not in features:
+                                  features.append(feature)
+                          merged["features"] = features
+                      else:
+                          merged[key] = value
+                  spec = merged
+              else:
+                  spec = base
+          if isinstance(spec, dict):
+              spec = toml_value(spec)
+          print(spec or "")
+          SPEC
+          )"
+          if [ -z "$image_spec" ]; then
+            echo "::error::没从 crates/sodam-core/Cargo.toml 解析出 image 依赖：解码禁令自检失去意义，请确认 image 依赖还在"
+            exit 1
+          fi
+          # 预期命中数 = clippy.toml 条目数 + 1：每条路径各犯一次，再加一条
+          # `#[allow(clippy::style)]` 的对照（style 压不住 disallowed_methods，仍应报）。
+          # 断的是「等于」：新加禁令漏补调用、或组归属变了，都会对不上。
+          count="$(python3 - <<'COUNT'
+          import tomllib
+
+          with open("clippy.toml", "rb") as handle:
+              config = tomllib.load(handle)
+          print(len(config.get("disallowed-methods", [])))
+          COUNT
+          )"
+          if [ -z "$count" ] || [ "$count" -eq 0 ]; then
+            echo "::error::clippy.toml 里没有 disallowed-methods 条目：禁令名单空了，先确认是不是被误删"
+            exit 1
+          fi
+          expected=$((count + 1))
+          probe="$(mktemp -d)"
+          {
+            echo '[package]'
+            echo 'name = "decode-guard-probe"'
+            echo 'version = "0.1.0"'
+            echo 'edition = "2021"'
+            echo ''
+            echo '[dependencies]'
+            # 与主仓同一个 image 依赖（版本与 feature 都一致），探针验的才是主仓
+            # 真正在用的那一份。
+            printf 'image = %s\n' "$image_spec"
+          } > "$probe/Cargo.toml"
+          cp clippy.toml "$probe/clippy.toml"
+          mkdir -p "$probe/src"
+          cat > "$probe/src/lib.rs" <<'PROBE'
+          // 这层只验一件事：clippy.toml 里的路径能不能命中。工作区真正的 deny
+          // 级别由上面的 TOML 检查负责，这里不重复验。
+          // 用 warn 而不是 deny：deny 会把 clippy 变成编译失败，输出里就分不出
+          // 「探针没编起来」和「禁令没命中」了。
+          #![warn(clippy::disallowed_methods)]
+
+          pub fn probe() {
+              let _ = image::load_from_memory(&[]);
+              let _ = image::load_from_memory_with_format(&[], image::ImageFormat::Png);
+              let _ = image::load(std::io::Cursor::new(&[]), image::ImageFormat::Png);
+              let _ = image::ImageReader::new(std::io::Cursor::new(&[])).decode();
+              let _ = image::open("decode-guard-probe-missing");
+              let _ = image::ImageReader::open("decode-guard-probe-missing");
+          }
+
+          // 对照，把 disallowed_methods 的 lint 组归属钉死在 CI 里：它属于
+          // restriction 组——style 压不住（这条仍应报，计入命中），restriction 能压住
+          // （不该出现在日志里）。命中数断「等于」，两种归属一旦变了都会红。
+          #[allow(clippy::style)]
+          pub fn probe_style_control() {
+              let _ = image::load_from_memory(&[]);
+          }
+
+          #[allow(clippy::restriction)]
+          pub fn probe_restriction_control() {
+              let _ = image::load_from_memory(&[]);
+          }
+          PROBE
+          cd "$probe"
+          status=0
+          # 强制不上色：日志干净，`cat` 出来好读，也免得下游任何按行解析被转义干扰。
+          cargo clippy --color never > clippy.log 2>&1 || status=$?
+          cat clippy.log
+          # 只数诊断主行：`use of a disallowed method` 这句只出现在 `warning:` /
+          # `error:` 那一行；note（reason 文案）、help（#disallowed_methods）、
+          # span 代码片段都不含这句，不会把一条违规数成好几行。用固定串匹配，
+          # 不受颜色转义影响。
+          hits="$(grep -cF 'use of a disallowed method' clippy.log || true)"
+          hits="${hits:-0}"
+          # 探针自己没跑起来（依赖拉不下来、manifest 解析错、磁盘满…）与「禁令没
+          # 命中」是两码事：前者 cargo clippy 退出码非 0 且日志里一条命中都没有。
+          if [ "$status" -ne 0 ] && [ "$hits" -eq 0 ]; then
+            echo "::error::探针 crate 自己没跑起来（cargo clippy 退出码 $status），先查上面这段日志，不是禁令路径的问题"
+            exit 1
+          fi
+          if [ "$hits" -ne "$expected" ]; then
+            echo "::error::clippy.toml 的解码禁令命中 $hits 条，预期 $expected：要么某条路径写法不对（clippy 对命不中的路径不吭声）、要么加了禁令没补探针调用、要么 lint 组归属变了（style/restriction 对照对不上）"
+            exit 1
+          fi
+
   test:
     name: Linux ${{ matrix.arch }}
     runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
@@ -49,6 +390,7 @@ jobs:
   test-macos:
     name: macOS arm64
     runs-on: macos-15
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
 
@@ -70,6 +412,7 @@ jobs:
   test-windows:
     name: Windows x64
     runs-on: windows-2022
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
 

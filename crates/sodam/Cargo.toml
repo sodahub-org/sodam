@@ -11,6 +11,10 @@ repository.workspace = true
 name = "sodam"
 path = "src/main.rs"
 
+[lints]
+# 继承工作区的 clippy 约束：解码禁令（clippy.toml）要靠这行才生效。
+workspace = true
+
 [dependencies]
 sodam-core = { path = "../sodam-core" }
 anyhow.workspace = true

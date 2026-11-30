@@ -180,13 +180,19 @@ fn load_contributors_svg_in(root: &Path) -> ContributorsLoad {
     }
 }
 
-/// 门槛内的盘上图。五种不合格各记一条 Warn（reason: empty / oversize /
-/// read_error / no_mtime / not_svg，read_error 另带错误串），与抓取那条路
-/// 「失败不再是无声的 None」同一口径，排查时看得出为什么第二次启动又出网；
-/// 文件不存在不算不合格，那是首次启动的正常状态。尺寸先看元数据，超限的
-/// 文件不读进内存；恰好 4 MiB 放行，与抓取那条路「超上限一律丢」的口径
-/// 一致。元数据和读内容之间若被并发换掉，会拿新字节配旧 mtime：最坏是
-/// 年龄偏差、多拉一次，不加锁。
+/// 门槛内的盘上图。八种不合格各记一条 Warn（reason: empty / oversize /
+/// read_error / no_mtime / not_svg / svg_too_large / svg_unreadable /
+/// svg_unsupported；read_error、svg_too_large、svg_unreadable、svg_unsupported
+/// 可能另带 error 串），
+/// 与抓取那条路「失败不再是无声的 None」同一口径，排查时看得出为什么第二次
+/// 启动又出网；文件不存在不算不合格，那是首次启动的正常状态。
+///
+/// 两道门槛性质不同：**文件体积**先看元数据，超过 4 MiB 的不读进内存（恰好
+/// 4 MiB 放行，与抓取那条路「超上限一律丢」的口径一致）；**画布声明尺寸**
+/// 得把文件读进来才能判，见 [`crate::decode::svg_verdict`]。
+///
+/// 元数据和读内容之间若被并发换掉，会拿新字节配旧 mtime：最坏是年龄偏差、
+/// 多拉一次，不加锁。
 fn read_cached_svg(path: &Path) -> Option<(Vec<u8>, SystemTime)> {
     let Ok(meta) = std::fs::metadata(path) else {
         return None;
@@ -217,6 +223,34 @@ fn read_cached_svg(path: &Path) -> Option<(Vec<u8>, SystemTime)> {
     if !is_svg(&bytes) {
         contributors_disk_rejected("not_svg", None);
         return None;
+    }
+    match crate::decode::svg_verdict(&bytes, crate::decode::MAX_IMAGE_EDGE) {
+        crate::decode::SvgVerdict::Within(_) => {}
+        crate::decode::SvgVerdict::TooLarge => {
+            // 判定它不能用了就顺手删掉，否则每次都读满再拒、回回出网重拉。
+            // 删失败不算致命（下次还会再试），但要留档：不然只剩「拒收」一条日志，
+            // 看不出文件为什么一直清不掉。
+            let error = std::fs::remove_file(path).err().map(|err| err.to_string());
+            contributors_disk_rejected("svg_too_large", error.as_deref());
+            return None;
+        }
+        crate::decode::SvgVerdict::NotSvg => {
+            // `is_svg` 已经过了，所以这里不是「不是矢量图」，而是**尺寸读不出来**
+            // （开标签落在 64 KiB 窗口之外）。这份图对我们没用：留着的话每次
+            // 启动都要读满 4 MiB 再拒、再出网重拉。记一个单独的原因，别跟
+            // 「不是 SVG」混在一起。
+            let error = std::fs::remove_file(path).err().map(|err| err.to_string());
+            contributors_disk_rejected("svg_unreadable", error.as_deref());
+            return None;
+        }
+        crate::decode::SvgVerdict::Unsupported => {
+            // 声明里有我们处理不了的东西（参数实体、实体超上限）：同样不能交给
+            // 渲染器，也不该一直留在盘上。成因既不是「超尺寸」也不是「不是 SVG」，
+            // 单独记一个原因，别把排查方向带偏。
+            let error = std::fs::remove_file(path).err().map(|err| err.to_string());
+            contributors_disk_rejected("svg_unsupported", error.as_deref());
+            return None;
+        }
     }
     Some((bytes, modified))
 }
@@ -324,13 +358,28 @@ fn read_capped(reader: impl Read) -> Option<Vec<u8>> {
     Some(bytes)
 }
 
+/// 拉取失败各记一条 Warn，形状一样：内容类型 + 读到的字节数。
+fn log_fetch_rejected(event: &str, content_type: &str, bytes: usize) {
+    let read_bytes = bytes.to_string();
+    log_event(
+        LogLevel::Warn,
+        LogTopic::App,
+        event,
+        &[
+            ("content_type", content_type),
+            ("read_bytes", read_bytes.as_str()),
+        ],
+    );
+}
+
 /// 下载 contrib.rocks 动态生成的 SVG；返回原始矢量字节。
 ///
 /// 三段超时各自生效（#336）：DNS [`DNS_TIMEOUT`]（解析自己兜，见
 /// `DeadlineResolver`）、TCP 建连 [`CONNECT_TIMEOUT`]、整体
 /// [`TOTAL_TIMEOUT`]；读不单独设，响应体跟着整体截止时间走。
-/// 四种失败各记一条 Warn：请求失败、读出错、超限、拿到的东西不是 SVG
-/// （服务端给错误页、提前断流最常见的坏法），退避节奏下不会刷屏。
+/// 七种失败各记一条 Warn：请求失败、读出错、超限、拿到的东西不是 SVG
+/// （服务端给错误页、提前断流最常见的坏法）、声明尺寸超限、尺寸读不出、
+/// 声明里有无法处理的 DTD/实体，退避节奏下不会刷屏。
 pub fn fetch_contributors_svg() -> Option<Vec<u8>> {
     let agent = ureq::AgentBuilder::new()
         .resolver(DeadlineResolver)
@@ -359,17 +408,27 @@ pub fn fetch_contributors_svg() -> Option<Vec<u8>> {
         .to_owned();
     let bytes = read_capped(response.into_reader())?;
     if !is_svg(&bytes) {
-        let read_bytes = bytes.len().to_string();
-        log_event(
-            LogLevel::Warn,
-            LogTopic::App,
-            "contributors_body_rejected",
-            &[
-                ("content_type", content_type.as_str()),
-                ("read_bytes", read_bytes.as_str()),
-            ],
-        );
+        log_fetch_rejected("contributors_body_rejected", &content_type, bytes.len());
         return None;
+    }
+    // 尺寸超限的图不落盘也不显示：渲染成本按声明画布算，不值得为它赌内存。
+    // 「压根不是能用的矢量图」与「尺寸超限」分开记，别把排查方向带偏。
+    match crate::decode::svg_verdict(&bytes, crate::decode::MAX_IMAGE_EDGE) {
+        crate::decode::SvgVerdict::Within(_) => {}
+        crate::decode::SvgVerdict::TooLarge => {
+            log_fetch_rejected("contributors_svg_too_large", &content_type, bytes.len());
+            return None;
+        }
+        crate::decode::SvgVerdict::NotSvg => {
+            // 同上：`is_svg` 已经过了，这是尺寸读不出来，不是「不是矢量图」。
+            log_fetch_rejected("contributors_svg_unreadable", &content_type, bytes.len());
+            return None;
+        }
+        crate::decode::SvgVerdict::Unsupported => {
+            // 声明里有处理不了的 DTD/实体：拒收，跟尺寸、跟「不是 SVG」都分开记。
+            log_fetch_rejected("contributors_svg_unsupported", &content_type, bytes.len());
+            return None;
+        }
     }
     Some(bytes)
 }
@@ -738,6 +797,9 @@ mod tests {
     // ---- 盘上缓存（#342）----
 
     const SVG: &[u8] = b"<svg xmlns=\"http://www.w3.org/2000/svg\"><g/></svg>";
+    /// 声明画布大得离谱的 SVG：真渲染出来是几个 GB。
+    const HUGE_SVG: &[u8] =
+        b"<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"30000\" height=\"30000\"></svg>";
 
     /// 往测试根写一份图，把 mtime 拨回 `age_seconds` 之前；0 表示保持写入时刻。
     /// 返回文件路径与**从盘上读回来**的 mtime：拿自己设置的值当断言基准
@@ -765,6 +827,16 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (path, modified) = stored(dir.path(), SVG, 0);
         assert_eq!(read_cached_svg(&path).unwrap(), (SVG.to_vec(), modified));
+    }
+
+    /// 盘上那份图标了自己要一块 30000×30000 的画布：这份字节不交给渲染器，
+    /// 当没图处理（#357）。判定在读取这道门，不依赖谁记得先量尺寸。
+    #[test]
+    fn cached_svg_declaring_an_enormous_canvas_is_not_an_image() {
+        let dir = tempfile::tempdir().unwrap();
+        let (path, _) = stored(dir.path(), HUGE_SVG, 0);
+        assert!(read_cached_svg(&path).is_none());
+        assert!(!path.exists(), "拒收的那份该从缓存里清掉，否则回回读满再拒");
     }
 
     /// 根目录还不存在也能落盘：首次安装时维护轮还没来得及建目录，

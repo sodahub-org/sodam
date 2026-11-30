@@ -179,6 +179,19 @@ impl PlaybackEngine {
         Self::with_output(saved_volume, open_output, probe_default_output_id)
     }
 
+    /// 不接真实音频设备：开设备与探测设备都直接失败，不碰硬件与 COM。
+    ///
+    /// Windows 上 cpal 的 COM 初始化/析构在进程退出时撞车，会把整个测试进程
+    /// 带走（STATUS_ACCESS_VIOLATION）。sodam-core 的音频单测早就走这条缝，
+    /// 应用层的测试也要用同一个。
+    pub fn with_no_device(saved_volume: f32) -> Self {
+        Self::with_output(
+            saved_volume,
+            |_| Err(rodio::DeviceSinkError::NoDevice),
+            || None,
+        )
+    }
+
     // 单测注入故障输出与设备探测，不触碰硬件/COM；正式运行始终使用上面的真实实现。
     fn with_output(
         saved_volume: f32,
@@ -1613,8 +1626,7 @@ mod tests {
     #[test]
     fn engine_starts_without_audio_device_and_reports_state() {
         // 确定性模拟没有音频设备：不依赖 runner 恰好未安装声卡。
-        let engine =
-            PlaybackEngine::with_output(1.0, |_| Err(rodio::DeviceSinkError::NoDevice), || None);
+        let engine = PlaybackEngine::with_no_device(1.0);
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
         while engine.snapshot().error.is_empty() && std::time::Instant::now() < deadline {
             std::thread::sleep(std::time::Duration::from_millis(10));

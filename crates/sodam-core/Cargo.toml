@@ -7,6 +7,10 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 
+[lints]
+# 继承工作区的 clippy 约束：解码禁令（clippy.toml）要靠这行才生效。
+workspace = true
+
 [dependencies]
 libresoda.workspace = true
 serde.workspace = true

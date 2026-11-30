@@ -18,6 +18,7 @@ crates/sodam-core/src/   领域层：配置 / 会话 / 队列 / 音乐库 / 播�
   config.rs              配置读写 + 环境变量补全
   contributors.rs        贡献者墙：纯状态机、盘上缓存与三段超时拉取
   cover.rs               封面缩略图 / 原图状态（纯状态机，不碰磁盘）
+  decode.rs              远端字节的解码闸门：宽高 4096 / 输出缓冲预算（尽力而为）256 MiB / SVG 尺寸上限
   session.rs             配置 → libresoda Soda（Cookie、签名器、音质）
   library.rs             推荐、听歌模式、搜索、歌单、收藏、艺人/专辑数据
   models.rs              TrackItem / PlaylistItem / ArtistItem / AlbumItem / SceneItem

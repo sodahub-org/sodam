@@ -17,9 +17,6 @@ const COVER_ORIGINAL_MAX_EDGE: u32 = 1280;
 /// 落盘编码质量：不透明的封面统一 JPEG，85 在清晰度与体积之间取平衡。
 /// 体积随画面复杂度与源图分辨率浮动，不写死数字。带透明的图落 PNG（见 shrink_cover）。
 const COVER_JPEG_QUALITY: u8 = 85;
-/// 下载字节解码的边长上限：超限当解码失败，走占位图重试。
-/// 单张最坏解码内存：8 位 RGBA 约 64 MiB，16 位图翻倍到约 128 MiB。
-const MAX_DECODE_EDGE: u32 = 4096;
 
 /// 缓存文件能不能用：是个普通文件，而且不是 0 字节（0 字节多半是上次写坏的）。
 fn cover_file_usable(path: &std::path::Path) -> bool {
@@ -38,14 +35,9 @@ fn shrink_cover(bytes: &[u8], edge: u32) -> Option<Vec<u8>> {
     use image::codecs::jpeg::JpegEncoder;
     use image::ImageEncoder;
 
-    // 解码带上限：CDN 字节不可全信，下载体积拦不住解压后的内存；
-    // 边长超限一律当解码失败，走占位图重试。
-    let mut limits = image::Limits::default();
-    limits.max_image_width = Some(MAX_DECODE_EDGE);
-    limits.max_image_height = Some(MAX_DECODE_EDGE);
-    let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes));
-    reader.limits(limits);
-    let decoded = reader.with_guessed_format().ok()?.decode().ok()?;
+    // 解码走 [`crate::decode`] 的闸门：CDN 字节不可全信，下载体积拦不住解压后的
+    // 内存；宽高与单次分配超限一律当解码失败，走占位图重试。
+    let decoded = crate::decode::image_bytes(bytes).ok()?;
     let (width, height) = (decoded.width(), decoded.height());
     // 等比缩到长边 ≤ edge；比目标小的图原样保留，不放大。
     let (w, h) = if width <= edge && height <= edge {
@@ -678,6 +670,72 @@ fn is_truncated_download(declared: i64, written: u64) -> bool {
     declared > 0 && written < declared as u64
 }
 
+/// 单曲音频的绝对体积上限：500 MiB（无损整曲通常 20–60 MB）。
+///
+/// 这道闸只能事后判：字节是 libresoda 的 `download_resumable` 拷进暂存的，
+/// 它没有写入上限参数，拦不住「传输时把盘写满」，只能拦住超大文件进缓存。
+const MAX_AUDIO_BYTES: u64 = 500 * 1024 * 1024;
+
+/// 盘上这份字节是不是大得离谱。
+///
+/// 只看盘上实际字节：服务端声明的 `size` 不可信（本仓实测有声明偏小的，
+/// 也有声明偏大的），盘上字节是硬的。声明值只进日志。
+fn exceeds_audio_cap(written: u64) -> bool {
+    written > MAX_AUDIO_BYTES
+}
+
+/// 这次传输的结果。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TransferVerdict {
+    /// 完整可播，继续往下走。
+    Ok,
+    /// 盘上字节超过上限：这份字节不进缓存，整族删。
+    TooLarge,
+    /// 没传完：可重试，暂存留着续传。
+    Incomplete,
+}
+
+/// 判定这次传输的结果。
+///
+/// **顺序是刻意的**：先看盘上实际字节（硬证据），再看服务端声明的 `size`
+/// （不可信，只用来判断截断）。
+///
+/// - 盘上已经超过上限 → 太大：整族删掉，不留超大的续传起点。
+/// - 盘上没超、但比声明少 → 没传完。可重试，暂存留着续传。
+///
+/// 顺序反过来的话，盘上那份超大字节会被当成「没传完」留着续传，下次播放再判
+/// 一次，超大文件就一直躺在盘上。
+fn judge_transfer(written: u64, declared: i64) -> TransferVerdict {
+    if exceeds_audio_cap(written) {
+        TransferVerdict::TooLarge
+    } else if written == 0 || is_truncated_download(declared, written) {
+        TransferVerdict::Incomplete
+    } else {
+        TransferVerdict::Ok
+    }
+}
+
+/// 体积越线时交出去的结论。点播与升级两条路只是动作与措辞不同，数字同源。
+///
+/// `detail` 是给日志/详情看的原文，界面文案由 `stage` 与 `action` 组；所以这里
+/// 写人话（上限 500 MiB），不把服务端声明的字节数摆给用户看——那个值不可信。
+fn oversized_audio(
+    what: &str,
+    written: u64,
+    action: crate::failure::RecoveryAction,
+) -> crate::failure::PlaybackFailure {
+    use crate::failure::{PlaybackFailure, Retryability, Stage};
+    PlaybackFailure::new(
+        Stage::Transfer,
+        Retryability::Never,
+        action,
+        format!(
+            "{what}超过上限（盘上 {written} 字节，上限 {} MiB）",
+            MAX_AUDIO_BYTES / (1024 * 1024)
+        ),
+    )
+}
+
 /// 续传发生时把传输事实记进日志（resumed_from / transferred / total_len）：
 /// 「transferred 是否明显小于 total_len」由看日志的人判断——有值就说明这次
 /// 是接在上次那段字节后面补的。点播与升级两条路共用（#243）。
@@ -1205,25 +1263,32 @@ impl Session {
         // 同一次取流，不会出现「整曲文件 + 试听标记」的错配（libresoda#55）。
         let info = report.stream_info;
 
-        // 完整性校验：只拒绝「比服务端声明更少」的截断下载。可续传路径已保证
-        //「盘上累计 = 这次 Content-Range 总长」，静默 EOF 在库内就会被拦下；
-        // 这道闸只剩兜底作用。允许实际字节数更多：个别曲目的 play_info size
-        // 元数据会滞后于真实资产（实测存在声明 10,569,897 / 实际 10,660,358 的
-        // 完整可播文件），等值校验会误杀。此时暂存对已被交付作废，删的是
-        // 交付出来的成品，不是续传数据。
         let written = std::fs::metadata(&part).map(|meta| meta.len()).unwrap_or(0);
-        if written == 0 || is_truncated_download(info.size, written) {
-            let _ = std::fs::remove_file(&part);
-            // 截断就是「传输没跑完」，属于典型的可重试；报成 Unpack 会把人引向磁盘问题。
-            return Err(PlaybackFailure::new(
-                Stage::Transfer,
-                Retryability::Transient,
-                RecoveryAction::Nothing,
-                format!(
-                    "音频体传输不完整（至少需要 {} 字节，实际 {written} 字节）",
-                    info.size
-                ),
-            ));
+        match judge_transfer(written, info.size) {
+            // 盘上实际体积超上限：这份字节不进缓存，整族删（不留超大的续传起点）。
+            // 结论按「这首取不到」处理：同一首再下一遍还是这么大，跳过比反复重试有用。
+            TransferVerdict::TooLarge => {
+                crate::cache::discard_staged_family(&part);
+                return Err(oversized_audio(
+                    "音频体积",
+                    written,
+                    RecoveryAction::PickAnother,
+                ));
+            }
+            // 没传完：典型的可重试；报成 Unpack 会把人引向磁盘问题。
+            TransferVerdict::Incomplete => {
+                let _ = std::fs::remove_file(&part);
+                return Err(PlaybackFailure::new(
+                    Stage::Transfer,
+                    Retryability::Transient,
+                    RecoveryAction::Nothing,
+                    format!(
+                        "音频体传输不完整（至少需要 {} 字节，实际 {written} 字节）",
+                        info.size
+                    ),
+                ));
+            }
+            TransferVerdict::Ok => {}
         }
 
         let quality = describe_quality(&info);
@@ -1406,20 +1471,40 @@ impl Session {
         let info = report.stream_info;
 
         let written = std::fs::metadata(&part).map(|meta| meta.len()).unwrap_or(0);
-        if written == 0 || is_truncated_download(info.size, written) {
-            let _ = std::fs::remove_file(&part);
-            if current.preview {
-                record_preview_upgrade_attempt(&quality_path, &path, current.quality_rank);
+        match judge_transfer(written, info.size) {
+            // 体积上限：与点播同一条上限，升级拿回来的东西太大同样不进缓存。
+            // 整族暂存一起删，不留超大的续传起点。
+            //
+            // 结论用 `Nothing` 而不是「按曲目不可播」：这份流太大，但本地那份旧缓存
+            // 还能播，按曲目判会让整首歌被当成不可播。升级失败只进日志
+            // （`cache_upgrade_failed`），不走播放失败那套文案。
+            TransferVerdict::TooLarge => {
+                crate::cache::discard_staged_family(&part);
+                if current.preview {
+                    record_preview_upgrade_attempt(&quality_path, &path, current.quality_rank);
+                }
+                return Err(oversized_audio(
+                    "升级音频体积",
+                    written,
+                    RecoveryAction::Nothing,
+                ));
             }
-            return Err(PlaybackFailure::new(
-                Stage::Transfer,
-                Retryability::Transient,
-                RecoveryAction::Nothing,
-                format!(
-                    "升级音频体传输不完整（至少需要 {} 字节，实际 {written} 字节）",
-                    info.size
-                ),
-            ));
+            TransferVerdict::Incomplete => {
+                let _ = std::fs::remove_file(&part);
+                if current.preview {
+                    record_preview_upgrade_attempt(&quality_path, &path, current.quality_rank);
+                }
+                return Err(PlaybackFailure::new(
+                    Stage::Transfer,
+                    Retryability::Transient,
+                    RecoveryAction::Nothing,
+                    format!(
+                        "升级音频体传输不完整（至少需要 {} 字节，实际 {written} 字节）",
+                        info.size
+                    ),
+                ));
+            }
+            TransferVerdict::Ok => {}
         }
 
         // 核心安全护栏：试听流绝不允许覆盖已有非试听整曲缓存（即便试听流档位分数更高）
@@ -1514,6 +1599,9 @@ impl Session {
     }
 
     /// 获取歌词，并保留原始增强 LRC 中的逐字时间轴。
+    ///
+    /// 裁断在 [`crate::models::parse_lrc`] 里做（收到就裁，不等渲染）。这里只补
+    /// 一条 Warn：原文本身超规模时留个痕，翻日志能看出「为什么歌词少了」。
     pub fn lyrics(
         &self,
         track: &crate::models::TrackItem,
@@ -1525,7 +1613,30 @@ impl Session {
         };
         let response = libresoda::soda::track::fetch_web_track_v2(&self.pumpkin, track_id)
             .map_err(|err| anyhow::anyhow!("获取歌词失败: {err}"))?;
-        Ok(crate::models::parse_lrc(&response.lyric.content))
+        let raw = &response.lyric.content;
+        let lines = crate::models::parse_lrc(raw);
+        // 记的是**原文**的规模：行数里可能混着解析不了的行，所以不保证一定被裁过；
+        // 但「这份歌词大得离谱」这件事本身值得留痕。
+        let raw_lines = raw.lines().count();
+        if raw.len() > crate::models::LYRICS_MAX_BYTES
+            || raw_lines > crate::models::LYRICS_MAX_LINES
+        {
+            use crate::log_outlet::{log_event, LogLevel, LogTopic};
+            let bytes = raw.len().to_string();
+            let raw_line_count = raw_lines.to_string();
+            let kept_lines = lines.len().to_string();
+            log_event(
+                LogLevel::Warn,
+                LogTopic::App,
+                "lyrics_oversized",
+                &[
+                    ("bytes", bytes.as_str()),
+                    ("raw_lines", raw_line_count.as_str()),
+                    ("kept_lines", kept_lines.as_str()),
+                ],
+            );
+        }
+        Ok(lines)
     }
 
     pub fn soda(&self) -> &Soda {
@@ -1691,6 +1802,9 @@ fn is_expired_qr_session(err: &libresoda::error::SodaError) -> bool {
 
 #[cfg(test)]
 mod tests {
+    // 测试里读回的是自己刚编出来的字节，不走远端解码闸门。
+    #![allow(clippy::disallowed_methods)]
+
     use super::*;
     use crate::config::Settings;
 
@@ -1800,7 +1914,7 @@ mod tests {
 
     /// 边界内的合法大封面必须能解码成功——防止以后调小边长或加回
     /// 别的上限，把这类图重新挡成永久占位图。
-    /// 源图边长写死 4096，故意不跟 `MAX_DECODE_EDGE` 走：常量调小后
+    /// 源图边长写死 4096，故意不跟 `MAX_IMAGE_EDGE` 走：常量调小后
     /// 这条测试必须红，才算盯住了。
     #[test]
     fn shrink_cover_accepts_large_covers_within_limit() {
@@ -1828,7 +1942,7 @@ mod tests {
     /// （一条 1px 的行），编出来只有几 KB，跑得快。
     #[test]
     fn shrink_cover_rejects_images_over_decode_limit() {
-        let mut img = image::RgbImage::new(MAX_DECODE_EDGE + 1, 1);
+        let mut img = image::RgbImage::new(crate::decode::MAX_IMAGE_EDGE + 1, 1);
         img.put_pixel(0, 0, image::Rgb([1, 2, 3]));
         let mut bytes = std::io::Cursor::new(Vec::new());
         img.write_to(&mut bytes, image::ImageFormat::Png)
@@ -2072,6 +2186,48 @@ mod tests {
         assert!(!is_truncated_download(10_569_897, 10_660_358));
         // 截断：实际少于声明
         assert!(is_truncated_download(10_569_897, 10_569_896));
+    }
+
+    /// 体积上限只看盘上实际字节：服务端声明的 `size` 不可信，盘上字节才是硬的。
+    ///
+    /// 判定发生在传输之后（字节由 libresoda 拷进暂存），所以它挡的是
+    /// 「超大文件进缓存」，不是传输本身占的那点盘。
+    #[test]
+    fn audio_cap_rejects_oversize_on_disk() {
+        assert!(
+            !exceeds_audio_cap(10_660_358),
+            "正常整曲（十几 MB）必须放行"
+        );
+        assert!(
+            exceeds_audio_cap(MAX_AUDIO_BYTES + 1),
+            "盘上超上限就要拒：声明值再小也不认"
+        );
+        assert!(!exceeds_audio_cap(MAX_AUDIO_BYTES), "正好到线放行");
+        assert_eq!(
+            MAX_AUDIO_BYTES,
+            500 * 1024 * 1024,
+            "上限是 500 MiB，改动要有意识地改这条断言"
+        );
+    }
+
+    /// 两个关键组合各守一条：这段判定改过几轮，顺序再弄反就是
+    /// 「能续传的被永久拉黑」或者「超大字节烂在盘上七天」。
+    #[test]
+    fn transfer_verdict_separates_too_large_from_incomplete() {
+        // 盘上已 600 MiB、服务端又声明 700 MiB：先判大小，不被「没传完」带走。
+        assert_eq!(
+            judge_transfer(600 * 1024 * 1024, 700 * 1024 * 1024),
+            TransferVerdict::TooLarge
+        );
+        // 盘上 100 MB、声明 600 MB：没传完，可重试，暂存留着续传。
+        assert_eq!(
+            judge_transfer(100 * 1024 * 1024, 600 * 1024 * 1024),
+            TransferVerdict::Incomplete
+        );
+        // 完整可播（声明值比实际小也不该误杀）。
+        assert_eq!(judge_transfer(10_660_358, 10_569_897), TransferVerdict::Ok);
+        // 一个字节都没有：没传完。
+        assert_eq!(judge_transfer(0, 100), TransferVerdict::Incomplete);
     }
 
     /// 只有完整流、目标存在、权益已确认且实际低于目标时才写负结果。

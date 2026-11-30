@@ -10,6 +10,12 @@ license = "AGPL-3.0-or-later"
 repository = "https://github.com/sodahub-org/sodam"
 authors = ["sodahub-org"]
 
+[workspace.lints.clippy]
+# 远端字节只能走 sodam-core 的 decode 统一入口（尺寸与分配上限都在那里），
+# 禁止项在 clippy.toml。crate 要受这条约束，得在自己的 Cargo.toml 里写
+# `[lints] workspace = true`——少了那行，这道禁令对它不生效。
+disallowed_methods = "deny"
+
 [workspace.dependencies]
 # sodahub-org/gpui：fork 自 sonorahq/gpui（Zed gpui 新代码库），
 # sonora 的丝滑滚动（Glide + Scroller + 自绘滚动条）就建立在它之上。

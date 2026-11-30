@@ -1087,7 +1087,7 @@ impl Root {
                         let next_start = root
                             .lyrics
                             .iter()
-                            .map(|line| line.start_seconds)
+                            .map(|line| line.start_seconds())
                             .filter(|start| *start > snapshot.position_seconds)
                             .fold(f64::INFINITY, f64::min);
                         let next_start = next_start.is_finite().then_some(next_start);
@@ -1218,7 +1218,7 @@ impl Root {
         let active = self
             .lyrics
             .iter()
-            .rposition(|line| position_seconds >= line.start_seconds)
+            .rposition(|line| position_seconds >= line.start_seconds())
             .or(Some(0));
         self.lyrics_active = active;
         // 用户在手动浏览时不抢滚动位置：只有自动跟随才动。
@@ -7385,7 +7385,7 @@ mod playback_budget_tests {
 fn line_undergoing_reveal(line: &LyricLine, position: f64) -> bool {
     // 下界同样重要：第一句开始前 `lyrics_active` 会回退到 0，
     // 只判上界会让**前奏阶段**也按 60fps 重绘，而画面完全不变。
-    line.has_word_timeline && position >= line.start_seconds && position < line.end_seconds
+    line.has_word_timeline && position >= line.start_seconds() && position < line.end_seconds()
 }
 
 /// 没有走字动画时，下一拍该睡多久。
@@ -7605,17 +7605,17 @@ mod tests {
     }
 
     fn line(start: f64, end: f64, has_word_timeline: bool) -> LyricLine {
-        LyricLine {
-            start_seconds: start,
-            end_seconds: end,
-            text: "测试".to_string(),
-            words: vec![LyricWord {
+        LyricLine::new(
+            start,
+            end,
+            "测试".to_string(),
+            vec![LyricWord {
                 start_seconds: start,
                 end_seconds: end,
                 text: "测试".to_string(),
             }],
             has_word_timeline,
-        }
+        )
     }
 
     /// 只有"有逐字轴且还没走到行尾"才算需要 60fps。
@@ -7891,8 +7891,10 @@ mod queue_switch_callback_tests {
 
     fn open_root(cx: &mut TestAppContext) -> gpui::Entity<Root> {
         write_sandbox_config();
-        let root = cx.new(Root::new);
-        // Root::new 会按窗口外观把全局主题写掉（生产行为），而 theme.rs 的测试
+        // 不接真实音频设备：Windows 上 cpal 的 COM 初始化/析构撞车会让整个测试
+        // 进程崩掉（STATUS_ACCESS_VIOLATION）。生产构造走 `Root::new`。
+        let root = cx.new(Root::new_without_audio);
+        // 构造根视图会按窗口外观把全局主题写掉（生产行为），而 theme.rs 的测试
         // 读的就是这个全局——构造完立刻恢复进程默认值，别让并行的 theme 用例
         // 撞上被改掉的全局。
         theme::set_theme(ThemeKind::Dark);
