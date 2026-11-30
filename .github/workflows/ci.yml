@@ -55,10 +55,11 @@ jobs:
           }
 
 
-          # 匹配整个 allow(...) 的属性列表，再在里面找目标 lint：这样
-          # `allow(dead_code, clippy::disallowed_methods)`、跨行写法都能认，
-          # 不是只认 lint 紧跟在 allow( 后面那一种拼写。
-          ALLOW = re.compile(r"\ballow\(([^)]*)\)")
+          # 匹配整个 allow(...) / expect(...) 的属性列表，再在里面找目标 lint：这样
+          # `allow(dead_code, clippy::disallowed_methods)`、跨行写法都能认，不是只认
+          # lint 紧跟在 allow( 后面那一种拼写。`expect` 同样能豁免这条 lint，得一起查；
+          # 负向环视排除 `x.expect(..)` 这类方法调用（前面是 `.` 或标识符）。
+          ALLOW = re.compile(r"(?<![.\w])(?:allow|expect)\(([^)]*)\)")
           RAW_START = re.compile(r"[bc]?r(#*)\"")
 
 
@@ -191,11 +192,11 @@ jobs:
                   line_index = joined.count("\n", 0, match.start())
                   found.append(line_index + 1)
                   if depths[line_index] == 0:
-                      # 深度 0 的 allow 只有一种安全形态：挂在具体 item 上的 `#[...]`。
-                      # 只要这一行 allow 前面出现过 crate 级内层属性开头 `#![`
-                      # （含 `#![allow]`、`#![cfg_attr(.., allow(..))]`），就是 crate 级放行。
-                      line_start = joined.rfind("\n", 0, match.start()) + 1
-                      if "#![" in joined[line_start:match.start()]:
+                      # 深度 0 的豁免只有一种安全形态：挂在具体 item 上的 `#[...]`。
+                      # 从 allow/expect 往前找最近的 `#`，紧跟 `!` 就是 crate 级内层属性——
+                      # `#![allow]`、`#![cfg_attr(.., allow(..))]`，单行多行都算。
+                      hash_index = joined.rfind("#", 0, match.start())
+                      if hash_index != -1 and joined[hash_index + 1:hash_index + 2] == "!":
                           print(f"::error::{name}:{line_index + 1} 是 crate 级放行，会把整个 crate 的禁令关掉")
                           sys.exit(1)
               if found:
