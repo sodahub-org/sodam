@@ -4,8 +4,11 @@
 # 路径按**公开可达的写法**写（`image::images` 是私有模块，按定义位置写一条都
 # 命中不了）。ci.yml 的「解码禁令自检」job 会故意犯四条、证明拦得住。
 #
-# 例外有三类，在调用点写了 `#[allow(clippy::disallowed_methods)]`：仓库自带的
-# 图标、测试里读回自己刚编出来的字节，以及 decode 模块自己的两个入口。
+# 例外只有四个文件里的调用点，在那里写了 `#[allow(clippy::disallowed_methods)]`：
+# crates/sodam-core/src/decode.rs（模块自己的解码入口）、
+# crates/sodam-core/src/session.rs（测试里读回自己编的字节）、
+# crates/sodam/src/main.rs 与 crates/sodam/src/tray.rs（仓库自带的图标）。
+# ci.yml 的「解码禁令自检」job 会核对这个名单。
 disallowed-methods = [
     { path = "image::load_from_memory", reason = "改用 sodam_core::decode::image_bytes（带尺寸与分配上限）" },
     { path = "image::load_from_memory_with_format", reason = "改用 sodam_core::decode::image_bytes_with_format（带尺寸与分配上限）" },

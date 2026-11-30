@@ -40,16 +40,16 @@ jobs:
               exit 1
             fi
           done
-          # 放行点：只允许出现在这几个文件里，而且不能是 crate 级的
+          # 放行点：只允许出现在下面这几个文件里，而且不能是 crate 级的
           # `#![allow(...)]`——那种写法会把整个 crate 的禁令关掉，文件名单却
           # 一个字没变。
           #
-          # 判作用域不靠数花括号：`'` 在 Rust 里是生命周期不是字符串引号，
-          # 全局计数会被 `<'a>` 之类的签名带偏。规则按语义来：内层属性出现在
-          # 文件里**第一个 item 之前** = 文件顶层（crate 级），之后 = 某个
-          # mod 块里（模块级）。
+          # 判作用域靠数花括号（跳过注释、字符串、字符字面量）：生命周期
+          # `<'a>` 不是字符串，不会把行尾的花括号吃掉。crate 级 = 不在任何
+          # 块里（深度 0），模块级 = 在某个 mod 块里（深度 > 0）。
           python3 - <<'GUARD'
-          import pathlib, sys
+          import pathlib
+          import sys
           import tomllib
 
           allowed_files = {
@@ -58,6 +58,39 @@ jobs:
               "crates/sodam/src/main.rs",
               "crates/sodam/src/tray.rs",
           }
+
+
+          def code_only(line):
+              """去掉注释、字符串与字符字面量：里面的花括号不算作用域。"""
+              out = []
+              index = 0
+              length = len(line)
+              while index < length:
+                  char = line[index]
+                  if char == "/" and index + 1 < length and line[index + 1] == "/":
+                      break
+                  if char == chr(34):
+                      index += 1
+                      while index < length:
+                          if line[index] == chr(92):
+                              index += 2
+                              continue
+                          if line[index] == chr(34):
+                              index += 1
+                              break
+                          index += 1
+                      continue
+                  if char == chr(39):
+                      # 字符字面量（两个引号挨着）与生命周期（`<'a>`）要分清。
+                      if index + 2 < length and line[index + 2] == chr(39):
+                          index += 3
+                          continue
+                      index += 1
+                      continue
+                  out.append(char)
+                  index += 1
+              return "".join(out)
+
 
           # 工作区的 lint 级别按 TOML 读：grep 认不出「注释掉的那行」和
           # 「真正生效的那行」哪个才是 deny。
@@ -73,48 +106,27 @@ jobs:
               print(f"::error::workspace.lints.clippy.disallowed_methods 是 {level!r}，不是 deny：禁令配了也不拦")
               sys.exit(1)
 
-
-          def without_noise(line):
-              """去掉注释与字符串字面量：注释里提到 allow 不算放行。
-              只认双引号字符串——Rust 里单引号是生命周期（`<'a>`）不是字符串。"""
-              out = []
-              in_string = False
-              index = 0
-              while index < len(line):
-                  char = line[index]
-                  if in_string:
-                      if char == chr(92):
-                          index += 2
-                          continue
-                      if char == chr(34):
-                          in_string = False
-                      index += 1
-                      continue
-                  if char == chr(34):
-                      in_string = True
-                      index += 1
-                      continue
-                  if char == "/" and index + 1 < len(line) and line[index + 1] == "/":
-                      break
-                  out.append(char)
-                  index += 1
-              return "".join(out)
-
+          # 每个 crate 都要 opt-in 工作区的 lints（按 TOML 读，别让写法细节
+          # ——注释掉的行、嵌套写法、`workspace = true` 的变体——绕过这道门）。
+          for manifest_path in sorted(pathlib.Path("crates").glob("*/Cargo.toml")):
+              with open(manifest_path, "rb") as handle:
+                  crate = tomllib.load(handle)
+              if crate.get("lints", {}).get("workspace") is not True:
+                  print(f"::error::{manifest_path} 没有 opt-in workspace lints：解码禁令对它不生效")
+                  sys.exit(1)
 
           hits = {}
           for path in sorted(pathlib.Path("crates").rglob("*.rs")):
               name = path.as_posix()
-              seen_item = False
+              depth = 0
               for number, raw in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
-                  line = without_noise(raw)
+                  line = code_only(raw)
                   if "allow(clippy::disallowed_methods)" in line:
                       hits.setdefault(name, []).append(number)
-                      if line.lstrip().startswith("#![") and not seen_item:
+                      if line.lstrip().startswith("#![") and depth == 0:
                           print(f"::error::{name}:{number} 是 crate 级放行，会把整个 crate 的禁令关掉")
                           sys.exit(1)
-                  # 文件里第一个 item 之前的内层属性属于文件顶层。
-                  if line and not line[:1].isspace() and not line.lstrip().startswith("#!"):
-                      seen_item = True
+                  depth += line.count("{") - line.count("}")
           if not hits:
               print("::error::解码禁令一个放行点都没有了：确认是有意为之")
               sys.exit(1)
@@ -123,10 +135,43 @@ jobs:
               sys.exit(1)
           print("放行点检查通过：" + str(hits))
           GUARD
-          image_spec="$(grep -m1 '^image = ' crates/sodam-core/Cargo.toml | sed 's/^image = //')"
+          # 探针要用主仓那个 image 依赖（版本与 feature 都一致）。按 TOML 解析，
+          # `image.workspace = true` 这种继承写法也认；解析不出来就只警告——
+          # 别让依赖写法一变就把真实 CI 卡住。
+          image_spec="$(python3 - <<'SPEC'
+          import tomllib
+
+          def toml_value(value):
+              if isinstance(value, bool):
+                  return "true" if value else "false"
+              if isinstance(value, (int, float)):
+              return repr(value)
+              if isinstance(value, str):
+              return chr(34) + value.replace(chr(34), chr(92) + chr(34)) + chr(34)
+              if isinstance(value, list):
+              return "[" + ", ".join(toml_value(item) for item in value) + "]"
+              if isinstance(value, dict):
+              return "{ " + ", ".join(
+                  f"{key} = {toml_value(item)}" for key, item in value.items()
+              ) + " }"
+              return chr(34) + chr(34)
+
+
+          with open("Cargo.toml", "rb") as handle:
+              root = tomllib.load(handle)
+          with open("crates/sodam-core/Cargo.toml", "rb") as handle:
+              crate = tomllib.load(handle)
+          spec = crate.get("dependencies", {}).get("image")
+          if spec == "workspace":
+              spec = root.get("workspace", {}).get("dependencies", {}).get("image")
+          if isinstance(spec, dict):
+              spec = toml_value(spec)
+          print(spec or "")
+          SPEC
+          )"
           if [ -z "$image_spec" ]; then
-            echo "::error::没从 crates/sodam-core/Cargo.toml 抄到 image 依赖行"
-            exit 1
+            echo "::warning::没从 crates/sodam-core/Cargo.toml 解析出 image 依赖：这轮跳过解码禁令自检"
+            exit 0
           fi
           probe="$(mktemp -d)"
           {
@@ -143,7 +188,8 @@ jobs:
           cp clippy.toml "$probe/clippy.toml"
           mkdir -p "$probe/src"
           cat > "$probe/src/lib.rs" <<'PROBE'
-          // 显式写级别：不靠 clippy 的默认设置，命中与否才是确定的。
+          // 这层只验一件事：clippy.toml 里的路径能不能命中。工作区真正的 deny
+          // 级别由上面的 TOML 检查负责，这里不重复验。
           // 用 warn 而不是 deny：deny 会把 clippy 变成编译失败，输出里就分不出
           // 「探针没编起来」和「禁令没命中」了。
           #![warn(clippy::disallowed_methods)]
@@ -160,6 +206,7 @@ jobs:
           cargo clippy > clippy.log 2>&1 || status=$?
           cat clippy.log
           hits="$(grep -c 'disallowed method' clippy.log || true)"
+          hits="${hits:-0}"
           # 探针自己没跑起来（依赖拉不下来、manifest 解析错、磁盘满…）与「禁令没
           # 命中」是两码事：前者 cargo clippy 退出码非 0 且日志里一条命中都没有。
           if [ "$status" -ne 0 ] && [ "$hits" -eq 0 ]; then

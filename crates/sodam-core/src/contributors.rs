@@ -180,9 +180,9 @@ fn load_contributors_svg_in(root: &Path) -> ContributorsLoad {
     }
 }
 
-/// 门槛内的盘上图。六种不合格各记一条 Warn（reason: empty / oversize /
-/// read_error / no_mtime / not_svg / svg_too_large；read_error 与 svg_too_large
-/// 可能另带 error 串），
+/// 门槛内的盘上图。七种不合格各记一条 Warn（reason: empty / oversize /
+/// read_error / no_mtime / not_svg / svg_too_large / svg_unreadable；
+/// read_error、svg_too_large、svg_unreadable 可能另带 error 串），
 /// 与抓取那条路「失败不再是无声的 None」同一口径，排查时看得出为什么第二次
 /// 启动又出网；文件不存在不算不合格，那是首次启动的正常状态。
 ///
@@ -234,7 +234,12 @@ fn read_cached_svg(path: &Path) -> Option<(Vec<u8>, SystemTime)> {
             return None;
         }
         crate::decode::SvgVerdict::NotSvg => {
-            contributors_disk_rejected("not_svg", None);
+            // `is_svg` 已经过了，所以这里不是「不是矢量图」，而是**尺寸读不出来**
+            // （开标签落在 64 KiB 窗口之外）。这份图对我们没用：留着的话每次
+            // 启动都要读满 4 MiB 再拒、再出网重拉。记一个单独的原因，别跟
+            // 「不是 SVG」混在一起。
+            let error = std::fs::remove_file(path).err().map(|err| err.to_string());
+            contributors_disk_rejected("svg_unreadable", error.as_deref());
             return None;
         }
     }
@@ -405,7 +410,8 @@ pub fn fetch_contributors_svg() -> Option<Vec<u8>> {
             return None;
         }
         crate::decode::SvgVerdict::NotSvg => {
-            log_fetch_rejected("contributors_body_rejected", &content_type, bytes.len());
+            // 同上：`is_svg` 已经过了，这是尺寸读不出来，不是「不是矢量图」。
+            log_fetch_rejected("contributors_svg_unreadable", &content_type, bytes.len());
             return None;
         }
     }

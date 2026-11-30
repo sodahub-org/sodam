@@ -205,6 +205,10 @@ fn probe_svg(bytes: &[u8]) -> SvgProbe {
 
 /// 找到 `<svg ...>` 开标签的内容（不含首尾）。
 ///
+/// 没声明尺寸、或声明的是相对单位（`1em`）又没给 `viewBox` → 读不出尺寸，
+/// 这种按「交给渲染器按容器算」放行：渲染器把 `1em` 解析成 12px，画布很小。
+/// 明说了自己很大（绝对长度超上限）才拦。
+///
 /// 只认**第一个真正的元素**：注释、XML 声明、DOCTYPE 都先跳过去。直接搜
 /// `<svg` 会在注释里停下——`<!-- <svg width="24"> -->` 里的假标签会让人
 /// 读到一个漂亮的 24×24，真那张 30000×30000 的画布照旧送进渲染器。
@@ -525,7 +529,8 @@ fn internal_entities(text: &str) -> Vec<(String, String)> {
     let mut entities = Vec::new();
     let mut rest = text;
     while let Some(index) = rest.find("<!ENTITY") {
-        let tail = &rest[index + "<!ENTITY".len()..];
+        // `<!ENTITY` 后面有空白：先跳过它再读名字。
+        let tail = rest[index + "<!ENTITY".len()..].trim_start();
         let Some(name_end) = tail.find(char::is_whitespace) else {
             break;
         };
@@ -848,9 +853,10 @@ mod tests {
     /// `viewBox` 的数字表允许相邻：`0 0 30000+30000` 是四个数。
     #[test]
     fn adjacent_signed_numbers_in_a_view_box_are_read_separately() {
-        let svg = br#"<svg viewBox="0 0 30000+30000" width="32" height="32"></svg>"#;
+        // 不声明 width/height：这题考的就是 viewBox 本身。
+        let svg = br#"<svg viewBox="0 0 30000+30000"></svg>"#;
         assert!(!svg_within_limit(svg, MAX_IMAGE_EDGE));
-        let svg = br#"<svg viewBox="0 0 32+32" width="32" height="32"></svg>"#;
+        let svg = br#"<svg viewBox="0 0 32+32"></svg>"#;
         assert!(svg_within_limit(svg, MAX_IMAGE_EDGE));
     }
 

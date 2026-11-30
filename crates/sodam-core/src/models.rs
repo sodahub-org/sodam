@@ -1043,9 +1043,12 @@ mod tests {
 
     /// 时间轴的每段结束时刻必须单调不减：`chars_revealed` 判的是「位置 >= 结束」，
     /// 结束时刻一回退，亮光就会先停住、再跳回更早的区间（看着像倒着走一段）。
+    ///
+    /// 用例要带**空档**：词与词之间的空档靠左右邻字均分，那条路才可能让结束
+    /// 时刻回退；两个词首尾相接的输入本来就单调，测不出东西。
     #[test]
     fn char_timeline_ends_are_monotonic() {
-        let line = &parse_lrc("[0,2000]<0,1000,0>你<1000,1000,0>好")[0];
+        let line = &parse_lrc("[0,2000]<0,1000,0>你 <1000,1000,0>好")[0];
         let timeline = line.char_timeline();
         assert!(
             timeline.windows(2).all(|pair| pair[0].1 <= pair[1].1),
@@ -1103,7 +1106,7 @@ mod tests {
         let lines = parse_lrc(&raw);
         assert_eq!(lines[0].words.len(), LYRICS_MAX_WORDS);
         assert!(
-            (lines[0].end_seconds - 501.0).abs() < 1e-6,
+            (lines[0].end_seconds() - 501.0).abs() < 1e-6,
             "行尾要按全部 501 个标签算，实际 {}",
             lines[0].end_seconds
         );
