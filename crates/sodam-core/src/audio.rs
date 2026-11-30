@@ -1476,9 +1476,8 @@ mod tests {
 
     #[test]
     fn stop_and_forget_clears_snapshot_when_worker_already_exited() {
-        // 回归：音频线程已退出时 send 失败（走 set_error / record_error，
-        // 只写 error 那几项、不碰 track_id），同步那遍清空就是唯一会生效的
-        // 清。UI 线程那截被删的话，没有音频线程兜底，这里立刻红。
+        // 回归：音频线程已退出时发送失败，同步那遍清空就是唯一会生效的清；
+        // 清完再写回「请重启应用」，两者都不能少。
         let (tx, rx) = channel();
         drop(rx);
         let engine = PlaybackEngine {
