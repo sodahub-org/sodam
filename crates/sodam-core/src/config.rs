@@ -2936,6 +2936,10 @@ mod tests {
         settings.signer_token = effective_token.clone();
         settings.signer_env_selected = true;
         settings.signer_env_url = effective_url.clone();
+        // 前置条件自己盯住：env 接管确实发生过，后面那两个 false 才只能由删除
+        // 这条路换来。
+        assert!(settings.signer_env_selected, "env 接管前置条件");
+        assert!(!settings.signer_env_url.is_empty(), "绑定地址前置条件");
         let index = settings
             .signers
             .iter()
