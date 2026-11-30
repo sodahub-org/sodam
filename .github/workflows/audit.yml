@@ -102,11 +102,29 @@ jobs:
           except Exception as error:  # 工具升级或报告结构变化时只提醒，别把门禁弄红
               skip(f"读配置或解析报告失败，跳过检查：{error}")
 
-          stale = [advisory for advisory in ignored if advisory not in found]
+          # 忽略名单里既有裸 id，也有 { id = "...", package = "..." } 的表写法：
+          # 统一取出 id 再比。缺 id 的条目单独提醒并跳过，别拿 None 去比。
+          ignored_ids = set()
+          skipped_invalid = 0
+          for entry in ignored:
+              if isinstance(entry, dict):
+                  advisory_id = entry.get("id")
+                  if not advisory_id:
+                      skipped_invalid += 1
+                      print("::warning title=Invalid audit ignore::忽略条目缺 id 字段，检查 .cargo/audit.toml")
+                      continue
+                  ignored_ids.add(advisory_id)
+              else:
+                  ignored_ids.add(entry)
+
+          stale = [advisory for advisory in ignored_ids if advisory not in found]
           if stale:
               for advisory in stale:
                   print(f"::warning title=Unused audit ignore::{escape(advisory)} 不再命中 Cargo.lock，删掉 .cargo/audit.toml 里的条目")
-              step_summary(f"⚠️ 失效忽略检查：{len(stale)} 条忽略项不再命中，删掉对应条目")
+              extra = f"，另有 {skipped_invalid} 条缺 id 已跳过" if skipped_invalid else ""
+              step_summary(f"⚠️ 失效忽略检查：{len(stale)} 条忽略项不再命中，删掉对应条目{extra}")
+          elif skipped_invalid:
+              step_summary(f"⚠️ 失效忽略检查：{len(ignored_ids)} 条仍命中，{skipped_invalid} 条缺 id 已跳过")
           else:
-              step_summary(f"✅ 失效忽略检查：{len(ignored)} 条忽略项仍命中")
+              step_summary(f"✅ 失效忽略检查：{len(ignored_ids)} 条忽略项仍命中")
           PY

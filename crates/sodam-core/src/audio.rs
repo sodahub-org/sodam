@@ -20,12 +20,14 @@ use crate::models::TrackItem;
 use crate::session::CachedTrack;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-/// 引擎能给出的用户说法只有这两种：它们描述「用户现在能做什么」，不复述驱动/解码器原文。
-///
-/// 技术原文一律进 `log_engine_failure`。文案不许承诺引擎没在做的事——「正在重新获取」
-/// 就不实：本地文件失效之后没有任何自动重取，要用户按下播放才会重新取流。
+// 错误文案约定：描述「用户现在能做什么」，不复述驱动/解码器原文；
+// 技术原文一律进日志。文案不许承诺引擎没在做的事——「正在重新获取」就不实：
+// 本地文件失效之后没有任何自动重取，要用户按下播放才会重新取流。
 const TRACK_FILE_UNREADABLE: &str = "这首歌的文件读不出来，请重新播放。";
 const AUDIO_DEVICE_UNAVAILABLE: &str = "音频设备不可用，请重新播放。";
+/// 音频线程已退出时的兜底文案。改它要同时改 `crates/sodam/src/ui/i18n.rs` 的
+/// `english_text` 和 `engine_error`，两处都没测试守着；结尾不带句号。
+const AUDIO_THREAD_GONE: &str = "音频线程已退出，请重启应用";
 
 /// 播放器状态快照（UI 每帧读这个，加锁时间极短）。
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -62,6 +64,13 @@ pub struct PlaybackSnapshot {
     pub(crate) seek_pending: bool,
     /// 最近处理完的装载请求（成功/失败都会更新），UI 不再只用 track_id 判断完成。
     pub load_seq: u64,
+    /// 「忘掉曲目」落地的序号：音频线程处理 `Stop { forget: true }` 时 +1，
+    /// 音频线程已退出（发送失败）时由 `stop_and_forget` 当场推进。
+    /// 上报器见到它到位才恢复收曲，证明排在 Stop 之前的装载都已处理完。
+    pub(crate) forget_seq: u64,
+    /// 已发起的「忘掉曲目」请求数：`stop_and_forget` 每调一次 +1，
+    /// 作为上报器闸门的目标序号。
+    pub(crate) forget_requested: u64,
 }
 
 impl PlaybackSnapshot {
@@ -136,7 +145,10 @@ enum Command {
     Toggle,
     Play,
     Pause,
-    Stop,
+    /// 停止播放；`forget` 为 true 时连快照里的曲目身份一起清掉。
+    Stop {
+        forget: bool,
+    },
     SetVolume(f32),
     /// 跳转到指定秒数
     Seek {
@@ -240,7 +252,7 @@ impl PlaybackEngine {
 
     fn send(&self, command: Command) {
         if let Err(err) = self.tx.send(command) {
-            let message = "音频线程已退出，请重启应用".to_string();
+            let message = AUDIO_THREAD_GONE.to_string();
             if let Command::Load {
                 track, sequence, ..
             } = err.0
@@ -265,7 +277,38 @@ impl PlaybackEngine {
     }
 
     pub fn stop(&self) {
-        self.send(Command::Stop);
+        self.send(Command::Stop { forget: false });
+    }
+
+    /// 停止播放，并把曲目身份和错误文案从快照里清掉（`stop` 只停音频，这些还留着）。
+    ///
+    /// 先发 Stop 再同步清快照：Stop 排在已有装载之后，音频线程处理完它才算
+    /// 真正忘掉；同步清让发命令到处理之间心跳也读不到旧曲目。
+    ///
+    /// 返回这次忘掉的请求序号。音频线程处理 Stop 时把 `forget_seq` 推到它；
+    /// 音频线程已退出（发送失败）则当场推进。上报器拿它当闸门，见到序号
+    /// 到位才恢复收曲。用请求数发号：连续两次 reset 时，即使第一个 Stop
+    /// 还没落地，第二个也会拿到更大的目标，不会被提前开闸。
+    pub fn stop_and_forget(&self) -> u64 {
+        let target = self
+            .snapshot
+            .lock()
+            .map(|mut snap| {
+                snap.forget_requested = snap.forget_requested.wrapping_add(1);
+                snap.forget_requested
+            })
+            .unwrap_or(1);
+        let sent = self.tx.send(Command::Stop { forget: true }).is_ok();
+        if let Ok(mut snap) = self.snapshot.lock() {
+            clear_playback_state(&mut snap);
+            if !sent {
+                // 没有音频线程会来处理 Stop：忘掉在同步清里就算落地，
+                // 顺手把「音频线程已退出」写给界面（上面那遍清会连错误一起清掉）。
+                record_error(&mut snap, AUDIO_THREAD_GONE.to_string());
+                snap.forget_seq = target;
+            }
+        }
+        target
     }
 
     pub fn set_volume(&self, volume: f32) {
@@ -333,6 +376,33 @@ fn initial_volume(saved: f32, override_value: Option<&str>) -> f32 {
         .filter(|value| value.is_finite())
         .unwrap_or(if saved.is_finite() { saved } else { 1.0 })
         .clamp(0.0, 1.0)
+}
+
+/// 清掉曲目身份和时长；播放进度由 `stop_playback_state` 归零。
+fn forget_current_track(snap: &mut PlaybackSnapshot) {
+    snap.track_id.clear();
+    snap.title.clear();
+    snap.quality.clear();
+    snap.quality_rank = None;
+    snap.preview = false;
+    snap.duration_seconds = 0.0;
+}
+
+/// 停止时的播放态归零（曲目身份保留——普通 `stop` 后界面还要显示这首歌）。
+fn stop_playback_state(snap: &mut PlaybackSnapshot) {
+    snap.playing = false;
+    snap.finished = false;
+    snap.seek_pending = false;
+    snap.position_seconds = 0.0;
+}
+
+/// 停止播放态、清掉曲目身份/时长和错误文案（进度由 `stop_playback_state` 归零）。
+///
+/// UI 线程（`stop_and_forget`）和音频线程（`Stop { forget: true }`）共用的同一份。
+fn clear_playback_state(snap: &mut PlaybackSnapshot) {
+    stop_playback_state(snap);
+    forget_current_track(snap);
+    snap.error.clear();
 }
 
 fn load_failed(
@@ -729,17 +799,21 @@ fn audio_thread(
                     sync_progress(&state, current);
                 }
             }
-            Command::Stop => {
+            Command::Stop { forget } => {
                 if let Some(current) = player.take() {
                     current.stop();
                 }
                 _current_lease = None;
                 current_path = None;
                 if let Ok(mut snap) = state.lock() {
-                    snap.playing = false;
-                    snap.finished = false;
-                    snap.seek_pending = false;
-                    snap.position_seconds = 0.0;
+                    if forget {
+                        // 连曲目身份一起清：排在 Stop 之前的 Load 可能刚把旧曲目
+                        // 写回快照，这里在音频线程同一把锁里统一收掉。
+                        clear_playback_state(&mut snap);
+                        snap.forget_seq = snap.forget_seq.wrapping_add(1);
+                    } else {
+                        stop_playback_state(&mut snap);
+                    }
                 }
             }
             Command::Seek { seconds, track_id } => {
@@ -1151,6 +1225,20 @@ mod tests {
         assert_eq!(initial_volume(3.0, None), 1.0);
     }
 
+    /// 测试里到处要用的那份装载描述：档位未知、非试听、按路径拿租约。
+    fn cached_track(path: &std::path::Path) -> CachedTrack {
+        CachedTrack {
+            path: path.to_path_buf(),
+            quality: "test".into(),
+            preview: false,
+            quality_rank: None,
+            checked_rank: None,
+            unknown_probe: None,
+            preview_retry_blocked: false,
+            lease: crate::cache::CacheLease::acquire(path),
+        }
+    }
+
     #[test]
     fn audio_thread_acknowledges_failed_loads_and_accepts_retries() {
         let dir = tempfile::tempdir().unwrap();
@@ -1186,19 +1274,6 @@ mod tests {
         }
         // 启动一次、两次装载各重试一次，失败没有把设备恢复永久锁死。
         assert_eq!(opens.load(Ordering::SeqCst), 3);
-    }
-
-    fn cached_track(path: &std::path::Path) -> CachedTrack {
-        CachedTrack {
-            path: path.to_path_buf(),
-            quality: "test".into(),
-            preview: false,
-            quality_rank: None,
-            checked_rank: None,
-            unknown_probe: None,
-            preview_retry_blocked: false,
-            lease: crate::cache::CacheLease::acquire(path),
-        }
     }
 
     /// 一段能真正解码的 16-bit PCM 单声道 WAV。
@@ -1354,6 +1429,149 @@ mod tests {
         assert!(!snap.playing && !snap.finished);
         assert!(!snap.error.is_empty());
         assert_eq!(snap.error_seq, 1);
+    }
+
+    #[test]
+    fn stop_and_forget_clears_the_snapshot_immediately() {
+        // 命令是异步的：这里没有音频线程消费，`stop_and_forget` 返回时快照
+        // 必须已经被同步清空。`_rx` 要活到测试结束；写成 `_` 会立刻丢掉接收端，
+        // send 失败走 `record_error`，playing/finished 的断言就测不出同步清。
+        let (tx, _rx) = channel();
+        let engine = PlaybackEngine {
+            tx,
+            snapshot: Arc::new(Mutex::new(PlaybackSnapshot {
+                track_id: "old-account".into(),
+                title: "旧账号的歌".into(),
+                playing: true,
+                position_seconds: 12.0,
+                duration_seconds: 180.0,
+                quality: "无损".into(),
+                quality_rank: Some(3),
+                preview: true,
+                finished: true,
+                seek_pending: true,
+                error: "旧账号的错误".into(),
+                ..Default::default()
+            })),
+            next_load: AtomicU64::new(1),
+        };
+        // 不等任何人：返回的这一刻快照就必须已经是空的。种进去的每个字段
+        // 都带非默认值，清空的每一行被删这里都会红。
+        engine.stop_and_forget();
+        let soon = engine.snapshot();
+        assert!(
+            soon.track_id.is_empty(),
+            "发命令之前就要清掉曲目身份，音频线程收不到命令也算数"
+        );
+        assert!(soon.title.is_empty(), "标题跟曲目身份一起清");
+        assert!(soon.quality.is_empty(), "档位文案跟曲目身份一起清");
+        assert_eq!(soon.quality_rank, None, "档位分数跟曲目身份一起清");
+        assert!(!soon.preview, "试听标记跟曲目身份一起清");
+        assert_eq!(soon.duration_seconds, 0.0, "时长跟曲目身份一起清");
+        assert!(!soon.playing, "在播状态同步归零");
+        assert!(!soon.finished, "完成标记同步归零");
+        assert!(!soon.seek_pending, "跳转中标记同步归零");
+        assert_eq!(soon.position_seconds, 0.0, "进度同步归零");
+        assert!(soon.error.is_empty(), "旧账号的错误文案跟曲目身份一起清");
+    }
+
+    #[test]
+    fn stop_and_forget_clears_snapshot_when_worker_already_exited() {
+        // 回归：音频线程已退出时发送失败，同步那遍清空就是唯一会生效的清；
+        // 清完再写回「请重启应用」，两者都不能少。
+        let (tx, rx) = channel();
+        drop(rx);
+        let engine = PlaybackEngine {
+            tx,
+            snapshot: Arc::new(Mutex::new(PlaybackSnapshot {
+                track_id: "old-account".into(),
+                ..Default::default()
+            })),
+            next_load: AtomicU64::new(1),
+        };
+        engine.stop_and_forget();
+        let snap = engine.snapshot();
+        assert!(
+            snap.track_id.is_empty(),
+            "send 失败时同步那遍也要把曲目身份清掉"
+        );
+        assert_eq!(
+            snap.forget_seq, 1,
+            "没有音频线程推进序号，忘掉要当场算落地，闸门才不会被永久卡住"
+        );
+        // send 失败会走 set_error 记一条错误文案：既有兜底行为，这里只确认它还活着。
+        assert!(!snap.error.is_empty());
+    }
+
+    #[test]
+    fn stop_and_forget_requests_advance_before_previous_stop_lands() {
+        // 连续两次 reset（登出后马上登录）：第一个 Stop 还没落地，第二次也
+        // 必须拿到更大的目标，否则第二个闸门会被第一个 Stop 提前打开。
+        let (tx, _rx) = channel();
+        let engine = PlaybackEngine {
+            tx,
+            snapshot: Arc::new(Mutex::new(PlaybackSnapshot {
+                track_id: "old-account".into(),
+                ..Default::default()
+            })),
+            next_load: AtomicU64::new(1),
+        };
+        let first = engine.stop_and_forget();
+        let second = engine.stop_and_forget();
+        assert_eq!(first, 1);
+        assert_eq!(second, 2, "第二个目标不能和未落地的第一个相同");
+        let snap = engine.snapshot();
+        assert_eq!(snap.forget_seq, 0, "没有音频线程，序号还没落地");
+        assert_eq!(snap.forget_requested, 2);
+    }
+
+    #[test]
+    fn stop_and_forget_beats_a_queued_load() {
+        // 回归：换号瞬间恰有一条已进队、未处理的 Load。忘掉的动作必须排在
+        // 它之后（音频线程同一把锁里清），否则旧曲目会被写回快照、按新账号
+        // 重新起报。
+        let engine =
+            PlaybackEngine::with_output(1.0, |_| Err(rodio::DeviceSinkError::NoDevice), || None);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("queued.m4a");
+        std::fs::write(&path, b"queued").unwrap();
+        let cached = cached_track(&path);
+        engine.load(
+            TrackItem {
+                id: "old-account".into(),
+                ..Default::default()
+            },
+            cached,
+        );
+        // Load 还在队列里就发忘掉：命令队列 FIFO，忘掉会排在 Load 之后处理。
+        engine.stop_and_forget();
+        // 等终态：Load 已处理（load_seq 前进）、快照为空、Stop 已落地
+        // （forget_seq 前进）。次序由命令队列 FIFO 保证，这里按住最终结果。
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            let snap = engine.snapshot();
+            if (snap.load_seq >= 1
+                && snap.forget_seq >= 1
+                && snap.track_id.is_empty()
+                && !snap.playing)
+                || std::time::Instant::now() > deadline
+            {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let snap = engine.snapshot();
+        assert!(snap.load_seq >= 1, "排队的 Load 要先于断言被处理");
+        assert!(
+            snap.forget_seq >= 1,
+            "Stop 没落地（或等待超时），忘掉序号应当已经推进"
+        );
+        assert!(
+            snap.track_id.is_empty(),
+            "排队的旧装载不能在忘掉之后写回曲目身份"
+        );
+        assert!(snap.title.is_empty());
+        assert!(!snap.playing && !snap.finished);
     }
 
     #[test]
