@@ -3398,9 +3398,8 @@ mod tests {
         assert_ne!(same.signer_url, "https://env.example/sign");
     }
 
-    /// 删掉正在生效、且与 `QISHUI_SIGNER_URL` 同址的服务后必须撤销 env 资格，
-    /// 否则重启时 `apply_signer_env` 又把已删地址当外部终点激活回来
-    /// （PR #348 五轮 L436）。
+    /// 删掉正在生效、又跟环境变量同址的服务后，要把环境变量资格一起撤掉；
+    /// 不撤的话重启时 `apply_signer_env` 会把这个已删地址重新激活。
     #[test]
     fn deleting_effective_signer_clears_env_eligibility() {
         let _lock = crate::env_test_lock();
