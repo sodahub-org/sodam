@@ -171,7 +171,10 @@ fn probe_svg(bytes: &[u8]) -> SvgProbe {
     };
 
     // 文档自己声明的内部实体先收起来：渲染器会展开它们，闸门也得展开。
-    let entities = internal_entities(&text);
+    // 声明多到超过上限时当可疑拒绝，别让认不出的引用被当成「没声明尺寸」放行。
+    let Some(entities) = internal_entities(&text) else {
+        return SvgProbe::NotSvg;
+    };
     let attrs = parse_attrs(tag);
     let width_length =
         attr(&attrs, "width").map_or(Length::Unknown, |value| parse_length(value, &entities));
@@ -541,7 +544,10 @@ const MAX_ENTITY_COUNT: usize = 32;
 ///   里提到的旧尺寸」被当真、把小图误拒；
 /// * 一处畸形（名字后没空白、引号没闭合）只跳过这一处，别把后面所有合法声明
 ///   一并丢掉——渲染器未必跟这里一样容错，丢一条就等于放行一个大值。
-fn internal_entities(text: &str) -> Vec<(String, String)> {
+///
+/// 声明多到超过 [`MAX_ENTITY_COUNT`] 时返回 `None`：再收下去就要担心名额被诱饵
+/// 挤占、真声明收不进来，此时按可疑拒绝，比「读不出 → 放行」安全。
+fn internal_entities(text: &str) -> Option<Vec<(String, String)>> {
     const KEYWORD: &str = "<!ENTITY";
     let mut entities = Vec::new();
     let mut rest = text;
@@ -556,25 +562,31 @@ fn internal_entities(text: &str) -> Vec<(String, String)> {
                 }
             }
         }
-        // 只跳过这一次 `<!ENTITY`，后面的合法声明照收；读成功后也从关键字之后
-        // 继续找（不是从值之后），避免畸形值时反复命中同一条里层的 `<!ENTITY`。
         let after = &rest[index + KEYWORD.len()..];
-        if let Some((name, value)) = parse_entity(after) {
-            entities.push((name, value));
-            if entities.len() >= MAX_ENTITY_COUNT {
-                break;
+        match parse_entity(after) {
+            Some((name, value, consumed)) => {
+                if entities.len() >= MAX_ENTITY_COUNT {
+                    return None;
+                }
+                entities.push((name, value));
+                // 跳到值的右引号之后：值里写着的 `<!ENTITY ...>` 只是文本，不算声明，
+                // 否则诱饵能挤占名额。
+                rest = &after[consumed..];
             }
+            // 畸形：只跳过这次 `<!ENTITY`，后面合法声明照收。
+            None => rest = after,
         }
-        rest = after;
     }
-    entities
+    Some(entities)
 }
 
 /// 读一条 `<!ENTITY` 之后的 `name "value"`；读不下去返回 `None`。
-fn parse_entity(text: &str) -> Option<(String, String)> {
-    let tail = text.trim_start();
-    let name_end = tail.find(char::is_whitespace)?;
-    let name = tail[..name_end].trim();
+/// 成功时一并返回从 `text` 起点算起读过的字节数（到值的右引号为止）。
+fn parse_entity(text: &str) -> Option<(String, String, usize)> {
+    let trimmed = text.trim_start();
+    let leading = text.len() - trimmed.len();
+    let name_end = trimmed.find(char::is_whitespace)?;
+    let name = trimmed[..name_end].trim();
     // 名字里混进引号 / 尖括号说明这处是畸形写法（比如 `n"30000"` 没空格），
     // 不能当合法声明收下。
     if name.is_empty()
@@ -584,14 +596,16 @@ fn parse_entity(text: &str) -> Option<(String, String)> {
     {
         return None;
     }
-    let after_name = &tail[name_end..];
+    let after_name = &trimmed[name_end..];
     let quote_start = after_name.find(['"', '\''])?;
     let quote = after_name.as_bytes()[quote_start];
     let value_start = quote_start + 1;
     let value_end = after_name[value_start..].find(quote as char)?;
+    let consumed = leading + name_end + value_start + value_end + 1;
     Some((
         name.to_string(),
         after_name[value_start..value_start + value_end].to_string(),
+        consumed,
     ))
 }
 
@@ -908,6 +922,30 @@ mod tests {
 <!DOCTYPE svg [<!ENTITY n"x"><!ENTITY n "30000">]>
 <svg xmlns="http://www.w3.org/2000/svg" width="&n;" height="&n;"></svg>"#;
         assert!(!svg_within_limit(svg, MAX_IMAGE_EDGE));
+    }
+
+    /// 值里写着的 `<!ENTITY ...>` 只是文本，不算独立声明，也不能挤占名额：
+    /// 诱饵 `n '1'` 若被当真，`&n;` 会被解析成 1 而放行，真声明 30000 反而没用。
+    #[test]
+    fn an_entity_inside_a_value_is_not_a_separate_declaration() {
+        let svg = br#"<?xml version="1.0"?>
+<!DOCTYPE svg [<!ENTITY a "<!ENTITY n '1'>"><!ENTITY n "30000">]>
+<svg xmlns="http://www.w3.org/2000/svg" width="&n;" height="&n;"></svg>"#;
+        assert!(!svg_within_limit(svg, MAX_IMAGE_EDGE));
+    }
+
+    /// 声明多到超过上限：按可疑拒绝，不当成「读不出尺寸」放行。
+    #[test]
+    fn too_many_entity_declarations_are_rejected() {
+        let mut svg = String::from("<?xml version=\"1.0\"?>\n<!DOCTYPE svg [");
+        for index in 0..40 {
+            svg.push_str(&format!("<!ENTITY e{index} \"1\">"));
+        }
+        svg.push_str("<!ENTITY n \"30000\">]>\n");
+        svg.push_str(
+            "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"&n;\" height=\"&n;\"></svg>",
+        );
+        assert!(!svg_within_limit(svg.as_bytes(), MAX_IMAGE_EDGE));
     }
 
     /// `viewBox` 的数字表允许相邻：`0 0 30000+30000` 是四个数。

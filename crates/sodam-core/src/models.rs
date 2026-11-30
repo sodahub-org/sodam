@@ -603,6 +603,11 @@ fn truncate_lyrics(raw: &str) -> &str {
     while end > 0 && !raw.is_char_boundary(end) {
         end -= 1;
     }
+    // 切点紧挨着换行：`raw[..end]` 已经是完整一行的内容（换行本身不进来），
+    // 直接留着，别为了找上一个换行把这行也丢了。
+    if raw.as_bytes().get(end) == Some(&b'\n') {
+        return &raw[..end];
+    }
     // 切点落在一行中间时退回上一行尾：歌词宁可少一行，也别留半句。
     match raw[..end].rfind('\n') {
         Some(line_end) if line_end > 0 => &raw[..line_end],
@@ -1108,6 +1113,18 @@ mod tests {
         let cut = truncate_lyrics(&raw);
         assert!(cut.len() <= LYRICS_MAX_BYTES);
         assert_eq!(cut, "[00:00.00]first", "切点落在行中间时要退到上一个完整行");
+    }
+
+    /// 切点正好是换行：上一行本来就是完整的，保留它，别退回更早的换行。
+    #[test]
+    fn truncate_lyrics_keeps_a_line_ending_at_the_cutoff() {
+        let mut raw = String::from("[00:00.00]");
+        raw.push_str(&"a".repeat(LYRICS_MAX_BYTES - 10));
+        raw.push('\n');
+        raw.push_str("[00:00.01]tail");
+        let cut = truncate_lyrics(&raw);
+        assert_eq!(cut.len(), LYRICS_MAX_BYTES, "切点紧挨换行时整行都要留");
+        assert!(!cut.contains("tail"));
     }
 
     /// 没有声明行时长时，行尾由**全部**逐字标签决定：截掉第 500 个之后的词
