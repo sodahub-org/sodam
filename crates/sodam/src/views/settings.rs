@@ -2090,8 +2090,8 @@ fn signers_panel(root: &mut Root, window: &Window, cx: &mut Context<Root>) -> An
             Some(None) => root.tr("测速中…").to_string(),
             Some(Some(Ok(ms))) => root.localized("{} ms", &[ms.to_string()]),
             Some(Some(Err(reason))) => {
-                // 校验类的错是词典 key（能翻出来，也说得清为什么失败）；网络类的错
-                // 是原始消息，仍显示「失败」。
+                // 测速超时是我们自己的文案（词典 key），翻出来；网络类的错是
+                // ureq 的原始消息，仍显示「失败」。
                 if root.language.has_text(reason) {
                     root.language.localized_or_raw(reason.to_string())
                 } else {

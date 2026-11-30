@@ -1659,9 +1659,7 @@ impl Settings {
 
         // 旧配置迁移（#321）：收进列表的条目就是用户当前在用的服务，记住它的
         // 地址，重排后仍激活它（列表原本为空，收进来的这条就是唯一那条）。
-        // 盘上的列表里本来有没有激活条目（扁平迁移之前算）：迁移进来的那条不算
-        // 「盘上真有激活条目」——它被拒是另一回事（`flat_signer_url_rejected` 管
-        // 那条），混在一起会让「用户本来用哪台」这件事判错。
+        // 盘上的列表里本来有没有激活条目（扁平迁移之前算）：迁移进来的那条不算。
         let active_was_on_disk = self.active_signer < self.signers.len();
         let mut migrated_active_url: Option<String> = None;
         if self.signers.is_empty() && !self.signer_url.trim().is_empty() {
@@ -2903,10 +2901,13 @@ mod tests {
         );
     }
 
-    /// 用户在设置页自己挑了一台服务：「原来那条被丢掉」的判断就作废了——留着它
+    /// 用户删掉正在生效的那条服务后：「原来那条被丢掉」的判断就作废了——留着它
     /// 会让目的地一直算不明，用户换了服务却怎么都不生效。
+    ///
+    /// 走的是面板删除流程真正调用的那条路（`normalize_signers_after_edit` 的
+    /// removed_effective 分支），不是直接调 `clear_signer_env_selection`。
     #[test]
-    fn selecting_a_service_clears_the_dropped_marker() {
+    fn removing_the_effective_service_clears_the_dropped_marker() {
         let mut settings = Settings {
             signers: vec![
                 SignerService {
@@ -2914,18 +2915,25 @@ mod tests {
                     token: DEFAULT_SIGNER_TOKEN.into(),
                 },
                 SignerService {
-                    url: "https://a.example/sign".into(),
+                    url: "http://192.168.1.10:8899/sign".into(),
                     token: String::new(),
                 },
             ],
             active_signer: 1,
             ..Default::default()
         };
-        settings.signer_active_dropped = true;
-        settings.clear_signer_env_selection();
+        // 激活的那条地址非法：归一化把它丢掉，标记置位。
+        settings.normalize_signers();
+        assert!(settings.signer_active_dropped, "激活项被丢掉时标记要置位");
+
+        // 删掉正在生效的那条：面板删除流程走的就是这条。
+        settings.normalize_signers_after_edit(
+            ("http://192.168.1.10:8899/sign", ""),
+            Some("http://192.168.1.10:8899/sign"),
+        );
         assert!(
             !settings.signer_active_dropped,
-            "用户自己选了服务就不算「激活项被丢」"
+            "删掉生效的那条后标记要清掉"
         );
     }
 
