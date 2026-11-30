@@ -2824,18 +2824,28 @@ mod tests {
     #[test]
     fn writing_env_binding_counts_as_write_back() {
         let _lock = crate::env_test_lock();
-        let _url = RestoredEnv::remove("QISHUI_SIGNER_URL");
-        let _token = RestoredEnv::set("QISHUI_SIGNER_TOKEN", "env-token");
-
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("config.json");
-        // 盘上已经迁移好（列表齐全、地址合法），env 资格也在，只有绑定地址为空：
-        // 这次加载唯一的改动就是写出绑定地址。
+        // 盘上已经迁移好（列表齐全、地址合法），env 资格也在，只有绑定地址为空。
         let json = format!(
             r#"{{"signers":[{{"url":"{DEFAULT_SIGNER_URL}","token":"{DEFAULT_SIGNER_TOKEN}"}},{{"url":"{BUILTIN_COMMUNITY_SIGNER_URL}","token":"{BUILTIN_COMMUNITY_SIGNER_TOKEN}"}},{{"url":"https://a.example/sign","token":""}}],"active_signer":2,"signer_env_selected":true,"signer_url":"https://a.example/sign","signer_token":""}}"#
         );
         std::fs::write(&path, json).expect("write");
 
+        // 对照：没有 env 时这次加载不该有要回存的改动（迁移与列表归一化都是假）。
+        // 没有这一行，上面那个 true 就可能来自别的原因，断言守不住自己声称的范围。
+        let _url_clear = RestoredEnv::remove("QISHUI_SIGNER_URL");
+        let _token_clear = RestoredEnv::remove("QISHUI_SIGNER_TOKEN");
+        let LoadOutcome::Loaded {
+            needs_write_back, ..
+        } = Settings::try_load_from(&path)
+        else {
+            panic!("合法 JSON 应为 Loaded");
+        };
+        assert!(!needs_write_back, "没有 env 时不该有要回存的改动");
+
+        // 只给 token：这次加载唯一的改动就是写出绑定地址。
+        let _token_set = RestoredEnv::set("QISHUI_SIGNER_TOKEN", "env-token");
         let LoadOutcome::Loaded {
             settings,
             needs_write_back,
@@ -2845,6 +2855,16 @@ mod tests {
         };
         assert!(needs_write_back, "写出绑定地址要算一次回存");
         assert_eq!(settings.signer_env_url, "https://a.example/sign");
+
+        // 真回存一次：文件里应能看到绑定地址。
+        Settings::load_from(&path);
+        let text = std::fs::read_to_string(&path).expect("read back");
+        let value: serde_json::Value = serde_json::from_str(&text).expect("json");
+        assert_eq!(
+            value.get("signer_env_url").and_then(|item| item.as_str()),
+            Some("https://a.example/sign"),
+            "{text}"
+        );
     }
 
     /// 一个 env 都没设时，「目的地不明」这个标记不该被写进配置文件：它讲的是 env
