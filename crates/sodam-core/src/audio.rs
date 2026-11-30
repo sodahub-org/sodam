@@ -66,6 +66,10 @@ pub struct PlaybackSnapshot {
     /// 音频线程已退出（发送失败）时由 `stop_and_forget` 当场推进。
     /// 上报器见到它到位才恢复收曲，证明排在 Stop 之前的装载都已处理完。
     pub forget_seq: u64,
+    /// 已发起的「忘掉曲目」请求数。`stop_and_forget` 每调一次 +1 并拿它当
+    /// 目标序号；用请求数而不是落地值，连续两次 reset 在第一个 Stop 落地前
+    /// 也能拿到两个不同的目标，第二个闸门不会被第一个 Stop 提前打开。
+    pub(crate) forget_requested: u64,
 }
 
 impl PlaybackSnapshot {
@@ -285,14 +289,17 @@ impl PlaybackEngine {
     /// 先发 Stop 再同步清快照：Stop 排在已有装载之后，音频线程处理完它才算
     /// 真正忘掉；同步清让发命令到处理之间心跳也读不到旧曲目。
     ///
-    /// 返回忘掉落地后的 `forget_seq`。音频线程处理 Stop 时把计数推到它；
-    /// 音频线程已退出（发送失败）则当场推进。上报器拿它当闸门，见到计数
+    /// 返回这次忘掉的请求序号。音频线程处理 Stop 时把 `forget_seq` 推到它；
+    /// 音频线程已退出（发送失败）则当场推进。上报器拿它当闸门，见到序号
     /// 到位才恢复收曲。
     pub fn stop_and_forget(&self) -> u64 {
         let target = self
             .snapshot
             .lock()
-            .map(|snap| snap.forget_seq.wrapping_add(1))
+            .map(|mut snap| {
+                snap.forget_requested = snap.forget_requested.wrapping_add(1);
+                snap.forget_requested
+            })
             .unwrap_or(1);
         let sent = self.send(Command::Stop { forget: true });
         if let Ok(mut snap) = self.snapshot.lock() {
@@ -1494,6 +1501,28 @@ mod tests {
         );
         // send 失败会走 set_error 记一条错误文案：既有兜底行为，这里只确认它还活着。
         assert!(!snap.error.is_empty());
+    }
+
+    #[test]
+    fn stop_and_forget_requests_advance_before_previous_stop_lands() {
+        // 连续两次 reset（登出后马上登录）：第一个 Stop 还没落地，第二次也
+        // 必须拿到更大的目标，否则第二个闸门会被第一个 Stop 提前打开。
+        let (tx, _rx) = channel();
+        let engine = PlaybackEngine {
+            tx,
+            snapshot: Arc::new(Mutex::new(PlaybackSnapshot {
+                track_id: "old-account".into(),
+                ..Default::default()
+            })),
+            next_load: AtomicU64::new(1),
+        };
+        let first = engine.stop_and_forget();
+        let second = engine.stop_and_forget();
+        assert_eq!(first, 1);
+        assert_eq!(second, 2, "第二个目标不能和未落地的第一个相同");
+        let snap = engine.snapshot();
+        assert_eq!(snap.forget_seq, 0, "没有音频线程，序号还没落地");
+        assert_eq!(snap.forget_requested, 2);
     }
 
     #[test]
