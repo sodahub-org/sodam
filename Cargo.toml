@@ -27,3 +27,8 @@ ureq = { version = "2.12", default-features = false, features = ["tls", "gzip"] 
 # rev 锁的是具体提交，main 会继续往前走。b60422e 起签名器失败会按服务端给的
 # 时长重试一次，一过性的 TLS 断连与 5xx 不再直接报错。
 libresoda = { git = "https://github.com/sodahub-org/libresoda.git", rev = "b60422e" }
+
+# 0.20 的 symphonia 解码器遇到「MP4 容器 + FLAC」会在初始化 seek 时报错并 panic
+# （rodio 内部 unreachable!()）；0.22 已修好，实测可直接解码 libresoda 解密后的文件。
+# 测试另在 dev-dependencies 里叠加 wav，正式产物不带这个解码器。
+rodio = { version = "0.22", default-features = false, features = ["playback", "flac", "mp3", "mp4"] }
