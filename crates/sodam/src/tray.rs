@@ -228,8 +228,23 @@ pub mod linux {
                 }
             }
             let data = std::fs::read(path)
+                .map_err(|err| err.to_string())
+                .and_then(|bytes| match sodam_core::decode::image_bytes(&bytes) {
+                    Ok(image) => Ok(image),
+                    Err(err) => Err(format!("{err}")),
+                })
+                .map_err(|err| {
+                    // 封面读不出来只影响那一行，但不留痕的话没人知道是超限还是
+                    // 文件坏了（超限是 decode 的上限拦的，报错文案里能看出来）。
+                    sodam_core::log_outlet::log_event(
+                        sodam_core::log_outlet::LogLevel::Warn,
+                        sodam_core::log_outlet::LogTopic::App,
+                        "tray_cover_decode_failed",
+                        &[("error", err.as_str())],
+                    );
+                    err
+                })
                 .ok()
-                .and_then(|bytes| sodam_core::decode::image_bytes(&bytes).ok())
                 .map(|image| {
                     let thumbnail = image.thumbnail(COVER, COVER);
                     let mut png = Vec::new();
@@ -506,10 +521,22 @@ pub fn create_status_item(
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 fn cover_icon(path: &std::path::Path) -> Option<tray_icon::menu::Icon> {
     let bytes = std::fs::read(path).ok()?;
-    let image = sodam_core::decode::image_bytes(&bytes)
-        .ok()?
-        .thumbnail(COVER, COVER)
-        .into_rgba8();
+    let image = match sodam_core::decode::image_bytes(&bytes) {
+        Ok(image) => image,
+        Err(err) => {
+            // 读不出来只影响菜单那一项，但不留痕的话没人知道是超限还是文件坏了。
+            let detail = err.to_string();
+            sodam_core::log_outlet::log_event(
+                sodam_core::log_outlet::LogLevel::Warn,
+                sodam_core::log_outlet::LogTopic::App,
+                "tray_cover_decode_failed",
+                &[("error", detail.as_str())],
+            );
+            return None;
+        }
+    }
+    .thumbnail(COVER, COVER)
+    .into_rgba8();
     let (width, height) = image.dimensions();
     tray_icon::menu::Icon::from_rgba(image.into_raw(), width, height).ok()
 }

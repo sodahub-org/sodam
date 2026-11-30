@@ -820,6 +820,20 @@ impl ConfigPollRequest {
 impl Root {
     /// 构造根视图：加载配置、建立会话、恢复播放模式并起心跳。
     pub fn new(cx: &mut Context<Self>) -> Self {
+        Self::build(cx, PlaybackEngine::with_volume)
+    }
+
+    /// 测试用构造：不接真实音频设备。
+    ///
+    /// Windows 上 cpal 的 COM 初始化/析构在进程退出时撞车，会把整个测试进程带走
+    /// （STATUS_ACCESS_VIOLATION）。音频单测早就用 `PlaybackEngine::with_no_device`
+    /// 隔离真实设备，应用层测试走同一条路。
+    #[cfg(test)]
+    pub fn new_without_audio(cx: &mut Context<Self>) -> Self {
+        Self::build(cx, PlaybackEngine::with_no_device)
+    }
+
+    fn build(cx: &mut Context<Self>, make_engine: impl FnOnce(f32) -> PlaybackEngine) -> Self {
         let config_path = Settings::config_path();
         // 安全加载：坏文件绝不覆盖。备份可用就从备份继续、坏文件改名保留并告诉
         // 用户在哪；否则默认值启动并提示出错的大致位置。恢复编排收在领域层（#185）。
@@ -836,7 +850,7 @@ impl Root {
         // 设置页的「详细日志」要覆盖启动就生效：日志出口在 `main` 里已建好，
         // 这里补上开关状态（环境变量那一路已在出口初始化时读过，两者取并集）。
         log_outlet::set_global_detailed(settings.detailed_logs);
-        let engine = PlaybackEngine::with_volume(settings.volume);
+        let engine = make_engine(settings.volume);
         settings.volume = engine.snapshot().volume;
         // 首次运行要落盘（用户可以直接编辑 config.json 换签名服务 / 钉死设备指纹）。
         // 旧行为保存的是补过环境变量的这份设置；内容交给写队列里的回存，不在 UI 线程写。

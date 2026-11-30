@@ -669,6 +669,7 @@ fn describe_quality(info: &libresoda::soda::types::DownloadInfo) -> String {
 fn is_truncated_download(declared: i64, written: u64) -> bool {
     declared > 0 && written < declared as u64
 }
+
 /// 单曲音频的绝对体积上限：500 MiB（无损整曲通常 20–60 MB）。
 ///
 /// 这道闸只能事后判：字节是 libresoda 的 `download_resumable` 拷进暂存的，
@@ -699,9 +700,11 @@ enum TransferVerdict {
 /// **顺序是刻意的**：先看盘上实际字节（硬证据），再看服务端声明的 `size`
 /// （不可信，只用来判断截断）。
 ///
-/// - 盘上已经超过上限 → 太大。哪怕这次传输也中断了：留着它，下次播放还会
-///   从这儿续传、再判一次，超大字节就在盘上躺到清扫为止。
+/// - 盘上已经超过上限 → 太大：整族删掉，不留超大的续传起点。
 /// - 盘上没超、但比声明少 → 没传完。可重试，暂存留着续传。
+///
+/// 顺序反过来的话，盘上那份超大字节会被当成「没传完」留着续传，下次播放再判
+/// 一次，超大文件就一直躺在盘上。
 fn judge_transfer(written: u64, declared: i64) -> TransferVerdict {
     if exceeds_audio_cap(written) {
         TransferVerdict::TooLarge
@@ -713,9 +716,11 @@ fn judge_transfer(written: u64, declared: i64) -> TransferVerdict {
 }
 
 /// 体积越线时交出去的结论。点播与升级两条路只是动作与措辞不同，数字同源。
+///
+/// `detail` 是给日志/详情看的原文，界面文案由 `stage` 与 `action` 组；所以这里
+/// 写人话（上限 500 MiB），不把服务端声明的字节数摆给用户看——那个值不可信。
 fn oversized_audio(
     what: &str,
-    declared: i64,
     written: u64,
     action: crate::failure::RecoveryAction,
 ) -> crate::failure::PlaybackFailure {
@@ -724,9 +729,7 @@ fn oversized_audio(
         Stage::Transfer,
         Retryability::Never,
         action,
-        format!(
-            "{what}超过上限（服务端声明 {declared} 字节，盘上 {written} 字节，上限 {MAX_AUDIO_BYTES} 字节）"
-        ),
+        format!("{what}超过上限（盘上 {written} 字节，上限 500 MiB）"),
     )
 }
 
@@ -1249,7 +1252,6 @@ impl Session {
                 crate::cache::discard_staged_family(&part);
                 return Err(oversized_audio(
                     "音频体积",
-                    info.size,
                     written,
                     RecoveryAction::PickAnother,
                 ));
@@ -1464,7 +1466,6 @@ impl Session {
                 }
                 return Err(oversized_audio(
                     "升级音频体积",
-                    info.size,
                     written,
                     RecoveryAction::Nothing,
                 ));

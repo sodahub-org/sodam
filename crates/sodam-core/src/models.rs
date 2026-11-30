@@ -263,7 +263,7 @@ impl LyricLine {
 
     /// 逐字时间轴：每个字符一段 `(起, 止)`，长度恒等于 `text` 的字符数。
     ///
-    /// 第一次调用算出来存住，之后每次拿到的都是同一块内存。
+    /// 同一个 `LyricLine` 上只算一次，之后的调用直接返回已算好的结果。
     pub fn char_timeline(&self) -> &[(f64, f64)] {
         let timeline = self.timeline.get_or_init(|| self.build_char_timeline());
         &timeline[..]
@@ -1038,10 +1038,18 @@ mod tests {
         let first = line.char_timeline();
         let second = line.char_timeline();
         assert_eq!(first.len(), 2, "两个字符两段");
-        assert_eq!(
-            first.as_ptr(),
-            second.as_ptr(),
-            "第二次必须拿到同一块内存，不能重新算一遍"
+        assert_eq!(first.as_ptr(), second.as_ptr(), "同一个对象上不能重算一遍");
+    }
+
+    /// 时间轴的每段结束时刻必须单调不减：`chars_revealed` 判的是「位置 >= 结束」，
+    /// 结束时刻一回退，亮光就会先停住、再跳回更早的区间（看着像倒着走一段）。
+    #[test]
+    fn char_timeline_ends_are_monotonic() {
+        let line = &parse_lrc("[0,2000]<0,1000,0>你<1000,1000,0>好")[0];
+        let timeline = line.char_timeline();
+        assert!(
+            timeline.windows(2).all(|pair| pair[0].1 <= pair[1].1),
+            "结束时刻不能回退：{timeline:?}"
         );
     }
 

@@ -86,7 +86,8 @@ pub enum SvgVerdict {
 
 /// 矢量图声明的尺寸；读不出来返回 `None`。
 ///
-/// 调用方要按显示尺寸渲染时用它算缩放比例。
+/// 生产代码走 [`svg_verdict`]（它连「超限 / 不是矢量图」也一并给出）；
+/// 这个函数只给测试与「只要尺寸」的调用点用。
 pub fn svg_declared_size(bytes: &[u8]) -> Option<SvgSize> {
     match probe_svg(bytes) {
         SvgProbe::Declared(size) => Some(size),
@@ -203,11 +204,20 @@ fn find_open_tag(text: &str) -> Option<&str> {
             cursor = start + end + 1;
             continue;
         }
-        if !rest.starts_with("<svg") {
+        // 取开标签的名字（`<` 之后到空白 / `/` / `>` 之前），要等于 `svg`
+        // 或带命名空间前缀的 `前缀:svg`；`<svgfoo>` 这种不算。
+        let name_end = rest[1..].find(|character: char| {
+            character.is_whitespace() || character == '/' || character == '>'
+        });
+        let name = match name_end {
+            Some(end) => &rest[1..1 + end],
+            None => &rest[1..],
+        };
+        if !(name == "svg" || name.ends_with(":svg")) {
             // 第一个真正的元素不是 svg：这份字节不是我们要的矢量图。
             return None;
         }
-        let after = &rest["<svg".len()..];
+        let after = &rest[1 + name.len()..];
         let end = find_tag_end(after)?;
         return Some(&after[..end]);
     }
@@ -432,6 +442,9 @@ fn decode_entity(entity: &str) -> Option<char> {
 }
 
 /// `viewBox="0 0 30000 30000"` 的后两个数就是宽高。
+///
+/// 解析不出来（`viewBox="0 0 100% 100%"` 这类）或宽高为负时返回 `None`：
+/// 这一维按「读不出」处理，交给渲染器按容器算——刻意放行，不是漏判。
 fn view_box_size(value: &str) -> Option<(f64, f64)> {
     let numbers: Vec<f64> = decode_char_refs(value)
         .split(|character: char| character == ',' || character.is_whitespace())
@@ -608,6 +621,39 @@ mod tests {
         let size = svg_declared_size(svg).expect("应读出尺寸");
         assert_eq!(size.width, Some(32.0));
         assert_eq!(size.height, Some(32.0));
+    }
+
+    /// 带命名空间前缀的 SVG 也是矢量图；`<svgfoo>` 不是。
+    #[test]
+    fn a_namespaced_svg_is_still_a_vector_image() {
+        let svg =
+            br#"<ns:svg xmlns:ns="http://www.w3.org/2000/svg" width="32" height="32"></ns:svg>"#;
+        assert!(svg_within_limit(svg, MAX_IMAGE_EDGE));
+        assert!(!svg_within_limit(
+            br#"<svgfoo width="32" height="32"></svgfoo>"#,
+            MAX_IMAGE_EDGE
+        ));
+    }
+
+    /// `svg_verdict` 要把「超限」与「不是矢量图」分开：调用方给用户看的提示
+    /// 押在这条区分上（封面缓存的两条文案）。
+    #[test]
+    fn svg_verdict_separates_too_large_from_not_svg() {
+        let too_large = br#"<svg width="30000" height="30000"></svg>"#;
+        assert!(matches!(
+            svg_verdict(too_large, MAX_IMAGE_EDGE),
+            SvgVerdict::TooLarge
+        ));
+        let not_svg = b"this is not an image at all";
+        assert!(matches!(
+            svg_verdict(not_svg, MAX_IMAGE_EDGE),
+            SvgVerdict::NotSvg
+        ));
+        let within = br#"<svg width="32" height="32"></svg>"#;
+        assert!(matches!(
+            svg_verdict(within, MAX_IMAGE_EDGE),
+            SvgVerdict::Within(_)
+        ));
     }
 
     /// 属性值里带 `>` 是合法的：标签结束位置必须跳过引号里的内容，

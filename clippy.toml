@@ -1,13 +1,13 @@
-# 远端字节必须走 sodam-core 的 `decode` 闸门（那里有宽高 4096、单次分配
-# 256 MiB 的上限），不要直接调解码函数。
+# 远端字节必须走 sodam-core 的 `decode`（尺寸与分配上限都在那里），
+# 不要直接调解码函数。
 #
-# 放行只有两类，都在调用点写了 `#[allow(clippy::disallowed_methods)]`：
-# 仓库内置的图标资源，以及测试里读回自己刚编出来的字节。
+# 路径按**调用点能解析到的写法**写（`image::images` 是私有模块，按定义位置写
+# 一条都命中不了）。ci.yml 的「解码禁令自检」job 会故意犯三条、证明拦得住。
 #
-# 路径怎么写、为什么这么写、怎么证明它拦得住，见提交信息与 ci.yml 的
-# 「解码禁令自检」job。
+# 例外只有两类，在调用点写了 `#[allow(clippy::disallowed_methods)]`：
+# 仓库自带的图标，以及测试里读回自己刚编出来的字节。
 disallowed-methods = [
-    { path = "image::load_from_memory", reason = "远端字节统一走 sodam_core::decode（带上限）" },
-    { path = "image::load_from_memory_with_format", reason = "远端字节统一走 sodam_core::decode（带上限）" },
-    { path = "image::load", reason = "远端字节统一走 sodam_core::decode（带上限）" },
+    { path = "image::load_from_memory", reason = "改用 sodam_core::decode::image_bytes（带尺寸与分配上限）" },
+    { path = "image::load_from_memory_with_format", reason = "改用 sodam_core::decode::image_bytes_with_format（带尺寸与分配上限）" },
+    { path = "image::load", reason = "改用 sodam_core::decode::image_bytes（带尺寸与分配上限）" },
 ]

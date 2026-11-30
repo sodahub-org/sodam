@@ -183,10 +183,14 @@ fn load_contributors_svg_in(root: &Path) -> ContributorsLoad {
 /// 门槛内的盘上图。六种不合格各记一条 Warn（reason: empty / oversize /
 /// read_error / no_mtime / not_svg / svg_too_large，read_error 另带错误串），
 /// 与抓取那条路「失败不再是无声的 None」同一口径，排查时看得出为什么第二次
-/// 启动又出网；文件不存在不算不合格，那是首次启动的正常状态。尺寸先看元数据，
-/// 超限的文件不读进内存；恰好 4 MiB 放行，与抓取那条路「超上限一律丢」的口径
-/// 一致。元数据和读内容之间若被并发换掉，会拿新字节配旧 mtime：最坏是
-/// 年龄偏差、多拉一次，不加锁。
+/// 启动又出网；文件不存在不算不合格，那是首次启动的正常状态。
+///
+/// 两道门槛性质不同：**文件体积**先看元数据，超过 4 MiB 的不读进内存（恰好
+/// 4 MiB 放行，与抓取那条路「超上限一律丢」的口径一致）；**画布声明尺寸**
+/// 得把文件读进来才能判，见 [`crate::decode::svg_verdict`]。
+///
+/// 元数据和读内容之间若被并发换掉，会拿新字节配旧 mtime：最坏是年龄偏差、
+/// 多拉一次，不加锁。
 fn read_cached_svg(path: &Path) -> Option<(Vec<u8>, SystemTime)> {
     let Ok(meta) = std::fs::metadata(path) else {
         return None;
@@ -218,12 +222,20 @@ fn read_cached_svg(path: &Path) -> Option<(Vec<u8>, SystemTime)> {
         contributors_disk_rejected("not_svg", None);
         return None;
     }
-    if !svg_fits_render_budget(&bytes) {
-        contributors_disk_rejected("svg_too_large", None);
-        // 判定它不能用了，就别让它一直躺在缓存根里：留着的话每次进设置页都要
-        // 读满再拒一次，然后回回出网重拉，永远清不掉。
-        let _ = std::fs::remove_file(path);
-        return None;
+    match crate::decode::svg_verdict(&bytes, crate::decode::MAX_IMAGE_EDGE) {
+        crate::decode::SvgVerdict::Within(_) => {}
+        crate::decode::SvgVerdict::TooLarge => {
+            // 判定它不能用了就顺手删掉，否则每次都读满再拒、回回出网重拉。
+            // 删失败不算致命（下次还会再试），但要留档：不然只剩「拒收」一条日志，
+            // 看不出文件为什么一直清不掉。
+            let error = std::fs::remove_file(path).err().map(|err| err.to_string());
+            contributors_disk_rejected("svg_too_large", error.as_deref());
+            return None;
+        }
+        crate::decode::SvgVerdict::NotSvg => {
+            contributors_disk_rejected("not_svg", None);
+            return None;
+        }
     }
     Some((bytes, modified))
 }
@@ -249,15 +261,6 @@ fn contributors_disk_rejected(reason: &str, error: Option<&str>) {
 fn is_svg(bytes: &[u8]) -> bool {
     let body = bytes.trim_ascii();
     (body.starts_with(b"<svg") || body.starts_with(b"<?xml")) && body.ends_with(b"</svg>")
-}
-
-/// 组合图的声明尺寸在不在上限内。
-///
-/// 这张图是 gpui 直接按矢量渲染的，像素量由文档自己声明：真给一张
-/// 30000×30000 的画布，渲染时就是几个 GB 的位图。开了标签却没声明尺寸的放行
-/// （交给渲染器按容器算）；连开标签都读不出来的按可疑拒绝（#357）。
-fn svg_fits_render_budget(bytes: &[u8]) -> bool {
-    crate::decode::svg_within_limit(bytes, crate::decode::MAX_IMAGE_EDGE)
 }
 
 /// 把 [`DNS_TIMEOUT`] 兜进拉图请求：解析这段 ureq 管不了，只能包成
@@ -342,7 +345,6 @@ fn read_capped(reader: impl Read) -> Option<Vec<u8>> {
 
 /// 拉取失败各记一条 Warn，形状一样：内容类型 + 读到的字节数。
 fn log_fetch_rejected(event: &str, content_type: &str, bytes: usize) {
-    let content_type = content_type.to_owned();
     let read_bytes = bytes.to_string();
     log_event(
         LogLevel::Warn,
@@ -394,9 +396,17 @@ pub fn fetch_contributors_svg() -> Option<Vec<u8>> {
         return None;
     }
     // 尺寸超限的图不落盘也不显示：渲染成本按声明画布算，不值得为它赌内存。
-    if !svg_fits_render_budget(&bytes) {
-        log_fetch_rejected("contributors_svg_too_large", &content_type, bytes.len());
-        return None;
+    // 「压根不是能用的矢量图」与「尺寸超限」分开记，别把排查方向带偏。
+    match crate::decode::svg_verdict(&bytes, crate::decode::MAX_IMAGE_EDGE) {
+        crate::decode::SvgVerdict::Within(_) => {}
+        crate::decode::SvgVerdict::TooLarge => {
+            log_fetch_rejected("contributors_svg_too_large", &content_type, bytes.len());
+            return None;
+        }
+        crate::decode::SvgVerdict::NotSvg => {
+            log_fetch_rejected("contributors_body_rejected", &content_type, bytes.len());
+            return None;
+        }
     }
     Some(bytes)
 }
@@ -804,6 +814,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (path, _) = stored(dir.path(), HUGE_SVG, 0);
         assert!(read_cached_svg(&path).is_none());
+        assert!(!path.exists(), "拒收的那份该从缓存里清掉，否则回回读满再拒");
     }
 
     /// 根目录还不存在也能落盘：首次安装时维护轮还没来得及建目录，

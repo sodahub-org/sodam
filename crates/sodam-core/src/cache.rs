@@ -1257,18 +1257,15 @@ pub(crate) fn staged_family_bytes(target: &Path) -> u64 {
 /// **锁文件不动**（同 [`remove_idle`] 那条规矩）：删掉正被挂着的锁，后到的
 /// 下载者会在同名位置另立一把新锁，两把锁罩同一个目标，互斥就破了。锁是
 /// 0 字节，留着不花钱。
-pub(crate) fn discard_staged_family(target: &Path) -> u64 {
-    let mut freed = 0u64;
+///
+/// 账不用这里记：调用方的 `StagedAttempt` 收尾时会按整族差额记账。
+pub(crate) fn discard_staged_family(target: &Path) {
     for path in staged_family_paths(target) {
         if is_lock(&path) {
             continue;
         }
-        let size = std::fs::metadata(&path).map(|meta| meta.len()).unwrap_or(0);
-        if std::fs::remove_file(&path).is_ok() {
-            freed = freed.saturating_add(size);
-        }
+        let _ = std::fs::remove_file(&path);
     }
-    freed
 }
 
 /// 一次尝试结束（失败、取消、重试、没换成更好流）：只把暂存族这次的差额记进账。
@@ -4923,7 +4920,6 @@ mod tests {
     fn discard_staged_family_removes_every_member_but_the_lock() {
         let dir = tempfile::tempdir().unwrap();
         let target = dir.path().join("1-lossless-normal.m4a");
-        let mut written = 0;
         for name in [
             "1-lossless-normal.m4a",
             "1-lossless-normal.m4a.part",
@@ -4931,10 +4927,8 @@ mod tests {
             "1-lossless-normal.m4a.part.lock",
         ] {
             std::fs::write(dir.path().join(name), b"0123456789").unwrap();
-            written += 10;
         }
-        let freed = discard_staged_family(&target);
-        assert_eq!(freed, written - 10, "锁是 0 字节，不算删掉的量");
+        discard_staged_family(&target);
         for name in [
             "1-lossless-normal.m4a",
             "1-lossless-normal.m4a.part",

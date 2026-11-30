@@ -88,11 +88,13 @@ impl Asset for CoverLoader {
                 ) {
                     sodam_core::decode::SvgVerdict::Within(size) => size,
                     sodam_core::decode::SvgVerdict::TooLarge => {
+                        log_svg_rejected("too_large");
                         return Err(ImageCacheError::Asset(
                             "矢量图声明尺寸超过上限，已跳过渲染".into(),
                         ));
                     }
                     sodam_core::decode::SvgVerdict::NotSvg => {
+                        log_svg_rejected("not_svg");
                         return Err(ImageCacheError::Asset(
                             "不是可识别的矢量图，已跳过渲染".into(),
                         ));
@@ -111,6 +113,16 @@ impl Asset for CoverLoader {
             Ok(Arc::new(RenderImage::new(vec![Frame::new(image)])))
         }
     }
+}
+
+/// 矢量图被拒的原因留一条日志：错误只进缓存，用户那边看不见。
+fn log_svg_rejected(reason: &str) {
+    log_event(
+        LogLevel::Warn,
+        LogTopic::App,
+        "cover_cache_svg_rejected",
+        &[("reason", reason)],
+    );
 }
 
 /// 解码 + 居中裁方 + 缩到 `edge` + RGBA→BGRA（gpui 要 BGRA）。

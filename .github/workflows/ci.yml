@@ -27,22 +27,22 @@ jobs:
         with:
           components: clippy
 
-      # clippy 对「写错但解析得到」的禁令路径不吭声：路径名拼错，这道禁令就
-      # 静默变成空文，而仓库里的解码调用一个都不会被拦。这里造一个必犯的
-      # 探针，三条禁令路径各犯一次，证明它们都拦得住。
+      # 验证 clippy.toml 里的三条禁令路径能真的命中：路径写错时 clippy 不会报错，
+      # 禁令会悄悄失效。这里各写一次违规调用，命中不足 3 条就失败。
       - name: clippy.toml 的禁令必须真的拦得住
         run: |
           set -euo pipefail
-          # 探针只能证明 clippy.toml 里的路径能命中；工作区是不是真的把它
-          # deny 了，要单独看一眼——配了不 deny，禁令等于没配。
-          # 匹配前先剔掉注释行：`# disallowed_methods = "deny"` 也能被 grep 到。
+          # 工作区有没有真的把这条 lint 设成 deny：剔掉注释行再匹配，
+          # 免得匹配到被注释掉的配置。
           if ! grep -v '^[[:space:]]*#' Cargo.toml | grep -q 'disallowed_methods = "deny"'; then
             echo "::error::工作区没把 disallowed_methods 设成 deny：禁令配了也不拦"
             exit 1
           fi
-          for crate in crates/sodam/Cargo.toml crates/sodam-core/Cargo.toml; do
-            if ! grep -q 'workspace = true' "$crate"; then
-              echo "::error::$crate 没有 opt-in workspace lints：这条禁令对它不生效"
+          # 每个 crate 都要 opt-in 工作区的 lints（只查 [lints] 段：文件里
+          # `xxx.workspace = true` 的依赖声明一抓一大把）。
+          for crate in crates/*/Cargo.toml; do
+            if ! sed -n '/^\[lints\]/,/^\[/p' "$crate" | grep -q '^workspace = true'; then
+              echo "::error::$crate 没有 opt-in workspace lints：解码禁令对它不生效"
               exit 1
             fi
           done
@@ -54,7 +54,9 @@ jobs:
             echo 'edition = "2021"'
             echo ''
             echo '[dependencies]'
-            echo 'image = { version = "0.25", default-features = false, features = ["bmp"] }'
+            # 与主仓同一个 image 依赖（版本与 feature 都一致），探针验的才是主仓
+            # 真正在用的那一份。
+            printf 'image = %s\n' "$(grep -m1 '^image = ' crates/sodam/Cargo.toml | sed 's/^image = //')"
           } > "$probe/Cargo.toml"
           cp clippy.toml "$probe/clippy.toml"
           mkdir -p "$probe/src"
@@ -69,9 +71,16 @@ jobs:
           }
           PROBE
           cd "$probe"
-          output="$(cargo clippy 2>&1 || true)"
-          echo "$output"
-          hits="$(grep -c 'disallowed method' <<<"$output" || true)"
+          if ! cargo clippy > clippy.log 2>&1; then
+            # clippy 自己没跑起来（编译失败、依赖拉不下来）跟禁令有没有命中是两码事。
+            if ! grep -q 'disallowed method' clippy.log; then
+              cat clippy.log
+              echo "::error::探针 crate 的 clippy 没能跑起来，先查这里，不是禁令路径的问题"
+              exit 1
+            fi
+          fi
+          cat clippy.log
+          hits="$(grep -c 'disallowed method' clippy.log || true)"
           if [ "$hits" -lt 3 ]; then
             echo "::error::clippy.toml 的解码禁令只拦下 $hits/3 条：路径写法不对（clippy 对命不中的路径不吭声）"
             exit 1
@@ -155,9 +164,4 @@ jobs:
         run: cargo clippy --locked --all-targets -- -D warnings
 
       - name: Test
-        # Windows 上跳过 GPUI 平台用例（`app::actions::queue_switch_callback_tests`
-        # 里那 13 个 `#[gpui::test]`）：它们在 Windows runner 上初始化 GPUI 平台
-        # 上下文时会整个测试进程崩掉（STATUS_ACCESS_VIOLATION），不是断言失败，
-        # 同一份代码在 Linux / macOS 上稳定通过。串行跑也不行（照样崩）。
-        # 覆盖率由 Linux / macOS 两个平台兜着。
-        run: cargo test --locked --workspace -- --skip queue_switch_callback_tests
+        run: cargo test --locked --workspace
