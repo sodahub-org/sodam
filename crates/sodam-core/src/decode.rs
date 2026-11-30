@@ -179,6 +179,15 @@ fn probe_svg(bytes: &[u8]) -> SvgProbe {
         return SvgProbe::Unsupported;
     };
     let attrs = parse_attrs(tag);
+    // 尺寸相关的值里如果还有认不出的引用（未声明、环、太深、超总量），渲染器未必
+    // 认同这个结论——按可疑拒绝，别把「读不出尺寸」当「没声明尺寸」放行。
+    for key in ["width", "height", "viewBox"] {
+        if let Some(value) = attr(&attrs, key) {
+            if decode_refs(value, &entities).contains('&') {
+                return SvgProbe::Unsupported;
+            }
+        }
+    }
     let width_length =
         attr(&attrs, "width").map_or(Length::Unknown, |value| parse_length(value, &entities));
     let height_length =
@@ -395,11 +404,17 @@ fn read_value(text: &str) -> (&str, &str) {
     }
 }
 
+/// 按属性名取值。带命名空间前缀的（`s:width`）按**本地名**匹配：渲染器认 SVG 命名
+/// 空间里的 `width`/`height`/`viewBox`，只认不带前缀的写法会漏判、被 `s:width` 绕过去。
 fn attr<'a>(attrs: &[(&'a str, &'a str)], name: &str) -> Option<&'a str> {
     attrs
         .iter()
-        .find(|(key, _)| *key == name)
+        .find(|(key, _)| is_attr_named(key, name))
         .map(|(_, value)| *value)
+}
+
+fn is_attr_named(key: &str, name: &str) -> bool {
+    key == name || key.rsplit_once(':').is_some_and(|(_, local)| local == name)
 }
 
 /// 一个声明长度，读出来是什么量纲。
@@ -483,15 +498,18 @@ fn digits(bytes: &[u8], from: usize) -> usize {
         .count()
 }
 
-/// 还原 XML 字符引用：`&#51;` / `&#x33;` / 五个预定义实体。
-///
-/// 渲染器读的是**解析后**的值，`width="&#51;0000"` 在它眼里就是 30000。
-/// 这里不还原，等于给这条上限留了个后门。
 /// 展开属性值里的引用：字符引用（`&#51;`）与文档自己声明的内部实体（`&n;`）。
 ///
-/// 内部实体只展开一层、总量有上限：递归实体（billion laughs）不展开，展开
-/// 不了就当读不出——那份字节进不了渲染器，尺寸闸门不必替它操心。
+/// 渲染器读的是**展开后**的值：`width="&#51;0000"` 或 `width="&n;"`（`n` 声明成
+/// 数字/字符引用）在它眼里都是真实尺寸，这里不展开就是给上限留后门。
+///
+/// 内部实体按声明值递归展开（`n` 的值里还能再引用别的实体），但有深度与总量上限；
+/// 展开不了（环、太深、超总量）时原样留下 `&`，交给调用方按「读不出 → 可疑」处理。
 fn decode_refs(value: &str, entities: &[(String, String)]) -> String {
+    decode_refs_at(value, entities, 0)
+}
+
+fn decode_refs_at(value: &str, entities: &[(String, String)], depth: usize) -> String {
     if !value.contains('&') {
         return value.to_string();
     }
@@ -511,9 +529,15 @@ fn decode_refs(value: &str, entities: &[(String, String)]) -> String {
             continue;
         }
         match entities.iter().find(|(declared, _)| declared == name) {
-            Some((_, literal)) if out.len() + literal.len() <= MAX_ENTITY_EXPANSION => {
-                out.push_str(literal);
-                rest = &tail[end + 1..];
+            Some((_, literal)) if depth < MAX_ENTITY_DEPTH => {
+                let expanded = decode_refs_at(literal, entities, depth + 1);
+                if out.len() + expanded.len() <= MAX_ENTITY_EXPANSION {
+                    out.push_str(&expanded);
+                    rest = &tail[end + 1..];
+                } else {
+                    out.push('&');
+                    rest = &tail[1..];
+                }
             }
             _ => {
                 out.push('&');
@@ -527,6 +551,8 @@ fn decode_refs(value: &str, entities: &[(String, String)]) -> String {
 
 /// 展开后的实体文本上限：再多就是「读不出」，不是无限展开。
 const MAX_ENTITY_EXPANSION: usize = 4096;
+/// 内部实体声明的嵌套展开深度上限（防 `<!ENTITY a "&a;">` 这种环）。
+const MAX_ENTITY_DEPTH: usize = 8;
 /// 内部实体声明最多认这么多个。
 const MAX_ENTITY_COUNT: usize = 32;
 
@@ -972,6 +998,58 @@ mod tests {
 <!DOCTYPE svg [<!ENTITY % n "30000"><!ENTITY n "32">]>
 <svg xmlns="http://www.w3.org/2000/svg" width="&n;" height="&n;"></svg>"#;
         assert!(!svg_within_limit(svg, MAX_IMAGE_EDGE));
+    }
+
+    /// 可疑声明要落到 `SvgVerdict::Unsupported`，不能只是 false——调用方的文案押在这个
+    /// 分支上，把它并回 TooLarge 得有人在测试里发现。
+    #[test]
+    fn svg_verdict_reports_unsupported_for_untrusted_declarations() {
+        let parameter = br#"<?xml version="1.0"?>
+<!DOCTYPE svg [<!ENTITY % n "30000"><!ENTITY n "32">]>
+<svg xmlns="http://www.w3.org/2000/svg" width="&n;" height="&n;"></svg>"#;
+        assert!(matches!(
+            svg_verdict(parameter, MAX_IMAGE_EDGE),
+            SvgVerdict::Unsupported
+        ));
+        // 未声明的引用同样读不出，按可疑拒绝。
+        let undeclared = br#"<svg width="&nope;" height="1"></svg>"#;
+        assert!(matches!(
+            svg_verdict(undeclared, MAX_IMAGE_EDGE),
+            SvgVerdict::Unsupported
+        ));
+    }
+
+    /// 带命名空间前缀的宽高（`s:width`）渲染器照样认，闸门也得按本地名判断。
+    #[test]
+    fn namespace_qualified_dimensions_are_still_checked() {
+        let big =
+            br#"<svg xmlns:s="http://www.w3.org/2000/svg" s:width="30000" s:height="30000"></svg>"#;
+        assert!(!svg_within_limit(big, MAX_IMAGE_EDGE));
+        let small =
+            br#"<svg xmlns:s="http://www.w3.org/2000/svg" s:width="32" s:height="32"></svg>"#;
+        assert!(svg_within_limit(small, MAX_IMAGE_EDGE));
+    }
+
+    /// 内部实体的值里再写字符引用（`&#51;0000`）：展开后按 30000 拦。
+    #[test]
+    fn a_character_reference_inside_an_entity_value_is_decoded() {
+        let big = br#"<?xml version="1.0"?>
+<!DOCTYPE svg [<!ENTITY n "&#51;0000">]>
+<svg xmlns="http://www.w3.org/2000/svg" width="&n;" height="&n;"></svg>"#;
+        assert!(!svg_within_limit(big, MAX_IMAGE_EDGE));
+        let small = br#"<?xml version="1.0"?>
+<!DOCTYPE svg [<!ENTITY n "&#51;2">]>
+<svg xmlns="http://www.w3.org/2000/svg" width="&n;" height="&n;"></svg>"#;
+        assert!(svg_within_limit(small, MAX_IMAGE_EDGE));
+    }
+
+    /// 实体引用另一个实体（`n` 的值是 `&m;`）要递归展开，不能当成读不出放行。
+    #[test]
+    fn an_entity_value_naming_another_entity_is_resolved() {
+        let big = br#"<?xml version="1.0"?>
+<!DOCTYPE svg [<!ENTITY m "30000"><!ENTITY n "&m;">]>
+<svg xmlns="http://www.w3.org/2000/svg" width="&n;" height="&n;"></svg>"#;
+        assert!(!svg_within_limit(big, MAX_IMAGE_EDGE));
     }
 
     /// `viewBox` 的数字表允许相邻：`0 0 30000+30000` 是四个数。

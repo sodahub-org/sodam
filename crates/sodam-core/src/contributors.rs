@@ -180,9 +180,10 @@ fn load_contributors_svg_in(root: &Path) -> ContributorsLoad {
     }
 }
 
-/// 门槛内的盘上图。七种不合格各记一条 Warn（reason: empty / oversize /
-/// read_error / no_mtime / not_svg / svg_too_large / svg_unreadable；
-/// read_error、svg_too_large、svg_unreadable 可能另带 error 串），
+/// 门槛内的盘上图。八种不合格各记一条 Warn（reason: empty / oversize /
+/// read_error / no_mtime / not_svg / svg_too_large / svg_unreadable /
+/// svg_unsupported；read_error、svg_too_large、svg_unreadable、svg_unsupported
+/// 可能另带 error 串），
 /// 与抓取那条路「失败不再是无声的 None」同一口径，排查时看得出为什么第二次
 /// 启动又出网；文件不存在不算不合格，那是首次启动的正常状态。
 ///
@@ -376,8 +377,9 @@ fn log_fetch_rejected(event: &str, content_type: &str, bytes: usize) {
 /// 三段超时各自生效（#336）：DNS [`DNS_TIMEOUT`]（解析自己兜，见
 /// `DeadlineResolver`）、TCP 建连 [`CONNECT_TIMEOUT`]、整体
 /// [`TOTAL_TIMEOUT`]；读不单独设，响应体跟着整体截止时间走。
-/// 五种失败各记一条 Warn：请求失败、读出错、超限、拿到的东西不是 SVG
-/// （服务端给错误页、提前断流最常见的坏法）、声明尺寸超限，退避节奏下不会刷屏。
+/// 七种失败各记一条 Warn：请求失败、读出错、超限、拿到的东西不是 SVG
+/// （服务端给错误页、提前断流最常见的坏法）、声明尺寸超限、尺寸读不出、
+/// 声明里有无法处理的 DTD/实体，退避节奏下不会刷屏。
 pub fn fetch_contributors_svg() -> Option<Vec<u8>> {
     let agent = ureq::AgentBuilder::new()
         .resolver(DeadlineResolver)
