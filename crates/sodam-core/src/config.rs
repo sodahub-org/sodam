@@ -1116,30 +1116,32 @@ impl Settings {
                         .iter()
                         .any(|service| service.url.trim() == url.trim())
                 });
-                let destination_known = if env_url_rejected {
-                    // env 指的地址没过校验：token 原本是给那台服务的，目的地不明。
-                    false
-                } else if env_url_present {
-                    env_service_saved
-                } else if settings.flat_signer_url_rejected || settings.signer_active_dropped {
-                    false
-                } else {
-                    !settings.signer_env_destination_unknown
-                };
-                settings.signer_env_destination_unknown = !destination_known;
-                // 绑定地址只在「确实有 env」且「目的地已知」时记：没有 env 时这个
-                // 字段没有意义，写进去只会让配置文件多一条没人配过的值。写过的不
-                // 覆盖：它记的是 token 当初绑定的服务，用户换服务时 token 不能跟着走。
-                if (env_url_present || env_token_present)
-                    && destination_known
-                    && settings.signer_env_url.trim().is_empty()
-                {
-                    let target = if env_url_present {
-                        env_url.as_deref().unwrap_or_default()
+                // 标记和绑定地址都只在**确实有 env**时才动：这两个字段讲的是
+                // 「env 的 token 是给哪台服务的」，一个 env 都没设时写它们没有意义，
+                // 写进去反而会卡住以后——用户把地址改对了、只给 token 也绑不上，
+                // 只能去设置页手动选一次服务。
+                if env_url_present || env_token_present {
+                    let destination_known = if env_url_rejected {
+                        // env 指的地址没过校验：token 原本是给那台服务的，目的地不明。
+                        false
+                    } else if env_url_present {
+                        env_service_saved
+                    } else if settings.flat_signer_url_rejected || settings.signer_active_dropped {
+                        false
                     } else {
-                        settings.signer_url.as_str()
+                        !settings.signer_env_destination_unknown
                     };
-                    settings.signer_env_url = crate::signers::display_endpoint(target);
+                    settings.signer_env_destination_unknown = !destination_known;
+                    // 绑定地址在目的地已知且还没记过时写：写过的不覆盖，它记的是
+                    // token 当初绑定的服务，用户换服务时 token 不能跟着走。
+                    if destination_known && settings.signer_env_url.trim().is_empty() {
+                        let target = if env_url_present {
+                            env_url.as_deref().unwrap_or_default()
+                        } else {
+                            settings.signer_url.as_str()
+                        };
+                        settings.signer_env_url = crate::signers::display_endpoint(target);
+                    }
                 }
                 LoadOutcome::Loaded {
                     settings,
@@ -2790,6 +2792,31 @@ mod tests {
         let _token = RestoredEnv::set("QISHUI_SIGNER_TOKEN", "my-private-token");
         let second = Settings::load_from(&path).merged_with_env();
         assert_ne!(second.signer_token, "my-private-token");
+    }
+
+    /// 一个 env 都没设时，「目的地不明」这个标记不该被写进配置文件：它讲的是 env
+    /// 的 token 是给哪台服务的，没有 env 就没这回事。写了会卡住以后的用户——地址改
+    /// 对了、只给 token 也绑不上，只能去设置页手动选一次服务。
+    #[test]
+    fn no_env_means_no_unknown_destination_flag() {
+        let _lock = crate::env_test_lock();
+        let _url = RestoredEnv::remove("QISHUI_SIGNER_URL");
+        let _token = RestoredEnv::remove("QISHUI_SIGNER_TOKEN");
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        std::fs::write(
+            &path,
+            r#"{"signer_url":"http://192.168.1.10:8899/sign","signer_token":""}"#,
+        )
+        .expect("write");
+        let loaded = Settings::load_from(&path);
+        assert!(!loaded.signer_env_destination_unknown);
+        let text = std::fs::read_to_string(&path).expect("read back");
+        assert!(
+            !text.contains("signer_env_destination_unknown\":true"),
+            "{text}"
+        );
     }
 
     /// env 指向一台没保存过的服务、之后只给 token 时，token 不能落到用户自己
