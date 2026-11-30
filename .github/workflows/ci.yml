@@ -187,10 +187,10 @@ jobs:
               joined = "\n".join(lines)
               found = []
               for match in ALLOW.finditer(joined):
-                  # disallowed_methods 属于 clippy::style 组，allow/expect 一个组名
-                  # （clippy::all / clippy::style）同样能把它压掉，要一起算作豁免。
+                  # disallowed_methods 属于 clippy::restriction 组：allow/expect 这条 lint
+                  # 本身，或整个 restriction 组，都能把它压掉，都要算作豁免。
                   tokens = {token.strip() for token in match.group(1).split(",")}
-                  if not tokens & {"clippy::disallowed_methods", "clippy::all", "clippy::style"}:
+                  if not tokens & {"clippy::disallowed_methods", "clippy::restriction"}:
                       continue
                   line_index = joined.count("\n", 0, match.start())
                   found.append(line_index + 1)
@@ -268,14 +268,15 @@ jobs:
             echo "::error::没从 crates/sodam-core/Cargo.toml 解析出 image 依赖：解码禁令自检失去意义，请确认 image 依赖还在"
             exit 1
           fi
-          # 命中下限从 clippy.toml 数出来：加一条禁令却没在探针里补调用，这里会红，
-          # 不会因为写死 4 而漏掉新加的路径。
+          # 命中数下限 = clippy.toml 条目数 + 1：每条路径各犯一次，再加一条
+          # `#[allow(clippy::style)]` 的对照（style 压不住 disallowed_methods，仍应报）。
+          # 断的是「等于」不是下限：新加禁令漏补调用、或组归属变了，都会对不上。
           expected="$(python3 - <<'COUNT'
           import tomllib
 
           with open("clippy.toml", "rb") as handle:
               config = tomllib.load(handle)
-          print(len(config.get("disallowed-methods", [])))
+          print(len(config.get("disallowed-methods", [])) + 1)
           COUNT
           )"
           if [ -z "$expected" ] || [ "$expected" -eq 0 ]; then
@@ -311,6 +312,19 @@ jobs:
               let _ = image::open("decode-guard-probe-missing");
               let _ = image::ImageReader::open("decode-guard-probe-missing");
           }
+
+          // 对照，把 disallowed_methods 的 lint 组归属钉死在 CI 里：它属于
+          // restriction 组——style 压不住（这条仍应报，计入命中），restriction 能压住
+          // （不该出现在日志里）。命中数断「等于」，两种归属一旦变了都会红。
+          #[allow(clippy::style)]
+          pub fn probe_style_control() {
+              let _ = image::load_from_memory(&[]);
+          }
+
+          #[allow(clippy::restriction)]
+          pub fn probe_restriction_control() {
+              let _ = image::load_from_memory(&[]);
+          }
           PROBE
           cd "$probe"
           status=0
@@ -329,8 +343,8 @@ jobs:
             echo "::error::探针 crate 自己没跑起来（cargo clippy 退出码 $status），先查上面这段日志，不是禁令路径的问题"
             exit 1
           fi
-          if [ "$hits" -lt "$expected" ]; then
-            echo "::error::clippy.toml 的解码禁令只拦下 $hits/$expected 条：要么某条路径写法不对（clippy 对命不中的路径不吭声），要么 clippy.toml 加了禁令但探针没补对应调用"
+          if [ "$hits" -ne "$expected" ]; then
+            echo "::error::clippy.toml 的解码禁令命中 $hits 条，预期 $expected：要么某条路径写法不对（clippy 对命不中的路径不吭声）、要么加了禁令没补探针调用、要么 lint 组归属变了（style/restriction 对照对不上）"
             exit 1
           fi
 
