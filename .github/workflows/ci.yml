@@ -46,14 +46,37 @@ jobs:
               exit 1
             fi
           done
-          # 放行只允许出现在这三个文件里：别处加一行 allow 就等于把禁令整块关掉，
-          # 而 clippy 对放行范围没有任何意见。
-          expected_allows="crates/sodam-core/src/session.rs crates/sodam/src/main.rs crates/sodam/src/tray.rs"
-          actual_allows="$(grep -rl 'allow(clippy::disallowed_methods)' --include=*.rs crates/ | sort | tr '\n' ' ' | sed 's/ $//')"
-          if [ "$actual_allows" != "$expected_allows" ]; then
-            echo "::error::解码禁令的放行点变了：现在在 [$actual_allows]，只允许在 [$expected_allows]"
-            exit 1
-          fi
+          # 放行点：只允许出现在这几个文件里，而且必须是函数级 `#[allow(...)]`
+          # 或 `#[cfg(test)]` 模块里的模块级放行——crate 顶部的 `#![allow(...)]`
+          # 会把整个 crate 的禁令关掉，文件名单却一个字没变。
+          python3 - <<'GUARD'
+          import pathlib, sys
+
+          allowed_files = {
+              "crates/sodam-core/src/decode.rs",
+              "crates/sodam-core/src/session.rs",
+              "crates/sodam/src/main.rs",
+              "crates/sodam/src/tray.rs",
+          }
+          hits = {}
+          for path in sorted(pathlib.Path("crates").rglob("*.rs")):
+              name = path.as_posix()
+              for number, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+                  if "allow(clippy::disallowed_methods)" not in line:
+                      continue
+                  hits.setdefault(name, []).append(number)
+                  inner = line.lstrip().startswith("#![")
+                  if inner and not line[:1].isspace():
+                      print(f"::error::{name}:{number} 是 crate 级的放行，会把整个 crate 的禁令关掉")
+                      sys.exit(1)
+          if set(hits) != allowed_files:
+              print(f"::error::解码禁令的放行点变了：现在在 {sorted(hits)}，只允许在 {sorted(allowed_files)}")
+              sys.exit(1)
+          if not hits:
+              print("::error::解码禁令一个放行点都没有了：确认是有意为之")
+              sys.exit(1)
+          print("放行点检查通过：" + str(hits))
+          GUARD
           probe="$(mktemp -d)"
           {
             echo '[package]'
@@ -69,28 +92,28 @@ jobs:
           cp clippy.toml "$probe/clippy.toml"
           mkdir -p "$probe/src"
           cat > "$probe/src/lib.rs" <<'PROBE'
-          // 显式 deny：不靠 clippy 的默认级别，红绿才是确定的。
-          #![deny(clippy::disallowed_methods)]
+          // 显式写级别：不靠 clippy 的默认设置，命中与否才是确定的。
+          // 用 warn 而不是 deny：deny 会把 clippy 变成编译失败，输出里就分不出
+          // 「探针没编起来」和「禁令没命中」了。
+          #![warn(clippy::disallowed_methods)]
 
           pub fn probe() {
               let _ = image::load_from_memory(&[]);
               let _ = image::load_from_memory_with_format(&[], image::ImageFormat::Png);
               let _ = image::load(std::io::Cursor::new(&[]), image::ImageFormat::Png);
+              let _ = image::ImageReader::new(std::io::Cursor::new(&[])).decode();
           }
           PROBE
           cd "$probe"
-          if ! cargo clippy > clippy.log 2>&1; then
-            # clippy 自己没跑起来（编译失败、依赖拉不下来）跟禁令有没有命中是两码事。
-            if ! grep -q 'disallowed method' clippy.log; then
-              cat clippy.log
-              echo "::error::探针 crate 的 clippy 没能跑起来，先查这里，不是禁令路径的问题"
-              exit 1
-            fi
-          fi
+          cargo clippy > clippy.log 2>&1 || true
           cat clippy.log
+          if grep -qE 'could not compile|error\[E' clippy.log; then
+            echo "::error::探针 crate 自己没编起来，先查上面这段日志，不是禁令路径的问题"
+            exit 1
+          fi
           hits="$(grep -c 'disallowed method' clippy.log || true)"
-          if [ "$hits" -lt 3 ]; then
-            echo "::error::clippy.toml 的解码禁令只拦下 $hits/3 条：路径写法不对（clippy 对命不中的路径不吭声）"
+          if [ "$hits" -lt 4 ]; then
+            echo "::error::clippy.toml 的解码禁令只拦下 $hits/4 条：路径写法不对（clippy 对命不中的路径不吭声）"
             exit 1
           fi
 

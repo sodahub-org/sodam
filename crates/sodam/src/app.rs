@@ -826,8 +826,9 @@ impl Root {
     /// 测试用构造：不接真实音频设备。
     ///
     /// Windows 上 cpal 的 COM 初始化/析构在进程退出时撞车，会把整个测试进程带走
-    /// （STATUS_ACCESS_VIOLATION）。音频单测早就用 `PlaybackEngine::with_no_device`
-    /// 隔离真实设备，应用层测试走同一条路。
+    /// （STATUS_ACCESS_VIOLATION）。core 的音频单测早就在走同一个注入缝
+    /// （`PlaybackEngine::with_output`），这次把它收成公开的 `with_no_device`，
+    /// 应用层测试用它。
     #[cfg(test)]
     pub fn new_without_audio(cx: &mut Context<Self>) -> Self {
         Self::build(cx, PlaybackEngine::with_no_device)

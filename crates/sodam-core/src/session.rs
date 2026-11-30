@@ -729,7 +729,10 @@ fn oversized_audio(
         Stage::Transfer,
         Retryability::Never,
         action,
-        format!("{what}超过上限（盘上 {written} 字节，上限 500 MiB）"),
+        format!(
+            "{what}超过上限（盘上 {written} 字节，上限 {} MiB）",
+            MAX_AUDIO_BYTES / (1024 * 1024)
+        ),
     )
 }
 

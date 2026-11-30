@@ -229,20 +229,10 @@ pub mod linux {
             }
             let data = std::fs::read(path)
                 .map_err(|err| err.to_string())
-                .and_then(|bytes| match sodam_core::decode::image_bytes(&bytes) {
-                    Ok(image) => Ok(image),
-                    Err(err) => Err(format!("{err}")),
+                .and_then(|bytes| {
+                    sodam_core::decode::image_bytes(&bytes).map_err(|err| err.to_string())
                 })
-                .inspect_err(|err| {
-                    // 封面读不出来只影响那一行，但不留痕的话没人知道是超限还是
-                    // 文件坏了（超限是 decode 的上限拦的，报错文案里能看出来）。
-                    sodam_core::log_outlet::log_event(
-                        sodam_core::log_outlet::LogLevel::Warn,
-                        sodam_core::log_outlet::LogTopic::App,
-                        "tray_cover_decode_failed",
-                        &[("error", err.as_str())],
-                    );
-                })
+                .inspect_err(|err| log_cover_decode_failed(err))
                 .ok()
                 .map(|image| {
                     let thumbnail = image.thumbnail(COVER, COVER);
@@ -479,7 +469,9 @@ pub fn create_status_item(
     }));
 
     // 封面每 500ms 会被同步一次，按源路径缓存解码结果。
-    let mut cover_cache: Option<(std::path::PathBuf, tray_icon::menu::Icon)> = None;
+    // 失败也缓存（存 None）：封面每 500ms 同步一次，坏封面每次重读重记日志，
+    // 一小时就是几千条。
+    let mut cover_cache: Option<(std::path::PathBuf, Option<tray_icon::menu::Icon>)> = None;
 
     move |state: TrayState| {
         let language = state.language;
@@ -487,15 +479,14 @@ pub fn create_status_item(
         caption_item.set_text(caption.clone());
         caption_item.set_enabled(state.has_track);
         let cover = state.cover_path.as_ref().and_then(|path| {
-            if cover_cache
-                .as_ref()
-                .is_some_and(|(cached, _)| cached == path)
-            {
-                return cover_cache.as_ref().map(|(_, icon)| icon.clone());
+            if let Some((cached, icon)) = cover_cache.as_ref() {
+                if cached == path {
+                    return icon.clone();
+                }
             }
-            let icon = cover_icon(path)?;
+            let icon = cover_icon(path);
             cover_cache = Some((path.clone(), icon.clone()));
-            Some(icon)
+            icon
         });
         caption_item.set_icon(cover);
 
@@ -513,6 +504,17 @@ pub fn create_status_item(
     }
 }
 
+/// 封面读不出来只影响那一行，但不留痕的话没人知道是超限还是文件坏了
+/// （超限是 decode 的上限拦的，报错文案里能看出来）。
+fn log_cover_decode_failed(error: &str) {
+    sodam_core::log_outlet::log_event(
+        sodam_core::log_outlet::LogLevel::Warn,
+        sodam_core::log_outlet::LogTopic::App,
+        "tray_cover_decode_failed",
+        &[("error", error)],
+    );
+}
+
 /// 读本地缓存的封面，缩到菜单行尺寸并转成菜单图标。
 ///
 /// 注意类型：菜单项要的是 `tray_icon::menu::Icon`，和状态栏自己的 `tray_icon::Icon`
@@ -523,14 +525,8 @@ fn cover_icon(path: &std::path::Path) -> Option<tray_icon::menu::Icon> {
     let image = match sodam_core::decode::image_bytes(&bytes) {
         Ok(image) => image,
         Err(err) => {
-            // 读不出来只影响菜单那一项，但不留痕的话没人知道是超限还是文件坏了。
             let detail = err.to_string();
-            sodam_core::log_outlet::log_event(
-                sodam_core::log_outlet::LogLevel::Warn,
-                sodam_core::log_outlet::LogTopic::App,
-                "tray_cover_decode_failed",
-                &[("error", detail.as_str())],
-            );
+            log_cover_decode_failed(&detail);
             return None;
         }
     }

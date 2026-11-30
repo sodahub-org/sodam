@@ -181,7 +181,8 @@ fn load_contributors_svg_in(root: &Path) -> ContributorsLoad {
 }
 
 /// 门槛内的盘上图。六种不合格各记一条 Warn（reason: empty / oversize /
-/// read_error / no_mtime / not_svg / svg_too_large，read_error 另带错误串），
+/// read_error / no_mtime / not_svg / svg_too_large；read_error 与 svg_too_large
+/// 可能另带 error 串），
 /// 与抓取那条路「失败不再是无声的 None」同一口径，排查时看得出为什么第二次
 /// 启动又出网；文件不存在不算不合格，那是首次启动的正常状态。
 ///

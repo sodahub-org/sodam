@@ -7,8 +7,8 @@
 //! 去渲就是几个 GB，宁可这张图不显示。
 //!
 //! 别绕过这里直接调 `image::load_from_memory` 一类函数：`clippy.toml` 把它们
-//! 列成了禁止项，仓库内置的图标与测试里读回自己编的字节在调用点显式放行。
-//! 这道禁令只管自由函数；自己 `ImageReader::new(..).decode()` 拦不住，靠 review。
+//! 列成了禁止项（含 `ImageReader::decode`），仓库内置的图标、测试里读回自己
+//! 编的字节、以及本模块自己的解码入口在调用点显式放行。
 
 use image::{DynamicImage, ImageError, ImageFormat};
 
@@ -38,6 +38,8 @@ fn limits() -> image::Limits {
 ///
 /// 上限在解码器分配像素前就判掉，所以就算真收到一张 20000×20000 的图，
 /// 也不会先分配 1.6 GB 再失败。
+// 禁令里也有 ImageReader::decode：这个入口就是它，只放行自己。
+#[allow(clippy::disallowed_methods)]
 pub fn image_bytes(bytes: &[u8]) -> Result<DynamicImage, ImageError> {
     let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes));
     reader.limits(limits());
@@ -45,6 +47,7 @@ pub fn image_bytes(bytes: &[u8]) -> Result<DynamicImage, ImageError> {
 }
 
 /// 已经知道格式时走这条（调用方多半刚做完 `image::guess_format`）。
+#[allow(clippy::disallowed_methods)]
 pub fn image_bytes_with_format(
     bytes: &[u8],
     format: ImageFormat,
@@ -443,7 +446,7 @@ fn decode_entity(entity: &str) -> Option<char> {
 
 /// `viewBox="0 0 30000 30000"` 的后两个数就是宽高。
 ///
-/// 解析不出来（`viewBox="0 0 100% 100%"` 这类）或宽高为负时返回 `None`：
+/// 解析不出来（`viewBox="0 0 100% 100%"` 这类）或宽高非正数时返回 `None`：
 /// 这一维按「读不出」处理，交给渲染器按容器算——刻意放行，不是漏判。
 fn view_box_size(value: &str) -> Option<(f64, f64)> {
     let numbers: Vec<f64> = decode_char_refs(value)
@@ -452,7 +455,7 @@ fn view_box_size(value: &str) -> Option<(f64, f64)> {
         .filter_map(|part| part.parse::<f64>().ok())
         .collect();
     match numbers.as_slice() {
-        [_, _, width, height, ..] => Some((*width, *height)),
+        [_, _, width, height, ..] if *width > 0.0 && *height > 0.0 => Some((*width, *height)),
         _ => None,
     }
 }
