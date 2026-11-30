@@ -199,7 +199,7 @@ where
             return Poll::Ready(result);
         }
         if let Poll::Ready(()) = timeout_task.as_mut().poll(task_cx) {
-            return Poll::Ready(Err("测速超时：DNS 解析或网络长时间无响应".to_string()));
+            return Poll::Ready(Err(crate::app::SIGNER_MEASURE_TIMEOUT_TEXT.to_string()));
         }
         Poll::Pending
     })

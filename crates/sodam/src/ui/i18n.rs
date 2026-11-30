@@ -1164,7 +1164,8 @@ mod tests {
     #[test]
     fn failure_text_constants_have_english_entries() {
         use crate::app::{
-            QUEUE_STOPPED_TEXT, REMOTE_TEXT, RETRY_TEXT, SAVE_TEXT, STARTUP_SAVE_TEXT,
+            QUEUE_STOPPED_TEXT, REMOTE_TEXT, RETRY_TEXT, SAVE_TEXT, SIGNER_MEASURE_TIMEOUT_TEXT,
+            STARTUP_SAVE_TEXT,
         };
         for key in [
             REMOTE_TEXT,
@@ -1172,6 +1173,7 @@ mod tests {
             SAVE_TEXT,
             STARTUP_SAVE_TEXT,
             QUEUE_STOPPED_TEXT,
+            SIGNER_MEASURE_TIMEOUT_TEXT,
         ] {
             assert_ne!(Language::English.text(key), key, "英文词典缺少这条：{key}");
         }

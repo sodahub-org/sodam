@@ -2904,8 +2904,8 @@ mod tests {
     /// 用户删掉正在生效的那条服务后：「原来那条被丢掉」的判断就作废了——留着它
     /// 会让目的地一直算不明，用户换了服务却怎么都不生效。
     ///
-    /// 走的是面板删除流程真正调用的那条路（`normalize_signers_after_edit` 的
-    /// removed_effective 分支），不是直接调 `clear_signer_env_selection`。
+    /// 走面板删除流程真正走的那条路：按地址从列表里删掉**还在列表里**的那条，
+    /// 再交给 `normalize_signers_after_edit` 收口（removed_effective 分支）。
     #[test]
     fn removing_the_effective_service_clears_the_dropped_marker() {
         let mut settings = Settings {
@@ -2918,6 +2918,10 @@ mod tests {
                     url: "http://192.168.1.10:8899/sign".into(),
                     token: String::new(),
                 },
+                SignerService {
+                    url: "https://a.example/sign".into(),
+                    token: "a-token".into(),
+                },
             ],
             active_signer: 1,
             ..Default::default()
@@ -2926,10 +2930,26 @@ mod tests {
         settings.normalize_signers();
         assert!(settings.signer_active_dropped, "激活项被丢掉时标记要置位");
 
-        // 删掉正在生效的那条：面板删除流程走的就是这条。
+        // 生效的那条是列表里另一台合法服务（env 接管的路径），它可删。
+        let effective_url = "https://a.example/sign".to_string();
+        let effective_token = "a-token".to_string();
+        settings.signer_url = effective_url.clone();
+        settings.signer_token = effective_token.clone();
+        let index = settings
+            .signers
+            .iter()
+            .position(|service| service.url.trim() == effective_url)
+            .expect("那台服务在列表里");
+        let (signers, active) = crate::signers::remove_signer_entry(
+            settings.signers.clone(),
+            settings.active_signer,
+            index,
+        );
+        settings.signers = signers;
+        settings.active_signer = active;
         settings.normalize_signers_after_edit(
-            ("http://192.168.1.10:8899/sign", ""),
-            Some("http://192.168.1.10:8899/sign"),
+            (&effective_url, &effective_token),
+            Some(effective_url.as_str()),
         );
         assert!(
             !settings.signer_active_dropped,
