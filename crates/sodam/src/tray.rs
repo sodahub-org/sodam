@@ -176,7 +176,7 @@ pub mod linux {
         pub(crate) has_track: bool,
         pub(crate) cover_path: Option<std::path::PathBuf>,
         /// 封面缩略图（PNG 字节），按源路径缓存（同步每 500ms 一次，不必反复解码）。
-        cover_cache: std::cell::RefCell<Option<(std::path::PathBuf, Vec<u8>)>>,
+        cover_cache: std::cell::RefCell<Option<(std::path::PathBuf, CoverStamp, Vec<u8>)>>,
         icon_cache: OnceLock<Icon>,
         /// 托盘宿主是否在线；Root 据此决定关窗时能不能收进托盘。
         tray_available: Arc<AtomicBool>,
@@ -220,33 +220,42 @@ pub mod linux {
         fn cover_png(&self) -> Vec<u8> {
             let state = self.state();
             let Some(path) = state.cover_path.as_ref() else {
+                // 这一首没有封面：把缓存清掉。留着的话，下一首若落到同一个缓存
+                // 路径（文件名按内容哈希来的，撞得上），就会显示上一首的封面。
+                *self.cover_cache.borrow_mut() = None;
                 return Vec::new();
             };
-            if let Some((cached, data)) = self.cover_cache.borrow().as_ref() {
-                if cached == path {
+            let stamp = cover_stamp(path);
+            if let Some((cached, cached_stamp, data)) = self.cover_cache.borrow().as_ref() {
+                if cached == path && cached_stamp == &stamp {
                     return data.clone();
                 }
             }
-            let data = std::fs::read(path)
-                .map_err(|err| err.to_string())
-                .and_then(|bytes| {
-                    sodam_core::decode::image_bytes(&bytes).map_err(|err| err.to_string())
-                })
-                .inspect_err(|err| log_cover_failed("tray_cover_decode_failed", err))
-                .ok()
-                .map(|image| {
-                    let thumbnail = image.thumbnail(COVER, COVER);
-                    let mut png = Vec::new();
-                    if thumbnail
-                        .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
-                        .is_err()
-                    {
-                        png.clear();
+            // 读不到文件（正被占用、正在清理）不当失败结论，下次再试；解不出来
+            // （超限、坏文件）才记下来——记的是「这份内容解不出来」，文件换了
+            // （mtime 或长度变了）就重新试。
+            let data = match std::fs::read(path) {
+                Ok(bytes) => match sodam_core::decode::image_bytes(&bytes) {
+                    Ok(image) => {
+                        let thumbnail = image.thumbnail(COVER, COVER);
+                        let mut png = Vec::new();
+                        if thumbnail
+                            .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+                            .is_err()
+                        {
+                            png.clear();
+                        }
+                        png
                     }
-                    png
-                })
-                .unwrap_or_default();
-            *self.cover_cache.borrow_mut() = Some((path.clone(), data.clone()));
+                    Err(err) => {
+                        let detail = err.to_string();
+                        log_cover_failed("tray_cover_decode_failed", &detail);
+                        Vec::new()
+                    }
+                },
+                Err(_) => return Vec::new(),
+            };
+            *self.cover_cache.borrow_mut() = Some((path.clone(), stamp, data.clone()));
             data
         }
 
@@ -475,7 +484,7 @@ pub fn create_status_item(
     // 下次再试）。
     let mut cover_cache: Option<(
         std::path::PathBuf,
-        Option<std::time::SystemTime>,
+        CoverStamp,
         Option<tray_icon::menu::Icon>,
     )> = None;
 
@@ -485,28 +494,31 @@ pub fn create_status_item(
         caption_item.set_text(caption.clone());
         caption_item.set_enabled(state.has_track);
         let cover = state.cover_path.as_ref().and_then(|path| {
-            let mtime = std::fs::metadata(path)
-                .ok()
-                .and_then(|meta| meta.modified().ok());
-            if let Some((cached, cached_mtime, icon)) = cover_cache.as_ref() {
-                if cached == path && *cached_mtime == mtime {
+            let stamp = cover_stamp(path);
+            if let Some((cached, cached_stamp, icon)) = cover_cache.as_ref() {
+                if cached == path && cached_stamp == &stamp {
                     return icon.clone();
                 }
             }
             match cover_icon(path) {
                 CoverIcon::Ready(icon) => {
-                    cover_cache = Some((path.clone(), mtime, Some(icon.clone())));
+                    cover_cache = Some((path.clone(), stamp, Some(icon.clone())));
                     Some(icon)
                 }
                 CoverIcon::DecodeFailed | CoverIcon::IconFailed => {
-                    // 这份内容解不出来：记下来，等文件换了（mtime 变）再试。
-                    cover_cache = Some((path.clone(), mtime, None));
+                    // 这份内容解不出来：记下来，等文件换了（mtime 或长度变了）再试。
+                    cover_cache = Some((path.clone(), stamp, None));
                     None
                 }
                 // 读不到（文件正被占用或清理）：不记，下次再试。
                 CoverIcon::Unavailable => None,
             }
         });
+        if state.cover_path.is_none() {
+            // 这一首没有封面：把缓存清掉。留着的话，下一首若落到同一个缓存路径
+            // （文件名按内容哈希来的，撞得上），就会显示上一首的封面。
+            cover_cache = None;
+        }
         caption_item.set_icon(cover);
 
         toggle_item.set_text(if state.playing {
@@ -520,6 +532,25 @@ pub fn create_status_item(
         quit_item.set_text(language.text("退出"));
         // tooltip 跟菜单那行一致，悬停图标就能看到在放什么。
         let _ = tray.set_tooltip(Some(caption));
+    }
+}
+
+/// 缓存键的一部分：文件的修改时间与长度。
+///
+/// 只看 mtime 不够：部分文件系统的时间精度只到秒，同一秒里换掉的文件会被
+/// 当成同一个。加上长度就分得开了。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct CoverStamp {
+    modified: Option<std::time::SystemTime>,
+    len: Option<u64>,
+}
+
+/// 取一个封面文件的「版本」：修改时间 + 长度。
+fn cover_stamp(path: &std::path::Path) -> CoverStamp {
+    let meta = std::fs::metadata(path).ok();
+    CoverStamp {
+        modified: meta.as_ref().and_then(|meta| meta.modified().ok()),
+        len: meta.as_ref().map(|meta| meta.len()),
     }
 }
 

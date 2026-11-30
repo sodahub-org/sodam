@@ -63,6 +63,11 @@ pub fn image_bytes_with_format(
 pub struct SvgSize {
     pub width: Option<f64>,
     pub height: Option<f64>,
+    /// 宽高都来自**绝对长度**（`width` / `height` 属性里的 px 之类）。
+    ///
+    /// 走 `viewBox` 折算或相对单位（`1em`）折算出来的尺寸只是估计值：渲染器
+    /// 按自己的规则解析（`1em` = 12px），拿估计值算渲染比例会算出 0 像素的短边。
+    pub exact: bool,
 }
 
 impl SvgSize {
@@ -159,10 +164,14 @@ fn probe_svg(bytes: &[u8]) -> SvgProbe {
         return SvgProbe::NotSvg;
     };
 
+    // 文档自己声明的内部实体先收起来：渲染器会展开它们，闸门也得展开。
+    let entities = internal_entities(&text);
     let attrs = parse_attrs(tag);
-    let width = attr(&attrs, "width").map_or(Length::Unknown, parse_length);
-    let height = attr(&attrs, "height").map_or(Length::Unknown, parse_length);
-    let view_box = attr(&attrs, "viewBox").and_then(view_box_size);
+    let width =
+        attr(&attrs, "width").map_or(Length::Unknown, |value| parse_length(value, &entities));
+    let height =
+        attr(&attrs, "height").map_or(Length::Unknown, |value| parse_length(value, &entities));
+    let view_box = attr(&attrs, "viewBox").and_then(|value| view_box_size(value, &entities));
 
     // 百分比接 viewBox 的对应边折算；相对单位（em / ex）算不出像素，当没写。
     // 负的长度按「读不出」处理：规范里这种值不渲染，放行无害；带着负数去比
@@ -182,7 +191,14 @@ fn probe_svg(bytes: &[u8]) -> SvgProbe {
     if width.is_none() && height.is_none() {
         return SvgProbe::Undeclared;
     }
-    SvgProbe::Declared(SvgSize { width, height })
+    // 绝对长度才算「精确」：相对单位与百分比折算出来的都是估计值。
+    let exact = matches!(width, Length::Px(value) if value > 0.0)
+        && matches!(height, Length::Px(value) if value > 0.0);
+    SvgProbe::Declared(SvgSize {
+        width,
+        height,
+        exact,
+    })
 }
 
 /// 找到 `<svg ...>` 开标签的内容（不含首尾）。
@@ -212,8 +228,15 @@ fn find_open_tag(text: &str) -> Option<&str> {
             cursor = start + end;
             continue;
         }
-        if rest.starts_with("<?") || rest.starts_with("<!") {
-            // XML 声明 / 其它声明：跳到下一个 `>`。
+        if rest.starts_with("<?") {
+            // 处理指令跳到 `?>`（不是第一个 `>`）：`<?probe > <svg width="32"> ?>`
+            // 里藏着假标签，只跳到 `>` 会选中它。
+            let end = rest.find("?>")?;
+            cursor = start + end + 2;
+            continue;
+        }
+        if rest.starts_with("<!") {
+            // 其它声明：跳到下一个 `>`。
             let end = rest.find('>')?;
             cursor = start + end + 1;
             continue;
@@ -253,6 +276,10 @@ fn skip_declaration(text: &str) -> Option<usize> {
             index += 1;
             continue;
         }
+        if byte == b'<' && text[index..].starts_with("<!--") {
+            index += skip_comment(&text[index..])?;
+            continue;
+        }
         match byte {
             b'"' | b'\'' => quote = Some(byte),
             b'[' => subset += 1,
@@ -263,6 +290,13 @@ fn skip_declaration(text: &str) -> Option<usize> {
         index += 1;
     }
     None
+}
+
+/// 一条声明内部子集里的注释：`<!-- ]> <svg width="24"/> -->` 里的 `]>` 不算
+/// 子集结束，跳到 `-->` 再说。
+fn skip_comment(text: &str) -> Option<usize> {
+    let end = text.find("-->")?;
+    Some(end + "-->".len())
 }
 
 /// 开标签的结束位置：跳过引号里的内容，只认引号外的 `>`。
@@ -369,9 +403,9 @@ enum Length {
 /// 单位换算按 CSS 的 96dpi 约定：`1in = 96px`、`1pt = 4/3 px`、`1pc = 16px`。
 /// 渲染器认这些单位，所以这里也得认，否则 `width="30000pt"` 会被当成读不出
 /// 而放行。数字按 SVG 的写法读：正负号、小数、指数都算数（`3e4` 就是 30000）。
-fn parse_length(value: &str) -> Length {
-    // 先还原字符引用再 trim：`&#32;30000` 解码后前面带一个空格。
-    let decoded = decode_char_refs(value);
+fn parse_length(value: &str, entities: &[(String, String)]) -> Length {
+    // 先还原引用再 trim：`&#32;30000` 解码后前面带一个空格。
+    let decoded = decode_refs(value, entities);
     let Some((number, unit)) = split_number(decoded.trim()) else {
         return Length::Unknown;
     };
@@ -437,7 +471,11 @@ fn digits(bytes: &[u8], from: usize) -> usize {
 ///
 /// 渲染器读的是**解析后**的值，`width="&#51;0000"` 在它眼里就是 30000。
 /// 这里不还原，等于给这条上限留了个后门。
-fn decode_char_refs(value: &str) -> String {
+/// 展开属性值里的引用：字符引用（`&#51;`）与文档自己声明的内部实体（`&n;`）。
+///
+/// 内部实体只展开一层、总量有上限：递归实体（billion laughs）不展开，展开
+/// 不了就当读不出——那份字节进不了渲染器，尺寸闸门不必替它操心。
+fn decode_refs(value: &str, entities: &[(String, String)]) -> String {
     if !value.contains('&') {
         return value.to_string();
     }
@@ -450,12 +488,18 @@ fn decode_char_refs(value: &str) -> String {
             out.push_str(tail);
             return out;
         };
-        match decode_entity(&tail[1..end]) {
-            Some(decoded) => {
-                out.push(decoded);
+        let name = &tail[1..end];
+        if let Some(decoded) = decode_entity(name) {
+            out.push(decoded);
+            rest = &tail[end + 1..];
+            continue;
+        }
+        match entities.iter().find(|(declared, _)| declared == name) {
+            Some((_, literal)) if out.len() + literal.len() <= MAX_ENTITY_EXPANSION => {
+                out.push_str(literal);
                 rest = &tail[end + 1..];
             }
-            None => {
+            _ => {
                 out.push('&');
                 rest = &tail[1..];
             }
@@ -463,6 +507,46 @@ fn decode_char_refs(value: &str) -> String {
     }
     out.push_str(rest);
     out
+}
+
+/// 展开后的实体文本上限：再多就是「读不出」，不是无限展开。
+const MAX_ENTITY_EXPANSION: usize = 4096;
+/// 内部实体声明最多认这么多个。
+const MAX_ENTITY_COUNT: usize = 32;
+
+/// 收文档里的内部实体声明（`<!ENTITY name "value">`）。
+///
+/// 只收字面量值（带引号的），参数实体与外部实体不收。渲染器（usvg）会解析
+/// DTD 并展开实体，所以闸门也得展开，否则 `width="&n;"` 在我们眼里是未知、
+/// 在渲染器眼里是 30000。
+fn internal_entities(text: &str) -> Vec<(String, String)> {
+    let mut entities = Vec::new();
+    let mut rest = text;
+    while let Some(index) = rest.find("<!ENTITY") {
+        let tail = &rest[index + "<!ENTITY".len()..];
+        let Some(name_end) = tail.find(char::is_whitespace) else {
+            break;
+        };
+        let name = tail[..name_end].trim().to_string();
+        let after_name = &tail[name_end..];
+        let Some(quote_start) = after_name.find(['"', '\'']) else {
+            break;
+        };
+        let quote = after_name.as_bytes()[quote_start];
+        let value_start = quote_start + 1;
+        let Some(value_end) = after_name[value_start..].find(quote as char) else {
+            break;
+        };
+        if name.is_empty() || entities.len() >= MAX_ENTITY_COUNT {
+            break;
+        }
+        entities.push((
+            name,
+            after_name[value_start..value_start + value_end].to_string(),
+        ));
+        rest = &after_name[value_start + value_end + 1..];
+    }
+    entities
 }
 
 fn decode_entity(entity: &str) -> Option<char> {
@@ -490,12 +574,24 @@ fn decode_entity(entity: &str) -> Option<char> {
 ///
 /// 解析不出来（`viewBox="0 0 100% 100%"` 这类）或宽高非正数时返回 `None`：
 /// 这一维按「读不出」处理，交给渲染器按容器算——刻意放行，不是漏判。
-fn view_box_size(value: &str) -> Option<(f64, f64)> {
-    let numbers: Vec<f64> = decode_char_refs(value)
-        .split(|character: char| character == ',' || character.is_whitespace())
-        .filter(|part| !part.is_empty())
-        .filter_map(|part| part.parse::<f64>().ok())
-        .collect();
+fn view_box_size(value: &str, entities: &[(String, String)]) -> Option<(f64, f64)> {
+    // SVG 的数字表允许相邻：`viewBox="0 0 30000+30000"` 是四个数，不是两个。
+    // 按空白/逗号切开再解析会丢掉第二个 30000，闸门就漏了。
+    let decoded = decode_refs(value, entities);
+    let mut numbers: Vec<f64> = Vec::with_capacity(4);
+    let mut rest = decoded.as_str();
+    while numbers.len() < 4 {
+        rest = rest
+            .trim_start_matches(|character: char| character.is_whitespace() || character == ',');
+        if rest.is_empty() {
+            break;
+        }
+        let Some((number, tail)) = split_number(rest) else {
+            break;
+        };
+        numbers.push(number);
+        rest = tail;
+    }
     match numbers.as_slice() {
         [_, _, width, height, ..] if *width > 0.0 && *height > 0.0 => Some((*width, *height)),
         _ => None,
@@ -715,6 +811,45 @@ mod tests {
         svg.push_str("x width=\"32\" height=\"32\"></svg>");
         let bytes = svg.as_bytes();
         assert!(svg_within_limit(bytes, MAX_IMAGE_EDGE));
+    }
+
+    /// 处理指令里也能藏假标签：指令跳到 `?>` 结束，不是第一个 `>`。
+    #[test]
+    fn a_decoy_svg_inside_a_processing_instruction_is_not_the_root() {
+        let svg = br#"<?probe > <svg width="32" height="32"> ?>
+<svg xmlns="http://www.w3.org/2000/svg" width="30000" height="30000"></svg>"#;
+        assert!(!svg_within_limit(svg, MAX_IMAGE_EDGE));
+    }
+
+    /// DOCTYPE 内部子集里的注释里也能藏假标签：`<!-- ]> ... -->` 里的 `]>` 不算
+    /// 子集结束。
+    #[test]
+    fn a_decoy_svg_inside_a_doctype_comment_is_not_the_root() {
+        let svg = br#"<!DOCTYPE svg [<!-- ]> <svg width="24" height="24"/> -->]>
+<svg xmlns="http://www.w3.org/2000/svg" width="30000" height="30000"/>"#;
+        assert!(!svg_within_limit(svg, MAX_IMAGE_EDGE));
+    }
+
+    /// 文档自己声明的内部实体：渲染器会展开，闸门也得展开。
+    #[test]
+    fn an_internal_entity_is_expanded_before_the_size_check() {
+        let svg = br#"<?xml version="1.0"?>
+<!DOCTYPE svg [<!ENTITY n "30000">]>
+<svg xmlns="http://www.w3.org/2000/svg" width="&n;" height="&n;"></svg>"#;
+        assert!(!svg_within_limit(svg, MAX_IMAGE_EDGE));
+        let svg = br#"<?xml version="1.0"?>
+<!DOCTYPE svg [<!ENTITY n "32">]>
+<svg xmlns="http://www.w3.org/2000/svg" width="&n;" height="&n;"></svg>"#;
+        assert!(svg_within_limit(svg, MAX_IMAGE_EDGE));
+    }
+
+    /// `viewBox` 的数字表允许相邻：`0 0 30000+30000` 是四个数。
+    #[test]
+    fn adjacent_signed_numbers_in_a_view_box_are_read_separately() {
+        let svg = br#"<svg viewBox="0 0 30000+30000" width="32" height="32"></svg>"#;
+        assert!(!svg_within_limit(svg, MAX_IMAGE_EDGE));
+        let svg = br#"<svg viewBox="0 0 32+32" width="32" height="32"></svg>"#;
+        assert!(svg_within_limit(svg, MAX_IMAGE_EDGE));
     }
 
     /// 带命名空间前缀的 SVG 也是矢量图；`<svgfoo>` 不是。

@@ -26,12 +26,13 @@ const CACHE_ITEMS: usize = 512;
 /// 解码边长向上取整到 64 的倍数（2 的幂会让像素数最多翻 4 倍）。
 const EDGE_STEP: u32 = 64;
 /// 解码边长上限：列表缩略图 40pt、卡片封面 156pt，最大的真实请求是歌词页那面
-/// 封面（`min(40vh, 30vw)`，3 倍屏约 1500 物理像素，会被钳到这里）。
+/// 封面（`min(40vh, 30vw)`，3 倍屏约 1500 物理像素）。
 ///
-/// 钳到 1024 是刻意的：源图本来就只落 1280，差的这一档肉眼看不出来（#357）。
+/// 钳到 2048：歌词页那面封面在 2560×1440 的窗口上是 576pt、3 倍屏 1728 物理
+/// 像素，钳到 1024 就是凭空少一档分辨率。单张纹理 2048²×4 = 16 MiB。
 /// 原先跟「原图 4096」一样取 4096，万一某处按大尺寸要图，缓存里就会留下一张
 /// 4096²×4 = 64 MiB 的纹理，八张并排就是半个 GB。
-const MAX_SAMPLE_EDGE: u32 = 1024;
+const MAX_SAMPLE_EDGE: u32 = 2048;
 
 type Key = (Resource, u32);
 
@@ -158,22 +159,30 @@ fn svg_render_scale(size: &sodam_core::decode::SvgSize, edge: u32) -> f32 {
     if edge == 0 {
         return 1.0;
     }
-    let Some(declared) = size.largest() else {
+    // 只有绝对尺寸能拿来算比例：`viewBox` 折算出来的、相对单位（`1em`）折算出来
+    // 的都是估计值，渲染器按自己的规则解析（`1em` = 12px），拿估计值算比例会
+    // 算出一个 0 像素的短边。
+    if !size.exact {
+        return 1.0;
+    }
+    let (Some(width), Some(height)) = (size.width, size.height) else {
         return 1.0;
     };
-    if declared <= 0.0 {
+    let shortest = width.min(height);
+    let longest = width.max(height);
+    if shortest <= 0.0 || longest <= 0.0 {
         return 1.0;
     }
-    let mut scale = (edge as f64 / declared).clamp(0.0, 1.0);
-    // 渲染器把比例乘 2（`SMOOTH_SVG_SCALE_FACTOR`）再取整，宽或高被截成 0 就
-    // 直接渲染失败（InvalidSize）。细长图（如 4096×1）要保底：短边至少 1 像素。
-    if let (Some(width), Some(height)) = (size.width, size.height) {
-        let shortest = width.min(height);
-        if shortest > 0.0 {
-            scale = scale.max(1.0 / (2.0 * shortest));
-        }
+    let target = edge as f64 / longest;
+    // 短边至少留 2 像素：渲染器按比例算像素时会取整，短边截成 0 就直接渲染
+    // 失败（InvalidSize）。这是对渲染器缩放的保守假设，不猜它的内部常数。
+    // 缩不到位（目标比例会把短边压到 2 像素以下）就不缩，交给渲染器按原尺寸画。
+    let floor = 2.0 / shortest;
+    if target < floor {
+        1.0
+    } else {
+        target.min(1.0) as f32
     }
-    scale as f32
 }
 
 /// 裁成中心正方形并缩到 `edge`；原图不大于 `edge`（或 `edge == 0`）时保持原样。
@@ -544,26 +553,28 @@ mod tests {
     }
 
     /// 细长图（4096×1）按目标边长缩下去会让短边被截成 0 像素，渲染直接失败：
-    /// 比例要保底到短边至少 1 像素（渲染器内部还会把比例乘 2）。
+    /// 缩不到短边 2 像素时干脆不缩，交给渲染器按原尺寸画。
     #[test]
-    fn svg_render_scale_keeps_the_short_side_at_least_one_pixel() {
-        let wide = sodam_core::decode::SvgSize {
-            width: Some(4096.0),
-            height: Some(1.0),
+    fn svg_render_scale_keeps_the_short_side_at_least_two_pixels() {
+        let exact = |width: f64, height: f64| sodam_core::decode::SvgSize {
+            width: Some(width),
+            height: Some(height),
+            exact: true,
         };
-        let scale = svg_render_scale(&wide, 256);
-        assert!(scale >= 0.5, "短边要留得住：{scale}");
-        let tall = sodam_core::decode::SvgSize {
-            width: Some(1.0),
-            height: Some(4096.0),
-        };
-        assert!(svg_render_scale(&tall, 256) >= 0.5, "竖着的细长图同理");
+        let wide = exact(4096.0, 1.0);
+        assert_eq!(svg_render_scale(&wide, 256), 1.0, "短边留不住就不缩");
+        let tall = exact(1.0, 4096.0);
+        assert_eq!(svg_render_scale(&tall, 256), 1.0, "竖着的细长图同理");
         // 正常比例不受影响。
-        let square = sodam_core::decode::SvgSize {
+        let square = exact(4096.0, 4096.0);
+        assert!((svg_render_scale(&square, 256) - 0.0625).abs() < 1e-6);
+        // 估计出来的尺寸（viewBox 折算、相对单位）不拿来算比例。
+        let estimated = sodam_core::decode::SvgSize {
             width: Some(4096.0),
             height: Some(4096.0),
+            exact: false,
         };
-        assert!((svg_render_scale(&square, 256) - 0.0625).abs() < 1e-6);
+        assert_eq!(svg_render_scale(&estimated, 256), 1.0);
     }
 
     fn decoded_1x1() -> Result<Arc<RenderImage>, ImageCacheError> {
