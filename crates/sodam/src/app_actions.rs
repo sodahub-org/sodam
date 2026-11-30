@@ -43,7 +43,8 @@ use std::time::SystemTime;
 use super::{
     apply_verify_window_result, status_label, verify_window_step, BatchUpgradeProgress, LoginState,
     Nav, QueueOrigin, Root, SceneModesState, VerifyWindowState, VerifyWindowStep,
-    QUEUE_STOPPED_TEXT, REMOTE_TEXT, RETRY_TEXT, ROW_BATCH, SAVE_TEXT, STARTUP_SAVE_TEXT,
+    QUEUE_STOPPED_TEXT, REMOTE_TEXT, RETRY_TEXT, ROW_BATCH, SAVE_TEXT, SIGNER_MEASURE_TIMEOUT_TEXT,
+    STARTUP_SAVE_TEXT,
 };
 use sodam_core::queue::{PlayMode, Queue};
 
@@ -199,7 +200,7 @@ where
             return Poll::Ready(result);
         }
         if let Poll::Ready(()) = timeout_task.as_mut().poll(task_cx) {
-            return Poll::Ready(Err(crate::app::SIGNER_MEASURE_TIMEOUT_TEXT.to_string()));
+            return Poll::Ready(Err(SIGNER_MEASURE_TIMEOUT_TEXT.to_string()));
         }
         Poll::Pending
     })
