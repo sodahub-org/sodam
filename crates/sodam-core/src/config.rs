@@ -1144,13 +1144,12 @@ impl Settings {
                         settings.signer_env_url = crate::signers::display_endpoint(target);
                     }
                 }
+                // 标记变了也要落盘：它记的是「env 的 token 目的地不明」，只在
+                // 内存里的话下次启动读盘又是 false，凭据就可能发给错的服务。
+                let unknown_changed = settings.signer_env_destination_unknown != unknown_before;
                 LoadOutcome::Loaded {
                     settings,
-                    // 标记变了也要落盘：它记的是「env 的 token 目的地不明」，只在
-                    // 内存里的话下次启动读盘又是 false，凭据就可能发给错的服务。
-                    migrated: migrated
-                        || signers_migrated
-                        || settings.signer_env_destination_unknown != unknown_before,
+                    migrated: migrated || signers_migrated || unknown_changed,
                 }
             }
             Err(error) => LoadOutcome::Corrupt { error },
