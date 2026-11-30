@@ -1120,6 +1120,7 @@ impl Settings {
                 // 「env 的 token 是给哪台服务的」，一个 env 都没设时写它们没有意义，
                 // 写进去反而会卡住以后——用户把地址改对了、只给 token 也绑不上，
                 // 只能去设置页手动选一次服务。
+                let unknown_before = settings.signer_env_destination_unknown;
                 if env_url_present || env_token_present {
                     let destination_known = if env_url_rejected {
                         // env 指的地址没过校验：token 原本是给那台服务的，目的地不明。
@@ -1145,7 +1146,11 @@ impl Settings {
                 }
                 LoadOutcome::Loaded {
                     settings,
-                    migrated: migrated || signers_migrated,
+                    // 标记变了也要落盘：它记的是「env 的 token 目的地不明」，只在
+                    // 内存里的话下次启动读盘又是 false，凭据就可能发给错的服务。
+                    migrated: migrated
+                        || signers_migrated
+                        || settings.signer_env_destination_unknown != unknown_before,
                 }
             }
             Err(error) => LoadOutcome::Corrupt { error },
