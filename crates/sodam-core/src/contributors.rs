@@ -351,7 +351,7 @@ fn log_fetch_rejected(event: &str, content_type: &str, bytes: usize) {
         LogTopic::App,
         event,
         &[
-            ("content_type", content_type.as_str()),
+            ("content_type", content_type),
             ("read_bytes", read_bytes.as_str()),
         ],
     );
