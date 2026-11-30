@@ -226,9 +226,11 @@ pub mod linux {
                 return Vec::new();
             };
             let stamp = cover_stamp(path);
-            if let Some((cached, cached_stamp, data)) = self.cover_cache.borrow().as_ref() {
-                if cached == path && cached_stamp == &stamp {
-                    return data.clone();
+            if let Some(stamp) = stamp.as_ref() {
+                if let Some((cached, cached_stamp, data)) = self.cover_cache.borrow().as_ref() {
+                    if cached == path && cached_stamp == stamp {
+                        return data.clone();
+                    }
                 }
             }
             // 读不到文件（正被占用、正在清理）不当失败结论，下次再试；解不出来
@@ -255,7 +257,10 @@ pub mod linux {
                 },
                 Err(_) => return Vec::new(),
             };
-            *self.cover_cache.borrow_mut() = Some((path.clone(), stamp, data.clone()));
+            // 元数据读不到就别落缓存：只这一次解码，下次元数据恢复了再入账。
+            if let Some(stamp) = stamp {
+                *self.cover_cache.borrow_mut() = Some((path.clone(), stamp, data.clone()));
+            }
             data
         }
 
@@ -495,19 +500,26 @@ pub fn create_status_item(
         caption_item.set_enabled(state.has_track);
         let cover = state.cover_path.as_ref().and_then(|path| {
             let stamp = cover_stamp(path);
-            if let Some((cached, cached_stamp, icon)) = cover_cache.as_ref() {
-                if cached == path && cached_stamp == &stamp {
-                    return icon.clone();
+            if let Some(stamp) = stamp.as_ref() {
+                if let Some((cached, cached_stamp, icon)) = cover_cache.as_ref() {
+                    if cached == path && cached_stamp == stamp {
+                        return icon.clone();
+                    }
                 }
             }
             match cover_icon(path) {
                 CoverIcon::Ready(icon) => {
-                    cover_cache = Some((path.clone(), stamp, Some(icon.clone())));
+                    // 元数据读不到就不写缓存，下次再试（别拿全 None 的戳把缓存钉死）。
+                    if let Some(stamp) = stamp {
+                        cover_cache = Some((path.clone(), stamp, Some(icon.clone())));
+                    }
                     Some(icon)
                 }
                 CoverIcon::DecodeFailed | CoverIcon::IconFailed => {
                     // 这份内容解不出来：记下来，等文件换了（mtime 或长度变了）再试。
-                    cover_cache = Some((path.clone(), stamp, None));
+                    if let Some(stamp) = stamp {
+                        cover_cache = Some((path.clone(), stamp, None));
+                    }
                     None
                 }
                 // 读不到（文件正被占用或清理）：不记，下次再试。
@@ -546,12 +558,16 @@ struct CoverStamp {
 }
 
 /// 取一个封面文件的「版本」：修改时间 + 长度。
-fn cover_stamp(path: &std::path::Path) -> CoverStamp {
-    let meta = std::fs::metadata(path).ok();
-    CoverStamp {
-        modified: meta.as_ref().and_then(|meta| meta.modified().ok()),
-        len: meta.as_ref().map(|meta| meta.len()),
-    }
+///
+/// 读不到元数据（网络盘、刚 rename 完、权限短暂抖动）返回 `None`——那是「暂时
+/// 读不到」，不是这份内容的结论。调用方据此不写缓存，下次再试；否则一个全
+/// `None` 的版本戳写进缓存后，元数据恢复时戳就变了，缓存永远命中不了。
+fn cover_stamp(path: &std::path::Path) -> Option<CoverStamp> {
+    let meta = std::fs::metadata(path).ok()?;
+    Some(CoverStamp {
+        modified: meta.modified().ok(),
+        len: Some(meta.len()),
+    })
 }
 
 /// 封面读不出来只影响那一行，但不留痕的话没人知道是超限还是文件坏了

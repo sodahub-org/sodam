@@ -1268,14 +1268,18 @@ pub(crate) fn discard_staged_family(target: &Path) {
         // 盘上，下次播放再判一遍。只记「超限」一条日志的话，看不出它还在。
         if let Err(err) = std::fs::remove_file(&path) {
             if err.kind() != std::io::ErrorKind::NotFound {
+                // 与 `stage_cleanup_failed` 一样只打文件名：完整路径会把用户目录
+                // 带进日志。`String` 先绑到 `let` 上再取 `as_str()`，别借临时值。
+                let file = path
+                    .file_name()
+                    .map(|name| name.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                let error = err.to_string();
                 crate::log_outlet::log_event(
                     crate::log_outlet::LogLevel::Warn,
                     crate::log_outlet::LogTopic::App,
                     "staged_discard_failed",
-                    &[
-                        ("path", path.to_string_lossy().as_ref()),
-                        ("error", err.to_string().as_str()),
-                    ],
+                    &[("file", file.as_str()), ("error", error.as_str())],
                 );
             }
         }
