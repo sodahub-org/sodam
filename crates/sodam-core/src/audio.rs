@@ -20,10 +20,10 @@ use crate::models::TrackItem;
 use crate::session::CachedTrack;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-/// 曲目与设备这两类用户说法收在下面两条常量里：它们描述「用户现在能做什么」，
-/// 不复述驱动/解码器原文。
+/// `TRACK_FILE_UNREADABLE` / `AUDIO_DEVICE_UNAVAILABLE` 这两条文案的约定：
+/// 描述「用户现在能做什么」，不复述驱动/解码器原文。
 ///
-/// 技术原文一律进 `log_engine_failure`。文案不许承诺引擎没在做的事——「正在重新获取」
+/// 技术原文一律进日志。文案不许承诺引擎没在做的事——「正在重新获取」
 /// 就不实：本地文件失效之后没有任何自动重取，要用户按下播放才会重新取流。
 /// `AUDIO_THREAD_GONE` 是音频线程退出时的兜底文案，按 i18n 词典原样匹配，结尾不带句号。
 const TRACK_FILE_UNREADABLE: &str = "这首歌的文件读不出来，请重新播放。";
