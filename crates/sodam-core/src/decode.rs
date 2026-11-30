@@ -3,7 +3,7 @@
 //! 宽高上限（[`MAX_IMAGE_EDGE`]）和输出缓冲预算（[`MAX_DECODE_BYTES`]）收在
 //! 一起，超限的字节一律当解码失败，界面显示占位图，不会把内存吃满。
 //!
-//! 矢量图没有像素，先读它声明的尺寸（[`svg_within_limit`]）：真按 30000×30000
+//! 矢量图没有像素，先读它声明的尺寸（[`svg_verdict`]）：真按 30000×30000
 //! 去渲就是几个 GB，宁可这张图不显示。
 //!
 //! 别绕过这里直接调 `image::load_from_memory` 一类函数：`clippy.toml` 把它们
@@ -63,16 +63,11 @@ pub fn image_bytes_with_format(
 pub struct SvgSize {
     pub width: Option<f64>,
     pub height: Option<f64>,
-    /// 宽高都来自**绝对长度**（`width` / `height` 属性里的 px 之类）。
-    ///
-    /// 走 `viewBox` 折算或相对单位（`1em`）折算出来的尺寸只是估计值：渲染器
-    /// 按自己的规则解析（`1em` = 12px），拿估计值算渲染比例会算出 0 像素的短边。
-    pub exact: bool,
     /// 两维都能当成**渲染尺寸**来算比例：绝对长度，或百分比按 `viewBox` 折算
     /// （渲染器对百分比也是拿 `viewBox` 当内禀尺寸）。
     ///
     /// 相对单位（`1em` / `ex`）退回 `viewBox` 得到的不算——那不是渲染器真正会
-    /// 用的尺寸。`exact` 为真时 `scaled` 一定为真；反过来不一定。
+    /// 用的尺寸，拿它算比例会算出 0 像素的短边。
     pub scaled: bool,
 }
 
@@ -96,6 +91,9 @@ pub enum SvgVerdict {
     TooLarge,
     /// 连开标签都读不到：这份字节不是可用的矢量图。
     NotSvg,
+    /// 声明清单不放心（参数实体、实体条数超上限）：拒绝，但成因跟尺寸、跟
+    /// 「不是矢量图」都不是一回事，调用方的文案要分开说。
+    Unsupported,
 }
 
 /// 矢量图声明的尺寸；读不出来返回 `None`。
@@ -111,8 +109,8 @@ pub fn svg_declared_size(bytes: &[u8]) -> Option<SvgSize> {
 
 /// 矢量图能不能交给渲染器，以及为什么不能。
 ///
-/// 尺寸超限与「压根不是矢量图」是两回事：调用方给用户的提示要分开说，
-/// 不然「不是矢量图」会被引到尺寸上限上去。
+/// 尺寸超限、声明清单不放心、与「压根不是矢量图」是三种不同的原因：
+/// 调用方给用户的提示要分开说，不然会把人往尺寸上限上引。
 pub fn svg_verdict(bytes: &[u8], max_edge: u32) -> SvgVerdict {
     let cap = f64::from(max_edge);
     match probe_svg(bytes) {
@@ -127,9 +125,7 @@ pub fn svg_verdict(bytes: &[u8], max_edge: u32) -> SvgVerdict {
         }
         SvgProbe::Undeclared => SvgVerdict::Within(SvgSize::default()),
         SvgProbe::NotSvg => SvgVerdict::NotSvg,
-        // 可疑声明按「超限」这一类拒绝：调用方对 TooLarge 已有成熟的拒绝处理，
-        // 也没必要为它单开一条跨 crate 的成因。
-        SvgProbe::Unsupported => SvgVerdict::TooLarge,
+        SvgProbe::Unsupported => SvgVerdict::Unsupported,
     }
 }
 
@@ -188,8 +184,6 @@ fn probe_svg(bytes: &[u8]) -> SvgProbe {
     let height_length =
         attr(&attrs, "height").map_or(Length::Unknown, |value| parse_length(value, &entities));
     let view_box = attr(&attrs, "viewBox").and_then(|value| view_box_size(value, &entities));
-    let width = width_length;
-    let height = height_length;
 
     // 百分比接 viewBox 的对应边折算；相对单位（em / ex）算不出像素，当没写。
     // 负的长度按「读不出」处理：规范里这种值不渲染，放行无害；带着负数去比
@@ -201,24 +195,20 @@ fn probe_svg(bytes: &[u8]) -> SvgProbe {
         Length::Unknown => None,
     };
     // 解不出来的那一维退回 viewBox 的对应边：它不精确，但比放行安全。
-    let resolved_width = resolve(width, view_box.map(|(width, _)| width));
-    let resolved_height = resolve(height, view_box.map(|(_, height)| height));
+    let resolved_width = resolve(width_length, view_box.map(|(width, _)| width));
+    let resolved_height = resolve(height_length, view_box.map(|(_, height)| height));
     let width = resolved_width.or(view_box.map(|(width, _)| width));
     let height = resolved_height.or(view_box.map(|(_, height)| height));
 
     if width.is_none() && height.is_none() {
         return SvgProbe::Undeclared;
     }
-    // 绝对长度才算「精确」：相对单位与百分比折算出来的都是估计值。
-    let exact = matches!(width_length, Length::Px(value) if value > 0.0)
-        && matches!(height_length, Length::Px(value) if value > 0.0);
     // 能拿来算渲染比例的两维：绝对长度，或百分比按 viewBox 折算（渲染器同样
     // 拿 viewBox 当内禀尺寸）。相对单位退回 viewBox 的不算，那是假尺寸。
     let scaled = resolved_width.is_some() && resolved_height.is_some();
     SvgProbe::Declared(SvgSize {
         width,
         height,
-        exact,
         scaled,
     })
 }
@@ -553,8 +543,9 @@ const MAX_ENTITY_COUNT: usize = 32;
 ///   一并丢掉——渲染器未必跟这里一样容错，丢一条就等于放行一个大值。
 ///
 /// 返回 `None` 表示这份声明清单「不放心」，整份按可疑拒绝：
-/// * 参数实体（`<!ENTITY % name ...>`）：我们不解析它，但渲染器可能会认，
-///   认了就可能跟我们读到的值打架；
+/// * 参数实体（`<!ENTITY % name ...>`）：它能在 DTD 里展开成我们看不见的普通
+///   实体声明（如 `<!ENTITY % d '<!ENTITY n "30000">'>%d;`），那条声明收不到，
+///   就会把大值当成「没声明尺寸」放行；
 /// * 声明多到超过 [`MAX_ENTITY_COUNT`]：再收下去就要担心名额被诱饵挤占。
 fn internal_entities(text: &str) -> Option<Vec<(String, String)>> {
     const KEYWORD: &str = "<!ENTITY";
@@ -572,8 +563,8 @@ fn internal_entities(text: &str) -> Option<Vec<(String, String)>> {
             }
         }
         let after = &rest[index + KEYWORD.len()..];
-        // 参数实体：渲染器可能把 `%` 后面的名字当成实体认，跟我们读到的值对不上，
-        // 直接判可疑。
+        // 参数实体不在正文里用 `%name;`，正文的 `&name;` 只认普通实体；但它能
+        // 在 DTD 里展开成我们看不见的普通实体声明（把大值藏起来），所以直接判可疑。
         if after.trim_start().starts_with('%') {
             return None;
         }
@@ -778,6 +769,18 @@ mod tests {
         assert!(svg_within_limit(svg, MAX_IMAGE_EDGE));
     }
 
+    /// `scaled` 要由 probe 真算出来：绝对长度、百分比按 viewBox 折算都算「能缩」，
+    /// 相对单位（em）退回 viewBox 的不算（那些用例手搓 SvgSize 盖不到这一层）。
+    #[test]
+    fn scaled_flag_reflects_how_the_size_was_resolved() {
+        let px = br#"<svg width="64" height="64"></svg>"#;
+        assert!(svg_declared_size(px).expect("读出尺寸").scaled);
+        let percent = br#"<svg width="100%" height="100%" viewBox="0 0 800 200"></svg>"#;
+        assert!(svg_declared_size(percent).expect("读出尺寸").scaled);
+        let em = br#"<svg width="1em" height="1em" viewBox="0 0 800 200"></svg>"#;
+        assert!(!svg_declared_size(em).expect("读出尺寸").scaled);
+    }
+
     /// 渲染器认 CSS 绝对单位：`30000pt` 是 40000px，不能当成「读不出」放行。
     #[test]
     fn absolute_units_are_converted_before_the_check() {
@@ -962,8 +965,7 @@ mod tests {
         assert!(!svg_within_limit(svg.as_bytes(), MAX_IMAGE_EDGE));
     }
 
-    /// 参数实体（`<!ENTITY % n ...>`）我们不解析，但渲染器可能把 `%` 后面的名字当实体，
-    /// 和我们读到的 `n="32"` 打架：按可疑拒绝，别当 32 放行。
+    /// 参数实体能展开成我们看不见的普通实体声明（把大值藏起来）：按可疑拒绝。
     #[test]
     fn a_parameter_entity_is_rejected() {
         let svg = br#"<?xml version="1.0"?>

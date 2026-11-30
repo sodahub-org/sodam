@@ -236,7 +236,7 @@ TrackItem + cache path
     文档当没图）；声明的画布还要在 4096 以内（`decode::svg_within_limit`），超限的图读盘
     拒收时顺手删掉，免得每次进设置页都读满再拒一次。读盘拒收记 Warn
     `contributors_disk_rejected`（`empty` / `oversize` / `read_error` / `no_mtime` /
-    `not_svg` / `svg_too_large`）。
+    `not_svg` / `svg_too_large` / `svg_unreadable` / `svg_unsupported`）。
   - **过期时间（TTL）与清理**：TTL 为 86400 秒（24 小时，`CONTRIBUTORS_TTL`），年龄取文件
     `mtime` 且读盘不刷新它，新鲜度复用 `cache::aged_out`（时钟回拨按未过期算）。启动时不
     预取；手头没图进入设置页先读盘，未满 86400 秒直接显示不出网，满 86400 秒先挂旧图再出网

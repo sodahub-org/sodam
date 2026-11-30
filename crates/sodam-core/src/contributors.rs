@@ -242,6 +242,14 @@ fn read_cached_svg(path: &Path) -> Option<(Vec<u8>, SystemTime)> {
             contributors_disk_rejected("svg_unreadable", error.as_deref());
             return None;
         }
+        crate::decode::SvgVerdict::Unsupported => {
+            // 声明里有我们处理不了的东西（参数实体、实体超上限）：同样不能交给
+            // 渲染器，也不该一直留在盘上。成因既不是「超尺寸」也不是「不是 SVG」，
+            // 单独记一个原因，别把排查方向带偏。
+            let error = std::fs::remove_file(path).err().map(|err| err.to_string());
+            contributors_disk_rejected("svg_unsupported", error.as_deref());
+            return None;
+        }
     }
     Some((bytes, modified))
 }
@@ -412,6 +420,11 @@ pub fn fetch_contributors_svg() -> Option<Vec<u8>> {
         crate::decode::SvgVerdict::NotSvg => {
             // 同上：`is_svg` 已经过了，这是尺寸读不出来，不是「不是矢量图」。
             log_fetch_rejected("contributors_svg_unreadable", &content_type, bytes.len());
+            return None;
+        }
+        crate::decode::SvgVerdict::Unsupported => {
+            // 声明里有处理不了的 DTD/实体：拒收，跟尺寸、跟「不是 SVG」都分开记。
+            log_fetch_rejected("contributors_svg_unsupported", &content_type, bytes.len());
             return None;
         }
     }

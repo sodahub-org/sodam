@@ -100,6 +100,12 @@ impl Asset for CoverLoader {
                             "不是可识别的矢量图，已跳过渲染".into(),
                         ));
                     }
+                    sodam_core::decode::SvgVerdict::Unsupported => {
+                        log_svg_rejected("unsupported_dtd", &source.resource, source.edge);
+                        return Err(ImageCacheError::Asset(
+                            "矢量图声明里有无法处理的 DTD/实体，已跳过渲染".into(),
+                        ));
+                    }
                 };
                 // 按显示尺寸渲染：声明画布比目标边长大就按比例缩小，
                 // 否则一张 4096×4096 的矢量图会渲出 64 MiB 的纹理。
@@ -557,24 +563,22 @@ mod tests {
     /// 缩不到短边 2 像素时干脆不缩，交给渲染器按原尺寸画。
     #[test]
     fn svg_render_scale_keeps_the_short_side_at_least_two_pixels() {
-        let exact = |width: f64, height: f64| sodam_core::decode::SvgSize {
+        let px = |width: f64, height: f64| sodam_core::decode::SvgSize {
             width: Some(width),
             height: Some(height),
-            exact: true,
             scaled: true,
         };
-        let wide = exact(4096.0, 1.0);
+        let wide = px(4096.0, 1.0);
         assert_eq!(svg_render_scale(&wide, 256), 1.0, "短边留不住就不缩");
-        let tall = exact(1.0, 4096.0);
+        let tall = px(1.0, 4096.0);
         assert_eq!(svg_render_scale(&tall, 256), 1.0, "竖着的细长图同理");
         // 正常比例不受影响。
-        let square = exact(4096.0, 4096.0);
+        let square = px(4096.0, 4096.0);
         assert!((svg_render_scale(&square, 256) - 0.0625).abs() < 1e-6);
         // 相对单位（`1em`）退回 viewBox 得到的是假尺寸，不拿来算比例。
         let estimated = sodam_core::decode::SvgSize {
             width: Some(4096.0),
             height: Some(4096.0),
-            exact: false,
             scaled: false,
         };
         assert_eq!(svg_render_scale(&estimated, 256), 1.0);
@@ -583,7 +587,6 @@ mod tests {
         let percent = sodam_core::decode::SvgSize {
             width: Some(4096.0),
             height: Some(4096.0),
-            exact: false,
             scaled: true,
         };
         assert!((svg_render_scale(&percent, 256) - 0.0625).abs() < 1e-6);
