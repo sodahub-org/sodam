@@ -1524,7 +1524,7 @@ pub(crate) fn settings_view(
                                     root.localized(
                                         "签名服务：{}",
                                         &[root.language.localized_or_raw(
-                                            &sodam_core::signers::signer_display_name(
+                                            sodam_core::signers::signer_display_name(
                                                 &root.settings.signer_url,
                                             ),
                                         )],

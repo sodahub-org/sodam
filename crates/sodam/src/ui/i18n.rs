@@ -1265,15 +1265,17 @@ mod tests {
     #[test]
     fn localized_or_raw_translates_dictionary_keys_only() {
         assert_eq!(
-            Language::English.localized_or_raw(sodam_core::signers::INVALID_SIGNER_DISPLAY),
+            Language::English
+                .localized_or_raw(sodam_core::signers::INVALID_SIGNER_DISPLAY.to_string()),
             "Invalid address"
         );
         assert_eq!(
-            Language::English.localized_or_raw("signer.example.com"),
+            Language::English.localized_or_raw("signer.example.com".to_string()),
             "signer.example.com"
         );
         assert_eq!(
-            Language::Chinese.localized_or_raw(sodam_core::signers::INVALID_SIGNER_DISPLAY),
+            Language::Chinese
+                .localized_or_raw(sodam_core::signers::INVALID_SIGNER_DISPLAY.to_string()),
             "无效地址"
         );
     }
