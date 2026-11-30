@@ -10,8 +10,9 @@ name: Audit
 # 忽略名单在 .cargo/audit.toml，每条都写了理由。
 
 on:
-  # 只跟依赖和审计配置：动依赖通常会动 Cargo.lock，不会漏；Cargo.toml 里改
-  # lints、features 这类不动锁文件的就不跑。漏洞库更新而仓库没动的交给定时任务。
+  # 跟着依赖和审计配置走：改依赖必然改 Cargo.lock（CI 用 --locked 跑，不同步锁文件
+  # 会直接红），改 Cargo.toml 里 lints、features 这类不动锁文件的就不跑；改这份
+  # workflow 或用忽略名单也要跑一次。漏洞库更新而仓库没动的交给定时任务（最坏等一周）。
   push:
     branches: [main]
     paths:
