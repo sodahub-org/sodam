@@ -249,21 +249,16 @@ impl PlaybackEngine {
         sequence
     }
 
-    /// 发命令；音频线程已退出时把错误写进快照并返回 `false`。
-    fn send(&self, command: Command) -> bool {
-        match self.tx.send(command) {
-            Ok(()) => true,
-            Err(err) => {
-                let message = "音频线程已退出，请重启应用".to_string();
-                if let Command::Load {
-                    track, sequence, ..
-                } = err.0
-                {
-                    load_failed(&self.snapshot, &track, sequence, message);
-                } else {
-                    set_error(&self.snapshot, message);
-                }
-                false
+    fn send(&self, command: Command) {
+        if let Err(err) = self.tx.send(command) {
+            let message = "音频线程已退出，请重启应用".to_string();
+            if let Command::Load {
+                track, sequence, ..
+            } = err.0
+            {
+                load_failed(&self.snapshot, &track, sequence, message);
+            } else {
+                set_error(&self.snapshot, message);
             }
         }
     }
@@ -284,7 +279,7 @@ impl PlaybackEngine {
         self.send(Command::Stop { forget: false });
     }
 
-    /// 停止播放，并把曲目身份从快照里清掉（`stop` 只停音频，身份还留着）。
+    /// 停止播放，并把曲目身份和错误文案从快照里清掉（`stop` 只停音频，这些还留着）。
     ///
     /// 先发 Stop 再同步清快照：Stop 排在已有装载之后，音频线程处理完它才算
     /// 真正忘掉；同步清让发命令到处理之间心跳也读不到旧曲目。
@@ -301,11 +296,13 @@ impl PlaybackEngine {
                 snap.forget_requested
             })
             .unwrap_or(1);
-        let sent = self.send(Command::Stop { forget: true });
+        let sent = self.tx.send(Command::Stop { forget: true }).is_ok();
         if let Ok(mut snap) = self.snapshot.lock() {
             clear_playback_state(&mut snap);
             if !sent {
-                // 没有音频线程会来处理 Stop，忘掉在同步清里就算落地。
+                // 没有音频线程会来处理 Stop：忘掉在同步清里就算落地，
+                // 顺手把「音频线程已退出」写给界面（上面那遍清会连错误一起清掉）。
+                record_error(&mut snap, "音频线程已退出，请重启应用".to_string());
                 snap.forget_seq = target;
             }
         }
@@ -397,12 +394,13 @@ fn stop_playback_state(snap: &mut PlaybackSnapshot) {
     snap.position_seconds = 0.0;
 }
 
-/// 停止播放态并把曲目身份清空（track_id/title/quality/duration 归零）。
+/// 停止播放态、清掉曲目身份/时长和错误文案（进度由 `stop_playback_state` 归零）。
 ///
 /// UI 线程（`stop_and_forget`）和音频线程（`Stop { forget: true }`）共用的同一份。
 fn clear_playback_state(snap: &mut PlaybackSnapshot) {
     stop_playback_state(snap);
     forget_current_track(snap);
+    snap.error.clear();
 }
 
 fn load_failed(
@@ -1436,7 +1434,6 @@ mod tests {
         // 命令是异步的：这里没有音频线程消费，`stop_and_forget` 返回时快照
         // 必须已经被同步清空。`_rx` 要活到测试结束；写成 `_` 会立刻丢掉接收端，
         // send 失败走 `record_error`，playing/finished 的断言就测不出同步清。
-        // 错误字段不在断言范围：这条路径不写 error。
         let (tx, _rx) = channel();
         let engine = PlaybackEngine {
             tx,
@@ -1451,6 +1448,7 @@ mod tests {
                 preview: true,
                 finished: true,
                 seek_pending: true,
+                error: "旧账号的错误".into(),
                 ..Default::default()
             })),
             next_load: AtomicU64::new(1),
@@ -1472,6 +1470,7 @@ mod tests {
         assert!(!soon.finished, "完成标记同步归零");
         assert!(!soon.seek_pending, "跳转中标记同步归零");
         assert_eq!(soon.position_seconds, 0.0, "进度同步归零");
+        assert!(soon.error.is_empty(), "旧账号的错误文案跟曲目身份一起清");
     }
 
     #[test]
