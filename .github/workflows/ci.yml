@@ -28,7 +28,8 @@ jobs:
           components: clippy
 
       # 验证 clippy.toml 里的每条禁令路径都能真的命中：路径写错时 clippy 不会报错，
-      # 禁令会悄悄失效。探针里每条各写一次违规调用，命中数少于禁令条目数就失败。
+      # 禁令会悄悄失效。探针里每条各写一次违规调用、再加一条 style 对照，
+      # 命中数对不上（等于 条目数+1）就失败。
       - name: clippy.toml 的禁令必须真的拦得住
         run: |
           set -euo pipefail
@@ -268,21 +269,22 @@ jobs:
             echo "::error::没从 crates/sodam-core/Cargo.toml 解析出 image 依赖：解码禁令自检失去意义，请确认 image 依赖还在"
             exit 1
           fi
-          # 命中数下限 = clippy.toml 条目数 + 1：每条路径各犯一次，再加一条
+          # 预期命中数 = clippy.toml 条目数 + 1：每条路径各犯一次，再加一条
           # `#[allow(clippy::style)]` 的对照（style 压不住 disallowed_methods，仍应报）。
-          # 断的是「等于」不是下限：新加禁令漏补调用、或组归属变了，都会对不上。
-          expected="$(python3 - <<'COUNT'
+          # 断的是「等于」：新加禁令漏补调用、或组归属变了，都会对不上。
+          count="$(python3 - <<'COUNT'
           import tomllib
 
           with open("clippy.toml", "rb") as handle:
               config = tomllib.load(handle)
-          print(len(config.get("disallowed-methods", [])) + 1)
+          print(len(config.get("disallowed-methods", [])))
           COUNT
           )"
-          if [ -z "$expected" ] || [ "$expected" -eq 0 ]; then
-            echo "::error::没从 clippy.toml 读到 disallowed-methods 条目"
+          if [ -z "$count" ] || [ "$count" -eq 0 ]; then
+            echo "::error::clippy.toml 里没有 disallowed-methods 条目：禁令名单空了，先确认是不是被误删"
             exit 1
           fi
+          expected=$((count + 1))
           probe="$(mktemp -d)"
           {
             echo '[package]'
