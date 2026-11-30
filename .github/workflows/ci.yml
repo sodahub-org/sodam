@@ -27,8 +27,8 @@ jobs:
         with:
           components: clippy
 
-      # 验证 clippy.toml 里的三条禁令路径能真的命中：路径写错时 clippy 不会报错，
-      # 禁令会悄悄失效。这里各写一次违规调用，命中不足 3 条就失败。
+      # 验证 clippy.toml 里的四条禁令路径能真的命中：路径写错时 clippy 不会报错，
+      # 禁令会悄悄失效。这里各写一次违规调用，命中不足 4 条就失败。
       - name: clippy.toml 的禁令必须真的拦得住
         run: |
           set -euo pipefail
@@ -46,9 +46,9 @@ jobs:
               exit 1
             fi
           done
-          # 放行点：只允许出现在这几个文件里，而且必须是函数级 `#[allow(...)]`
-          # 或 `#[cfg(test)]` 模块里的模块级放行——crate 顶部的 `#![allow(...)]`
-          # 会把整个 crate 的禁令关掉，文件名单却一个字没变。
+          # 放行点：只允许出现在这几个文件里，而且不能是 crate 级的
+          # `#![allow(...)]`——那种写法会把整个 crate 的禁令关掉，文件名单却
+          # 一个字没变。内层属性看它所在的作用域：不在任何 mod 块里 = 文件顶层。
           python3 - <<'GUARD'
           import pathlib, sys
 
@@ -58,25 +58,60 @@ jobs:
               "crates/sodam/src/main.rs",
               "crates/sodam/src/tray.rs",
           }
+
+
+          def without_noise(line):
+              """去掉注释与字符串字面量：注释里提到 allow 不算放行，
+              字符串里的花括号也不算作用域。"""
+              out = []
+              quote = None
+              index = 0
+              while index < len(line):
+                  char = line[index]
+                  if quote:
+                      if char == chr(92):
+                          index += 2
+                          continue
+                      if char == quote:
+                          quote = None
+                      index += 1
+                      continue
+                  if char in chr(34) + chr(39):
+                      quote = char
+                      index += 1
+                      continue
+                  if char == "/" and index + 1 < len(line) and line[index + 1] == "/":
+                      break
+                  out.append(char)
+                  index += 1
+              return "".join(out)
+
+
           hits = {}
           for path in sorted(pathlib.Path("crates").rglob("*.rs")):
               name = path.as_posix()
-              for number, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
-                  if "allow(clippy::disallowed_methods)" not in line:
-                      continue
-                  hits.setdefault(name, []).append(number)
-                  inner = line.lstrip().startswith("#![")
-                  if inner and not line[:1].isspace():
-                      print(f"::error::{name}:{number} 是 crate 级的放行，会把整个 crate 的禁令关掉")
-                      sys.exit(1)
-          if set(hits) != allowed_files:
-              print(f"::error::解码禁令的放行点变了：现在在 {sorted(hits)}，只允许在 {sorted(allowed_files)}")
-              sys.exit(1)
+              depth = 0
+              for number, raw in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+                  line = without_noise(raw)
+                  if "allow(clippy::disallowed_methods)" in line:
+                      hits.setdefault(name, []).append(number)
+                      if line.lstrip().startswith("#![") and depth == 0:
+                          print(f"::error::{name}:{number} 是 crate 级放行，会把整个 crate 的禁令关掉")
+                          sys.exit(1)
+                  depth += line.count("{") - line.count("}")
           if not hits:
               print("::error::解码禁令一个放行点都没有了：确认是有意为之")
               sys.exit(1)
+          if set(hits) != allowed_files:
+              print(f"::error::解码禁令的放行点变了：现在在 {sorted(hits)}，只允许在 {sorted(allowed_files)}")
+              sys.exit(1)
           print("放行点检查通过：" + str(hits))
           GUARD
+          image_spec="$(grep -m1 '^image = ' crates/sodam-core/Cargo.toml | sed 's/^image = //')"
+          if [ -z "$image_spec" ]; then
+            echo "::error::没从 crates/sodam-core/Cargo.toml 抄到 image 依赖行"
+            exit 1
+          fi
           probe="$(mktemp -d)"
           {
             echo '[package]'
@@ -87,7 +122,7 @@ jobs:
             echo '[dependencies]'
             # 与主仓同一个 image 依赖（版本与 feature 都一致），探针验的才是主仓
             # 真正在用的那一份。
-            printf 'image = %s\n' "$(grep -m1 '^image = ' crates/sodam-core/Cargo.toml | sed 's/^image = //')"
+            printf 'image = %s\n' "$image_spec"
           } > "$probe/Cargo.toml"
           cp clippy.toml "$probe/clippy.toml"
           mkdir -p "$probe/src"
@@ -107,7 +142,7 @@ jobs:
           cd "$probe"
           cargo clippy > clippy.log 2>&1 || true
           cat clippy.log
-          if grep -qE 'could not compile|error\[E' clippy.log; then
+          if grep -qE 'could not compile|error\[E|failed to parse manifest|no such command|failed to run custom build command' clippy.log; then
             echo "::error::探针 crate 自己没编起来，先查上面这段日志，不是禁令路径的问题"
             exit 1
           fi

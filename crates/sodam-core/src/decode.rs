@@ -626,6 +626,22 @@ mod tests {
         assert_eq!(size.height, Some(32.0));
     }
 
+    /// viewBox 的宽高非正数时整份 viewBox 作废（按「读不出尺寸」处理）。
+    ///
+    /// SVG 规范里这种 viewBox 本来就不渲染，放行说得过去——正因为是刻意跳过
+    /// 判断，更要用测试把意图写死，别让后人当成漏判给「修」回去。
+    #[test]
+    fn a_view_box_with_a_non_positive_side_is_treated_as_undeclared() {
+        let svg = br#"<svg viewBox="0 0 -30000 -30000"></svg>"#;
+        assert!(svg_within_limit(svg, MAX_IMAGE_EDGE));
+        let size = svg_declared_size(svg);
+        assert_eq!(
+            size.map(|size| size.largest()),
+            None,
+            "非正的 viewBox 读不出尺寸"
+        );
+    }
+
     /// 带命名空间前缀的 SVG 也是矢量图；`<svgfoo>` 不是。
     #[test]
     fn a_namespaced_svg_is_still_a_vector_image() {

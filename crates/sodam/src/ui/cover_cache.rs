@@ -61,12 +61,6 @@ impl Asset for CoverLoader {
         let asset_source = cx.asset_source().clone();
         let svg_renderer = cx.svg_renderer();
         async move {
-            // 资源标识：日志要能指出是哪一张被拒的。
-            let resource_label = match &source.resource {
-                Resource::Path(path) => path.to_string_lossy().to_string(),
-                Resource::Embedded(path) => path.to_string(),
-                Resource::Uri(uri) => uri.to_string(),
-            };
             let bytes = match &source.resource {
                 Resource::Path(path) => std::fs::read(path.as_ref())
                     .map_err(|err| ImageCacheError::Io(Arc::new(err)))?,
@@ -94,13 +88,13 @@ impl Asset for CoverLoader {
                 ) {
                     sodam_core::decode::SvgVerdict::Within(size) => size,
                     sodam_core::decode::SvgVerdict::TooLarge => {
-                        log_svg_rejected("too_large", &resource_label, source.edge);
+                        log_svg_rejected("too_large", &source.resource, source.edge);
                         return Err(ImageCacheError::Asset(
                             "矢量图声明尺寸超过上限，已跳过渲染".into(),
                         ));
                     }
                     sodam_core::decode::SvgVerdict::NotSvg => {
-                        log_svg_rejected("not_svg", &resource_label, source.edge);
+                        log_svg_rejected("not_svg", &source.resource, source.edge);
                         return Err(ImageCacheError::Asset(
                             "不是可识别的矢量图，已跳过渲染".into(),
                         ));
@@ -112,7 +106,7 @@ impl Asset for CoverLoader {
                 return svg_renderer
                     .render_single_frame(&bytes, scale)
                     .map_err(|err| {
-                        log_svg_rejected("render_failed", &resource_label, source.edge);
+                        log_svg_rejected("render_failed", &source.resource, source.edge);
                         ImageCacheError::Asset(format!("渲染矢量图失败：{err}").into())
                     });
             };
@@ -125,13 +119,23 @@ impl Asset for CoverLoader {
 /// 矢量图被拒的原因留一条日志：错误只进缓存，用户那边看不见。
 ///
 /// 带路径与目标边长：封面一多，只给 reason 查不出是哪张被拒的。
-fn log_svg_rejected(reason: &str, path: &str, edge: u32) {
+fn log_svg_rejected(reason: &str, resource: &Resource, edge: u32) {
+    // 资源标识只在真被拒时才拼：热路径上不做用不上的分配。
+    let label = match resource {
+        Resource::Path(path) => path.to_string_lossy().to_string(),
+        Resource::Embedded(path) => path.to_string(),
+        Resource::Uri(uri) => uri.to_string(),
+    };
     let edge = edge.to_string();
     log_event(
         LogLevel::Warn,
         LogTopic::App,
         "cover_cache_svg_rejected",
-        &[("reason", reason), ("path", path), ("edge", edge.as_str())],
+        &[
+            ("reason", reason),
+            ("path", label.as_str()),
+            ("edge", edge.as_str()),
+        ],
     );
 }
 

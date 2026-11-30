@@ -469,9 +469,15 @@ pub fn create_status_item(
     }));
 
     // 封面每 500ms 会被同步一次，按源路径缓存解码结果。
-    // 失败也缓存（存 None）：封面每 500ms 同步一次，坏封面每次重读重记日志，
-    // 一小时就是几千条。
-    let mut cover_cache: Option<(std::path::PathBuf, Option<tray_icon::menu::Icon>)> = None;
+    // 缓存 key 带上 mtime：重试下载会换一份新文件（mtime 变），缓存自然失效，
+    // 不会把新下载好的封面一起吞掉。失败也分两类：解不出来的是这份内容的
+    // 结论（记下来，免得每 500ms 重读重记日志），读不到的是暂时状态（不记，
+    // 下次再试）。
+    let mut cover_cache: Option<(
+        std::path::PathBuf,
+        Option<std::time::SystemTime>,
+        Option<tray_icon::menu::Icon>,
+    )> = None;
 
     move |state: TrayState| {
         let language = state.language;
@@ -479,14 +485,27 @@ pub fn create_status_item(
         caption_item.set_text(caption.clone());
         caption_item.set_enabled(state.has_track);
         let cover = state.cover_path.as_ref().and_then(|path| {
-            if let Some((cached, icon)) = cover_cache.as_ref() {
-                if cached == path {
+            let mtime = std::fs::metadata(path)
+                .ok()
+                .and_then(|meta| meta.modified().ok());
+            if let Some((cached, cached_mtime, icon)) = cover_cache.as_ref() {
+                if cached == path && *cached_mtime == mtime {
                     return icon.clone();
                 }
             }
-            let icon = cover_icon(path);
-            cover_cache = Some((path.clone(), icon.clone()));
-            icon
+            match cover_icon(path) {
+                CoverIcon::Ready(icon) => {
+                    cover_cache = Some((path.clone(), mtime, Some(icon.clone())));
+                    Some(icon)
+                }
+                CoverIcon::Undecodable => {
+                    // 这份内容解不出来：记下来，等文件换了（mtime 变）再试。
+                    cover_cache = Some((path.clone(), mtime, None));
+                    None
+                }
+                // 读不到（文件正被占用或清理）：不记，下次再试。
+                CoverIcon::Unavailable => None,
+            }
         });
         caption_item.set_icon(cover);
 
@@ -519,21 +538,37 @@ fn log_cover_decode_failed(error: &str) {
 ///
 /// 注意类型：菜单项要的是 `tray_icon::menu::Icon`，和状态栏自己的 `tray_icon::Icon`
 /// 不是一个类型。失败返回 `None`：那一行只显示文字，不因为封面读不出来影响整个菜单。
+/// 菜单封面读出来了吗。
 #[cfg(any(target_os = "macos", target_os = "windows"))]
-fn cover_icon(path: &std::path::Path) -> Option<tray_icon::menu::Icon> {
-    let bytes = std::fs::read(path).ok()?;
+enum CoverIcon {
+    /// 解出来了。
+    Ready(tray_icon::menu::Icon),
+    /// 读到了字节但解不出来（超限、坏文件）：这份内容不会自己变好。
+    Undecodable,
+    /// 文件读不到（正被占用、正在清理）：下次再试。
+    Unavailable,
+}
+
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+fn cover_icon(path: &std::path::Path) -> CoverIcon {
+    let Ok(bytes) = std::fs::read(path) else {
+        return CoverIcon::Unavailable;
+    };
     let image = match sodam_core::decode::image_bytes(&bytes) {
         Ok(image) => image,
         Err(err) => {
             let detail = err.to_string();
             log_cover_decode_failed(&detail);
-            return None;
+            return CoverIcon::Undecodable;
         }
     }
     .thumbnail(COVER, COVER)
     .into_rgba8();
     let (width, height) = image.dimensions();
-    tray_icon::menu::Icon::from_rgba(image.into_raw(), width, height).ok()
+    match tray_icon::menu::Icon::from_rgba(image.into_raw(), width, height) {
+        Ok(icon) => CoverIcon::Ready(icon),
+        Err(_) => CoverIcon::Undecodable,
+    }
 }
 
 #[cfg(test)]
