@@ -2004,7 +2004,7 @@ impl Root {
             // 关窗前先把可能还拖着的滑条会话收掉——窗口移除不会触发激活观察者，
             // Root 又会在托盘里活着，不收就会一直挂着（外部音量重载被吞、心跳常驻热档）。
             CloseAction::Hide => {
-                self.finish_slider_drags();
+                self.abort_slider_drags();
                 true
             }
             CloseAction::Quit => {
@@ -2046,8 +2046,8 @@ impl Root {
         match action {
             CloseAction::Quit => self.request_quit(cx),
             CloseAction::Hide => {
-                // 移除窗口同样不触发激活观察者：先收尾滑条会话再移除。
-                self.finish_slider_drags();
+                // 移除窗口同样不触发激活观察者：先按打断式收尾（进度不 seek）再移除。
+                self.abort_slider_drags();
                 window.remove_window();
             }
             CloseAction::Ask => {}

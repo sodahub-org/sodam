@@ -1325,6 +1325,16 @@ impl Root {
         volume || progress
     }
 
+    /// 打断式收尾（失焦 / 关窗 / 隐藏）：音量补落盘，进度只丢预览、**不 seek**。
+    ///
+    /// 和「松手」的 [`Self::finish_slider_drags`] 分开：被中途打断不该把播放位置跳到
+    /// 预览处；只有真正松开鼠标才提交 seek。
+    pub(crate) fn abort_slider_drags(&mut self) -> bool {
+        let volume = self.finish_volume_drag();
+        let progress = self.cancel_progress_drag();
+        volume || progress
+    }
+
     /// 左键拖动滑条时续跟：起点必须落在滑条上（`begin_*_drag` 已置位），
     /// 这里用当前窗口 x 更新值。返回是否有值变化。
     pub(crate) fn drag_sliders_move(&mut self, x: f32) -> bool {
@@ -1449,7 +1459,7 @@ impl Root {
         if window_active {
             false
         } else {
-            self.finish_slider_drags()
+            self.abort_slider_drags()
         }
     }
 
@@ -8061,8 +8071,7 @@ mod scene_modes_gate_tests {
 /// 配置与缓存读写全在临时沙箱。前提由 ctor 与 `write_sandbox_config`
 /// 落实，防线由 `fixture_defenses_are_in_place` 断言守着。
 ///
-/// 底下的滑条拖动几条用例也借这里的 `open_root` 夹具（同一个沙箱 Root），只是它们测的
-/// 是滑条交互而不是装载回调。
+/// 底下的滑条拖动几条用例也借这里的 `open_root` 造沙箱 Root（每条用例各造一个，不共享状态）。
 #[cfg(test)]
 mod queue_switch_callback_tests {
     use super::*;
@@ -8266,6 +8275,24 @@ mod queue_switch_callback_tests {
                 !root.finish_drags_on_deactivate(false),
                 "再失焦：没有会话可收"
             );
+        });
+    }
+
+    /// 隐藏到托盘前把滑条会话收掉：handle_close_request 放行，音量会话不再挂着。
+    #[gpui::test]
+    async fn hiding_to_tray_aborts_slider_drags(cx: &mut TestAppContext) {
+        let root = open_root(cx);
+        cx.update_entity(&root, |root, cx| {
+            use sodam_core::config::CloseAction;
+            root.settings.close_action = CloseAction::Hide.key().to_string();
+            root.tray_available.store(true, Ordering::Release);
+            root.volume_drag.begin(std::time::Instant::now());
+            root.volume_drag.touch(std::time::Instant::now());
+            assert!(root.volume_drag.scrubbing(), "先造一个音量会话");
+
+            let should_close = root.handle_close_request(cx);
+            assert!(should_close, "收进托盘：放行关窗");
+            assert!(!root.volume_drag.scrubbing(), "隐藏前音量会话要收掉");
         });
     }
 
