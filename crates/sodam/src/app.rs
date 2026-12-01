@@ -789,8 +789,10 @@ pub struct Root {
     pub(crate) volume_drag: sodam_core::drag_session::DragSession,
     /// 进度条的拖动会话：只有从进度条上按下的拖动才更新预览，松手提交一次 seek。
     pub(crate) progress_drag: sodam_core::drag_session::DragSession,
-    /// 上一帧窗口是否处于激活态：用来认出「激活 → 失焦」这次转变，只在那一帧收尾滑条拖动。
-    pub(crate) window_was_active: bool,
+    /// 窗口激活状态观察句柄：窗口失焦时收尾滑条拖动。每个新窗口打开时重挂一次。
+    /// 只用来保活订阅，不需要读；订阅一掉，失焦回调就没了。
+    #[allow(dead_code)]
+    pub(crate) activation_sub: Option<gpui::Subscription>,
     /// 主动退出闸门：托盘 / ⌘Q 先等设置写队列刷完再退（#198）。
     pub(crate) quit_gate: QuitGate,
 }
@@ -1145,7 +1147,7 @@ impl Root {
             env_cookie_opted_out: false,
             volume_drag: sodam_core::drag_session::DragSession::default(),
             progress_drag: sodam_core::drag_session::DragSession::default(),
-            window_was_active: true,
+            activation_sub: None,
             settings_writer,
             quit_gate: QuitGate::new(QUIT_PERSIST_TIMEOUT),
         };
@@ -2259,13 +2261,8 @@ impl Render for Root {
         let current_nav = self.nav;
         let window_active = window.is_window_active();
         self.middle_drag.sync_context(current_nav, window_active);
-        // 窗口从「激活」掉到「失焦」的那一帧，就把当时正拖着的滑条会话就地收尾：
-        // 只有这一刻能确定要收的就是失去焦点时的那个拖动。迟一拍再收会把之后新开的
-        // 拖动也误收（CodeRabbit 指出）。这一步只在状态转变时做一次。
-        if self.window_was_active && !window_active && self.finish_slider_drags() {
-            cx.notify();
-        }
-        self.window_was_active = window_active;
+        // 滑条拖动的失焦收尾挂在窗口激活事件的观察者上（见 watch_window_activation），
+        // 不靠 render：窗口最小化 / 藏进托盘后可能再也不刷帧，靠 render 判转变会漏掉。
         // Windows 自绘标题栏（系统标题栏被 WM_NCCALCSIZE 去掉）；macOS 用系统红绿灯。
         // Linux 交给设置项：默认 auto 跟随桌面协商结果 —— GNOME 这类要求客户端装饰的
         // 桌面需要自绘，Hyprland/sway 这类平铺桌面协商成服务端装饰但不画标题栏，
