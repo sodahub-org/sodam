@@ -59,6 +59,15 @@ pub fn recent_self_write() -> Option<Vec<u8>> {
     slot.clone()
 }
 
+/// 清掉「自己写出的内容」记录。热重载接受外部改动后调用，避免旧记录把
+/// 外部改回「上次应用写过的同样字节」误认成自写、导致改动不生效。
+pub fn clear_self_write() {
+    let mut slot = LAST_SELF_WRITE
+        .lock()
+        .unwrap_or_else(|err| err.into_inner());
+    *slot = None;
+}
+
 /// 配置文件加载结果：启动与热重载共用，能区分「不存在」「正常」「存在但坏了」。
 ///
 /// 「坏了」时内存保持当前设置、文件绝不覆盖；上层据此提示并尝试备份恢复。
