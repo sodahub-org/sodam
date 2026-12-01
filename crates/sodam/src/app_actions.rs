@@ -1007,13 +1007,6 @@ impl Root {
                     if root.volume_drag.flush_due(std::time::Instant::now()) {
                         root.save_settings();
                     }
-                    // 窗口失焦时把可能还挂着的滑条会话收掉。render 只负责置这个标记，
-                    // 真正落盘 / seek 放到心跳来做，渲染路径不掺副作用。
-                    if std::mem::take(&mut root.slider_finish_on_heartbeat)
-                        && root.finish_slider_drags()
-                    {
-                        cx.notify();
-                    }
                     // 预取巡检按真实时间算间隔，不数心跳拍子，队列增删不会把巡检往后拖；
                     // 落闸期间跳过，撤闸后第一拍立刻补跑。
                     let now = std::time::Instant::now();
@@ -1417,14 +1410,8 @@ impl Root {
             .and_then(|value| *value);
         let (finish_volume, cancel_progress) = Self::slider_press_keep(volume, progress, pos);
         let mut changed = false;
-        if finish_volume {
-            let unsaved = self.volume_drag.unsaved();
-            if self.volume_drag.finish() {
-                if unsaved {
-                    self.save_settings();
-                }
-                changed = true;
-            }
+        if finish_volume && self.finish_volume_drag() {
+            changed = true;
         }
         if cancel_progress && self.cancel_progress_drag() {
             changed = true;
@@ -7700,6 +7687,66 @@ mod tests {
         );
     }
 
+    /// 按在进度条上：残留的旧音量会话要被收掉，进度侧不受影响。
+    #[gpui::test]
+    async fn pressing_progress_clears_a_stale_volume_drag(cx: &mut gpui::TestAppContext) {
+        let root = open_root(cx);
+        cx.update_entity(&root, |root, cx| {
+            slider_test_bounds(&root.volume_track_bounds, 0.0, 0.0, 96.0, 16.0);
+            slider_test_bounds(&root.progress_track_bounds, 200.0, 0.0, 300.0, 14.0);
+            root.volume_drag.begin(std::time::Instant::now());
+            root.volume_drag.touch(std::time::Instant::now());
+            assert!(root.volume_drag.scrubbing(), "先造一个残留的音量会话");
+
+            root.on_root_left_press(slider_test_point(300.0, 5.0), cx);
+
+            assert!(
+                !root.volume_drag.scrubbing(),
+                "按进度条时残留音量会话要被收掉"
+            );
+        });
+    }
+
+    /// 按在别处：两条残留会话都收掉，进度预览清空（不 seek）。
+    #[gpui::test]
+    async fn pressing_elsewhere_clears_both_stale_drags(cx: &mut gpui::TestAppContext) {
+        let root = open_root(cx);
+        cx.update_entity(&root, |root, cx| {
+            slider_test_bounds(&root.volume_track_bounds, 0.0, 0.0, 96.0, 16.0);
+            slider_test_bounds(&root.progress_track_bounds, 200.0, 0.0, 300.0, 14.0);
+            root.progress_drag.begin(std::time::Instant::now());
+            root.progress_preview = Some(0.4);
+            root.volume_drag.begin(std::time::Instant::now());
+            root.volume_drag.touch(std::time::Instant::now());
+
+            root.on_root_left_press(slider_test_point(150.0, 200.0), cx);
+
+            assert!(!root.progress_drag.scrubbing(), "点别处：进度残留要收");
+            assert_eq!(root.progress_preview, None, "点别处：预览要清空");
+            assert!(!root.volume_drag.scrubbing(), "点别处：音量残留要收");
+        });
+    }
+
+    /// 按在音量条上：残留的旧进度会话要被收掉、预览清空，音量侧保留。
+    #[gpui::test]
+    async fn pressing_volume_clears_a_stale_progress_drag(cx: &mut gpui::TestAppContext) {
+        let root = open_root(cx);
+        cx.update_entity(&root, |root, cx| {
+            slider_test_bounds(&root.volume_track_bounds, 0.0, 0.0, 96.0, 16.0);
+            slider_test_bounds(&root.progress_track_bounds, 200.0, 0.0, 300.0, 14.0);
+            root.progress_drag.begin(std::time::Instant::now());
+            root.progress_preview = Some(0.6);
+
+            root.on_root_left_press(slider_test_point(50.0, 8.0), cx);
+
+            assert!(
+                !root.progress_drag.scrubbing(),
+                "按音量条时残留进度会话要收"
+            );
+            assert_eq!(root.progress_preview, None, "残留进度预览要清空");
+        });
+    }
+
     #[test]
     fn cache_upgrade_log_distinguishes_not_improved_reasons() {
         for (reason, expected) in [
@@ -8145,6 +8192,26 @@ mod queue_switch_callback_tests {
             title: title.to_string(),
             ..Default::default()
         }
+    }
+
+    /// 给滑条轨道塞一个测量好的矩形（模拟画布测到的位置）。
+    fn slider_test_bounds(
+        slot: &std::sync::Arc<std::sync::Mutex<Option<gpui::Bounds<gpui::Pixels>>>>,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+    ) {
+        use gpui::{px, size, Bounds, Point};
+        *slot.lock().unwrap() = Some(Bounds {
+            origin: Point { x: px(x), y: px(y) },
+            size: size(px(w), px(h)),
+        });
+    }
+
+    fn slider_test_point(x: f32, y: f32) -> gpui::Point<gpui::Pixels> {
+        use gpui::px;
+        gpui::Point { x: px(x), y: px(y) }
     }
 
     /// 被顶掉的电台装载回来：用户已选的队列一个字节都不许动。
