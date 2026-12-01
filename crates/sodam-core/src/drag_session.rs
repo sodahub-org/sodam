@@ -199,6 +199,18 @@ mod tests {
     }
 
     #[test]
+    fn begin_keeps_a_pending_dirty_change() {
+        let mut scrub = DragSession::default();
+        let start = Instant::now();
+        scrub.begin(start);
+        assert!(scrub.touch(start), "改了一次，有未落盘");
+        // 上一次没落盘就又开始（比如丢了松手再按）：dirty 不能被清掉。
+        scrub.begin(start + Duration::from_millis(50));
+        assert!(scrub.unsaved(), "带着旧 dirty 再 begin，仍算待落盘");
+        assert!(scrub.finish(), "收尾要有一次补写");
+    }
+
+    #[test]
     fn fraction_maps_and_clamps_into_the_track() {
         // 轨道从 x=100 起、宽 200：中点正好 0.5，两端外夹到 0 / 1。
         assert_eq!(slider_fraction(100.0, 200.0, 200.0), Some(0.5));

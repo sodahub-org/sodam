@@ -2001,7 +2001,12 @@ impl Root {
         }
         match action {
             // 收进托盘就是「窗口照常关掉、进程留着」：让平台自己关，不在这里重复销毁。
-            CloseAction::Hide => true,
+            // 关窗前先把可能还拖着的滑条会话收掉——窗口移除不会触发激活观察者，
+            // Root 又会在托盘里活着，不收就会一直挂着（外部音量重载被吞、心跳常驻热档）。
+            CloseAction::Hide => {
+                self.finish_slider_drags();
+                true
+            }
             CloseAction::Quit => {
                 self.request_quit(cx);
                 false
@@ -2040,7 +2045,11 @@ impl Root {
         };
         match action {
             CloseAction::Quit => self.request_quit(cx),
-            CloseAction::Hide => window.remove_window(),
+            CloseAction::Hide => {
+                // 移除窗口同样不触发激活观察者：先收尾滑条会话再移除。
+                self.finish_slider_drags();
+                window.remove_window();
+            }
             CloseAction::Ask => {}
         }
     }

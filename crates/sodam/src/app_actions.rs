@@ -8060,6 +8060,9 @@ mod scene_modes_gate_tests {
 /// 推荐请求）、签名器不可达（teardown flush 的在飞请求被挡在签名一步）、
 /// 配置与缓存读写全在临时沙箱。前提由 ctor 与 `write_sandbox_config`
 /// 落实，防线由 `fixture_defenses_are_in_place` 断言守着。
+///
+/// 底下的滑条拖动几条用例也借这里的 `open_root` 夹具（同一个沙箱 Root），只是它们测的
+/// 是滑条交互而不是装载回调。
 #[cfg(test)]
 mod queue_switch_callback_tests {
     use super::*;
@@ -8213,6 +8216,7 @@ mod queue_switch_callback_tests {
         cx.update_entity(&root, |root, cx| {
             default_slider_tracks(root);
             root.begin_progress_drag(250.0);
+            assert!(root.progress_preview.is_some(), "进度预览已开");
             root.volume_drag.begin(std::time::Instant::now());
             root.volume_drag.touch(std::time::Instant::now());
 
@@ -8231,6 +8235,7 @@ mod queue_switch_callback_tests {
         cx.update_entity(&root, |root, cx| {
             default_slider_tracks(root);
             root.begin_progress_drag(300.0);
+            assert!(root.progress_preview.is_some(), "进度预览已开");
             // 这次按在音量条上，音量条自己开新会话。
             root.begin_volume_drag(50.0);
             assert!(root.volume_drag.scrubbing(), "音量条自己开了会话");
