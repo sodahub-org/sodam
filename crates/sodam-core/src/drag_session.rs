@@ -1,20 +1,23 @@
 //! 滑条拖动会话：一次拖动从「在本控件上按下」开始，到松手 / 拖出 / 窗口失焦收尾。
 //!
 //! 音量条和进度条共用这一套。核心只有一句：**只有从控件自己身上按下的拖动才算数**。
-//! 在别处长按、拖进控件里不算——这正是「随便哪儿按着拖过去，滑条就跟着跳」的根因（#379）。
+//! 在别处长按、拖进控件里不算：只有从控件自己身上按下，才开始一次拖动。
 //!
 //! 状态机不碰 GPUI，只记两件事：
 //! * `active`：这次按压由本控件发起、还没松手。移出控件后继续跟随、外部热重载别回弹，
 //!   都看它；松手 / 拖出窗口 / 窗口失焦才清。
 //! * `dirty` + `last_touch`：音量拖动中改过、还没落盘。心跳问 [`DragSession::flush_due`]，
 //!   停手够久就补一次落盘，但**不结束手势**——用户可能只是按住停了停，松手还得接着算。
+//!
+//! 刻意不做「停手多久就当拖动结束」：按着不动和丢了松手事件在纯时间上分不开，按时间收尾
+//! 会把「按住犹豫一会儿再拖」误判成结束。收尾交给真实的鼠标事件（见上层）。
 
 use std::time::{Duration, Instant};
 
 /// 停手这么久就把攒着的改动补落一次盘。
 const IDLE_AFTER_STOP: Duration = Duration::from_millis(600);
 
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub struct DragSession {
     /// 这次按压是否由本控件发起、且还没收尾。
     active: bool,
@@ -22,25 +25,9 @@ pub struct DragSession {
     dirty: bool,
     /// 最近一次改值的时刻：心跳据此判断「停手够久」。
     last_touch: Option<Instant>,
-    idle: Duration,
-}
-
-impl Default for DragSession {
-    fn default() -> Self {
-        Self::new(IDLE_AFTER_STOP)
-    }
 }
 
 impl DragSession {
-    pub fn new(idle: Duration) -> Self {
-        Self {
-            active: false,
-            dirty: false,
-            last_touch: None,
-            idle,
-        }
-    }
-
     /// 在本控件上按下：从现在起算拖动中。
     pub fn begin(&mut self, now: Instant) {
         self.active = true;
@@ -69,6 +56,14 @@ impl DragSession {
         self.active && self.dirty
     }
 
+    /// 标记「还有没落盘的改动」。用在外部重载丢弃了不同音量、但内存保留了旧值时：
+    /// 那份额外保留的值也要在收尾时落盘，否则盘上留着的是外部那个值。
+    pub fn mark_unsaved(&mut self) {
+        if self.active {
+            self.dirty = true;
+        }
+    }
+
     /// 停手够久、又有没落盘的改动：补一次落盘，返回 `true`。
     ///
     /// 不结束手势：用户可能只是按住停了一下，松手还要接着拖。
@@ -78,24 +73,10 @@ impl DragSession {
         }
         let settled = self
             .last_touch
-            .is_some_and(|at| now.saturating_duration_since(at) >= self.idle);
+            .is_some_and(|at| now.saturating_duration_since(at) >= IDLE_AFTER_STOP);
         if settled {
             self.dirty = false;
             true
-        } else {
-            false
-        }
-    }
-
-    /// 安全兜底：真的丢了松手事件时，按住停得太久（远超正常情况下的一次停顿）就当它
-    /// 结束了，别让会话永远挂着——否则热档常驻、外部音量重载也会被一直吞掉。
-    pub fn abandon_if_stale(&mut self, now: Instant, max_idle: Duration) -> bool {
-        let stale = self.active
-            && self
-                .last_touch
-                .is_some_and(|at| now.saturating_duration_since(at) >= max_idle);
-        if stale {
-            self.finish()
         } else {
             false
         }
@@ -113,13 +94,24 @@ impl DragSession {
     }
 }
 
+/// 把窗口 x 换算成滑条轨道上的 0~1 比例。
+///
+/// 轨道位置和宽度由画布测量后传进来；宽度拿不到有效值（未测量 / 退化成一个点）就返回
+/// `None`，调用方据此跳过本次换算。超出两端的值夹到 [0, 1]。
+pub fn slider_fraction(left: f32, width: f32, x: f32) -> Option<f32> {
+    if !(width > 1.0) {
+        return None;
+    }
+    Some(((x - left) / width).clamp(0.0, 1.0))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn only_a_gesture_that_started_here_is_scrubbing() {
-        let mut scrub = DragSession::new(IDLE_AFTER_STOP);
+        let mut scrub = DragSession::default();
         let start = Instant::now();
         assert!(!scrub.scrubbing(), "没按下就不算拖动中");
         assert!(!scrub.touch(start), "没在拖，照常落盘");
@@ -133,7 +125,7 @@ mod tests {
 
     #[test]
     fn finish_reports_the_gesture_once() {
-        let mut scrub = DragSession::new(IDLE_AFTER_STOP);
+        let mut scrub = DragSession::default();
         scrub.begin(Instant::now());
         assert!(scrub.finish(), "这次确实有一个手势要收尾");
         assert!(!scrub.finish(), "同一个手势只报一次");
@@ -141,8 +133,14 @@ mod tests {
     }
 
     #[test]
+    fn finish_without_a_gesture_is_a_no_op() {
+        let mut scrub = DragSession::default();
+        assert!(!scrub.finish(), "没按下就松手不该补落盘");
+    }
+
+    #[test]
     fn unsaved_tracks_changes_until_flushed_or_finished() {
-        let mut scrub = DragSession::new(IDLE_AFTER_STOP);
+        let mut scrub = DragSession::default();
         let start = Instant::now();
         scrub.begin(start);
         assert!(!scrub.unsaved(), "刚按下还没改值，无待落盘");
@@ -153,31 +151,8 @@ mod tests {
     }
 
     #[test]
-    fn stale_gesture_is_abandoned_so_nothing_hangs_forever() {
-        let mut scrub = DragSession::new(IDLE_AFTER_STOP);
-        let start = Instant::now();
-        scrub.begin(start);
-        let stale_after = Duration::from_secs(30);
-        assert!(
-            !scrub.abandon_if_stale(start + Duration::from_secs(5), stale_after),
-            "5 秒还不算丢事件"
-        );
-        assert!(
-            scrub.abandon_if_stale(start + stale_after, stale_after),
-            "停太久当它结束，别让会话永远挂着"
-        );
-        assert!(!scrub.scrubbing(), "兜底收尾后不再算拖动中");
-    }
-
-    #[test]
-    fn finish_without_a_gesture_is_a_no_op() {
-        let mut scrub = DragSession::new(IDLE_AFTER_STOP);
-        assert!(!scrub.finish(), "没按下就松手不该补落盘");
-    }
-
-    #[test]
     fn idle_flush_saves_without_ending_the_gesture() {
-        let mut scrub = DragSession::new(IDLE_AFTER_STOP);
+        let mut scrub = DragSession::default();
         let start = Instant::now();
         scrub.begin(start);
         assert!(scrub.touch(start), "拖动中改了一次");
@@ -200,12 +175,40 @@ mod tests {
 
     #[test]
     fn idle_without_a_change_does_not_write() {
-        let mut scrub = DragSession::new(IDLE_AFTER_STOP);
+        let mut scrub = DragSession::default();
         let start = Instant::now();
         scrub.begin(start);
         assert!(
             !scrub.flush_due(start + IDLE_AFTER_STOP),
             "没改过值，停多久都不用落盘"
         );
+    }
+
+    #[test]
+    fn mark_unsaved_flags_a_clean_active_gesture() {
+        let mut scrub = DragSession::default();
+        scrub.mark_unsaved();
+        assert!(!scrub.unsaved(), "没在拖时标记无效");
+        scrub.begin(Instant::now());
+        assert!(!scrub.unsaved(), "刚按下还是干净的");
+        scrub.mark_unsaved();
+        assert!(scrub.unsaved(), "标记之后收尾要落盘");
+    }
+
+    #[test]
+    fn fraction_maps_and_clamps_into_the_track() {
+        // 轨道从 x=100 起、宽 200：中点正好 0.5，两端外夹到 0 / 1。
+        assert_eq!(slider_fraction(100.0, 200.0, 200.0), Some(0.5));
+        assert_eq!(slider_fraction(100.0, 200.0, 50.0), Some(0.0), "左端外");
+        assert_eq!(slider_fraction(100.0, 200.0, 400.0), Some(1.0), "右端外");
+        assert_eq!(slider_fraction(100.0, 200.0, 100.0), Some(0.0), "正好左端");
+        assert_eq!(slider_fraction(100.0, 200.0, 300.0), Some(1.0), "正好右端");
+    }
+
+    #[test]
+    fn fraction_needs_a_usable_width() {
+        assert_eq!(slider_fraction(100.0, 0.0, 150.0), None, "宽度 0 没法换算");
+        assert_eq!(slider_fraction(100.0, 1.0, 150.0), None, "宽度 1 当退化点");
+        assert_eq!(slider_fraction(100.0, f32::NAN, 150.0), None, "宽度 NaN");
     }
 }

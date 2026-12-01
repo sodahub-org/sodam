@@ -789,6 +789,8 @@ pub struct Root {
     pub(crate) volume_drag: sodam_core::drag_session::DragSession,
     /// 进度条的拖动会话：只有从进度条上按下的拖动才更新预览，松手提交一次 seek。
     pub(crate) progress_drag: sodam_core::drag_session::DragSession,
+    /// 窗口失焦时置位：让心跳去收尾滑条拖动会话（渲染路径只读状态、不做副作用）。
+    pub(crate) slider_finish_on_heartbeat: bool,
     /// 主动退出闸门：托盘 / ⌘Q 先等设置写队列刷完再退（#198）。
     pub(crate) quit_gate: QuitGate,
 }
@@ -1143,6 +1145,7 @@ impl Root {
             env_cookie_opted_out: false,
             volume_drag: sodam_core::drag_session::DragSession::default(),
             progress_drag: sodam_core::drag_session::DragSession::default(),
+            slider_finish_on_heartbeat: false,
             settings_writer,
             quit_gate: QuitGate::new(QUIT_PERSIST_TIMEOUT),
         };
@@ -2256,9 +2259,10 @@ impl Render for Root {
         let current_nav = self.nav;
         let window_active = window.is_window_active();
         self.middle_drag.sync_context(current_nav, window_active);
-        // 音量 / 进度拖动同理：窗口一失焦就当松手收尾，别让预览或落盘记号一直挂着。
-        if !window_active && self.finish_slider_drags() {
-            cx.notify();
+        // 音量 / 进度拖动：窗口失焦后交给心跳收尾。render 只读窗口激活状态、置个标记，
+        // 真正落盘 / seek 在心跳里做，渲染路径不掺副作用。
+        if !window_active && (self.volume_drag.scrubbing() || self.progress_drag.scrubbing()) {
+            self.slider_finish_on_heartbeat = true;
         }
         // Windows 自绘标题栏（系统标题栏被 WM_NCCALCSIZE 去掉）；macOS 用系统红绿灯。
         // Linux 交给设置项：默认 auto 跟随桌面协商结果 —— GNOME 这类要求客户端装饰的
@@ -2453,19 +2457,7 @@ impl Render for Root {
             // on_mouse_down 已置位会话）才续跟，松手 / 拖出 / 在别处松开都由根收尾（#379）。
             .on_mouse_move(
                 cx.listener(|root, event: &gpui::MouseMoveEvent, window, cx| {
-                    if event.pressed_button == Some(gpui::MouseButton::Middle) {
-                        root.middle_drag_move(f32::from(event.position.y), window, cx);
-                    } else {
-                        root.finish_middle_drag();
-                    }
-                    if event.pressed_button == Some(gpui::MouseButton::Left) {
-                        if root.drag_sliders_move(f32::from(event.position.x)) {
-                            cx.notify();
-                        }
-                    } else if root.finish_slider_drags() {
-                        // 左键已经松开却没收到 up（例如在别处松开）：这里兜一次收尾。
-                        cx.notify();
-                    }
+                    root.on_root_mouse_move(event, window, cx);
                 }),
             )
             .on_mouse_up(
@@ -2480,21 +2472,24 @@ impl Render for Root {
                     root.finish_middle_drag();
                 }),
             )
-            // 左键松手（在窗口内任何地方）和拖出窗口松开：都按最后位置收尾两个滑条会话。
+            // 左键在滑条以外按下：若还挂着上一轮丢过松手的会话，先收掉，免得新拖动带旧预览。
+            .on_mouse_down(
+                gpui::MouseButton::Left,
+                cx.listener(|root, event: &gpui::MouseDownEvent, _window, cx| {
+                    root.on_root_left_press(event.position, cx);
+                }),
+            )
+            // 左键松手（窗口内任何地方）和拖出窗口松开：都按最后位置收尾两个滑条会话。
             .on_mouse_up(
                 gpui::MouseButton::Left,
                 cx.listener(|root, _event: &gpui::MouseUpEvent, _window, cx| {
-                    if root.finish_slider_drags() {
-                        cx.notify();
-                    }
+                    root.on_root_left_release(cx);
                 }),
             )
             .on_mouse_up_out(
                 gpui::MouseButton::Left,
                 cx.listener(|root, _event: &gpui::MouseUpEvent, _window, cx| {
-                    if root.finish_slider_drags() {
-                        cx.notify();
-                    }
+                    root.on_root_left_release(cx);
                 }),
             )
             // 焦点在窗口内的任何地方都能命中：根元素是全部聚焦节点的共同祖先。
