@@ -8179,13 +8179,18 @@ mod queue_switch_callback_tests {
         gpui::Point { x: px(x), y: px(y) }
     }
 
+    /// 两条滑条都按默认尺寸量好（音量 96×16、进度 300×14），省得每条用例各抄两行。
+    fn default_slider_tracks(root: &Root) {
+        slider_test_bounds(&root.volume_track_bounds, 0.0, 0.0, 96.0, 16.0);
+        slider_test_bounds(&root.progress_track_bounds, 200.0, 0.0, 300.0, 14.0);
+    }
+
     /// 按在进度条上：进度条自己开的会话保留、预览照常；残留的旧音量会话被收掉。
     #[gpui::test]
     async fn pressing_progress_clears_a_stale_volume_drag(cx: &mut TestAppContext) {
         let root = open_root(cx);
         cx.update_entity(&root, |root, cx| {
-            slider_test_bounds(&root.volume_track_bounds, 0.0, 0.0, 96.0, 16.0);
-            slider_test_bounds(&root.progress_track_bounds, 200.0, 0.0, 300.0, 14.0);
+            default_slider_tracks(root);
             // 上次音量拖动丢了松手：会话还挂着、还有未落盘的改动。
             root.volume_drag.begin(std::time::Instant::now());
             root.volume_drag.touch(std::time::Instant::now());
@@ -8206,8 +8211,7 @@ mod queue_switch_callback_tests {
     async fn pressing_elsewhere_clears_both_stale_drags(cx: &mut TestAppContext) {
         let root = open_root(cx);
         cx.update_entity(&root, |root, cx| {
-            slider_test_bounds(&root.volume_track_bounds, 0.0, 0.0, 96.0, 16.0);
-            slider_test_bounds(&root.progress_track_bounds, 200.0, 0.0, 300.0, 14.0);
+            default_slider_tracks(root);
             root.begin_progress_drag(250.0);
             root.volume_drag.begin(std::time::Instant::now());
             root.volume_drag.touch(std::time::Instant::now());
@@ -8225,9 +8229,12 @@ mod queue_switch_callback_tests {
     async fn pressing_volume_clears_a_stale_progress_drag(cx: &mut TestAppContext) {
         let root = open_root(cx);
         cx.update_entity(&root, |root, cx| {
-            slider_test_bounds(&root.volume_track_bounds, 0.0, 0.0, 96.0, 16.0);
-            slider_test_bounds(&root.progress_track_bounds, 200.0, 0.0, 300.0, 14.0);
+            default_slider_tracks(root);
             root.begin_progress_drag(300.0);
+            // 这次按在音量条上，音量条自己开新会话。
+            root.begin_volume_drag(50.0);
+            assert!(root.volume_drag.scrubbing(), "音量条自己开了会话");
+
             root.on_root_left_press(slider_test_point(50.0, 8.0), cx);
 
             assert!(
@@ -8235,6 +8242,7 @@ mod queue_switch_callback_tests {
                 "按音量条时残留进度会话要收"
             );
             assert_eq!(root.progress_preview, None, "残留进度预览要清空");
+            assert!(root.volume_drag.scrubbing(), "被按到的音量会话要保留");
         });
     }
 

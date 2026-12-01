@@ -29,9 +29,11 @@ pub struct DragSession {
 
 impl DragSession {
     /// 在本控件上按下：从现在起算拖动中。
+    ///
+    /// 不清 `dirty`：上一次拖动如果丢了松手、还有没落盘的改动，留着让这次收尾时补写，
+    /// 别让一次新按下把它吞掉。新按下后一旦改值，`touch` 会再把它置真。
     pub fn begin(&mut self, now: Instant) {
         self.active = true;
-        self.dirty = false;
         self.last_touch = Some(now);
     }
 
