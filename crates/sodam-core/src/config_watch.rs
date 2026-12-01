@@ -59,8 +59,9 @@ struct PendingChange {
 /// 热重载状态机。跨线程共享时包在 `Arc<Mutex<>>` 里。
 #[derive(Default)]
 pub struct ReloadTracker {
-    /// 上次确认过的指纹（`None` = 文件不存在）。应用自己的保存不改它：
-    /// 自写窗口过去后下一次轮询会重读内容，与应用内一致就静默按 `Unchanged` 收尾。
+    /// 上次确认过的指纹（`None` = 文件不存在）。自写命中时会把基线推进到写盘指纹
+    /// 并清空 pending（见 [`Self::poll`] 的认领分支）；窗口外未命中则按内容比较收尾，
+    /// 一致时按 `Unchanged` 推进到这里。
     seen: Option<Fingerprint>,
     pending: PendingChange,
 }
@@ -78,8 +79,9 @@ impl ReloadTracker {
 
     /// 轮询一次。读盘与解析都在本调用线程完成。
     ///
-    /// `self_write_recent` 由调用方传入 [`crate::config::recent_self_write`]，
-    /// 测试可注入固定值，避免并行测试互相干扰。
+    /// `self_write` 由调用方传入 [`crate::config::recent_self_write`]：窗口期内
+    /// 是应用自己刚写盘后盘上那份文件的指纹，窗口外是 `None`。测试可注入固定值，
+    /// 避免并行测试互相干扰。
     ///
     /// `cookie_fill` 由调用方决定：用户在界面上显式登出后传
     /// [`EnvCookieFill::Skip`]，本次运行里不再用 `SODA_COOKIE` 把身份补回来（#192）；
@@ -89,10 +91,20 @@ impl ReloadTracker {
         path: &Path,
         current: &Settings,
         now: Instant,
-        self_write_recent: bool,
+        self_write: Option<Fingerprint>,
         cookie_fill: EnvCookieFill,
     ) -> ReloadEvent {
         let observed = fingerprint(path);
+        // 应用自己刚写的这份文件：认领它，把已确认基线推到这份指纹，然后安静返回。
+        // 拖音量这类「内存改了、文件还是上次写的」组合，只要窗口内把盘上这份认掉，
+        // 已确认基线就停在这里，之后内存再怎么变也不会把旧文件当成外部改动重放、
+        // 回滚，或者弹「配置文件已更新」（#378）。写盘失败同样走这里兜住。
+        if let Some(written) = self_write {
+            if observed == Some(written) {
+                self.acknowledge(Some(written));
+                return ReloadEvent::Quiet;
+            }
+        }
         if observed == self.seen {
             return ReloadEvent::Quiet;
         }
@@ -101,11 +113,6 @@ impl ReloadTracker {
             self.acknowledge(None);
             return ReloadEvent::Quiet;
         };
-        // 应用自己刚保存过：这次静默跳过，不确认指纹——窗口过后内容与应用内
-        // 一致，自然按 Unchanged 收尾，不会产生提示或回弹。
-        if self_write_recent {
-            return ReloadEvent::Quiet;
-        }
         // 指纹变了：进入（或延续）这次变化的防抖。
         if self.pending.fingerprint != Some(observed) {
             self.pending = PendingChange {
@@ -201,19 +208,19 @@ mod tests {
 
         // 没有文件：安静。
         assert!(matches!(
-            tracker.poll(&path, &current, now, false, EnvCookieFill::Allow),
+            tracker.poll(&path, &current, now, None, EnvCookieFill::Allow),
             ReloadEvent::Quiet
         ));
 
         std::fs::write(&path, r#"{"theme":"dark"}"#).unwrap();
         // 第一次看到变化：只进入防抖，不立刻应用。
         assert!(matches!(
-            tracker.poll(&path, &current, now, false, EnvCookieFill::Allow),
+            tracker.poll(&path, &current, now, None, EnvCookieFill::Allow),
             ReloadEvent::Quiet
         ));
 
         std::thread::sleep(APPLY_AFTER + Duration::from_millis(100));
-        match tracker.poll(&path, &current, Instant::now(), false, EnvCookieFill::Allow) {
+        match tracker.poll(&path, &current, Instant::now(), None, EnvCookieFill::Allow) {
             ReloadEvent::Apply { settings, .. } => assert_eq!(settings.theme, "dark"),
             other => panic!("稳定后应应用新内容，实际 {other:?}"),
         }
@@ -221,7 +228,7 @@ mod tests {
         // 未确认前轮询会重复报 Apply，避免被丢弃的外部改动从此无人处理。
         tracker.acknowledge(fingerprint(&path));
         assert!(matches!(
-            tracker.poll(&path, &current, Instant::now(), false, EnvCookieFill::Allow),
+            tracker.poll(&path, &current, Instant::now(), None, EnvCookieFill::Allow),
             ReloadEvent::Quiet
         ));
     }
@@ -239,20 +246,20 @@ mod tests {
         let mut tracker = ReloadTracker::new();
 
         assert!(matches!(
-            tracker.poll(&path, &current, Instant::now(), false, EnvCookieFill::Allow),
+            tracker.poll(&path, &current, Instant::now(), None, EnvCookieFill::Allow),
             ReloadEvent::Quiet
         ));
         std::thread::sleep(APPLY_AFTER + Duration::from_millis(100));
         assert!(matches!(
-            tracker.poll(&path, &current, Instant::now(), false, EnvCookieFill::Allow),
+            tracker.poll(&path, &current, Instant::now(), None, EnvCookieFill::Allow),
             ReloadEvent::Unchanged
         ));
     }
 
-    /// 应用自己刚保存过：窗口期内静默跳过，且不确认指纹——窗口过后内容一致，
-    /// 自然按 Unchanged 收尾，不会丢掉任何东西。
+    /// 应用自己刚写出的文件：窗口内看到同一份指纹就直接认领、推进已确认基线，
+    /// 之后一直安静——不等内容比较，也不触发防抖（#378）。
     #[test]
-    fn self_write_is_skipped_then_settles_as_unchanged() {
+    fn self_write_fingerprint_is_claimed_and_stays_quiet() {
         let _serial = crate::env_test_lock();
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("config.json");
@@ -260,23 +267,142 @@ mod tests {
         // #321：与真实加载路径一致——读进来的配置都经过签名服务列表归一化。
         current.normalize_signers();
         std::fs::write(&path, serde_json::to_string(&current).unwrap()).unwrap();
+        let written = fingerprint(&path);
         let mut tracker = ReloadTracker::new();
 
+        // 窗口内：与写盘后盘上指纹一致，直接认领，安静返回（不进防抖）。
         assert!(matches!(
-            tracker.poll(&path, &current, Instant::now(), true, EnvCookieFill::Allow),
+            tracker.poll(
+                &path,
+                &current,
+                Instant::now(),
+                written,
+                EnvCookieFill::Allow
+            ),
             ReloadEvent::Quiet
         ));
-        // 自写窗口过后：先进入防抖（第一次解析成功只记账），再按 Unchanged 收尾。
+        // 认领之后窗口过了也保持安静：已确认基线就是这份指纹。
         std::thread::sleep(APPLY_AFTER + Duration::from_millis(100));
         assert!(matches!(
-            tracker.poll(&path, &current, Instant::now(), false, EnvCookieFill::Allow),
+            tracker.poll(&path, &current, Instant::now(), None, EnvCookieFill::Allow),
+            ReloadEvent::Quiet
+        ));
+    }
+
+    /// #378 回归：写盘后内存又变了（拖音量），盘上还是上次写的旧文件。
+    /// 窗口内认领旧文件之后，内存再怎么领先文件，也不能把旧文件当外部改动重放。
+    #[test]
+    fn self_write_then_memory_moves_forward_is_not_reapplied() {
+        let _serial = crate::env_test_lock();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        // 盘上写的是音量 0.5 那一份。
+        let mut on_disk = Settings::default();
+        on_disk.normalize_signers();
+        on_disk.set_volume(0.5);
+        std::fs::write(&path, serde_json::to_string(&on_disk).unwrap()).unwrap();
+        let written = fingerprint(&path);
+
+        let mut tracker = ReloadTracker::new();
+        // 应用自己写盘、窗口内轮询：认领这份旧文件，基线停在 0.5。
+        assert!(matches!(
+            tracker.poll(
+                &path,
+                &on_disk,
+                Instant::now(),
+                written,
+                EnvCookieFill::Allow
+            ),
+            ReloadEvent::Quiet
+        ));
+        // 用户开始拖音量：内存变成 0.8，文件还是 0.5（故意延后写盘）。
+        let mut in_memory = on_disk.clone();
+        in_memory.set_volume(0.8);
+        // 窗口过后轮询：盘上没变，基线也没变，必须安静，不能 Apply 回滚成 0.5。
+        std::thread::sleep(APPLY_AFTER + Duration::from_millis(100));
+        assert!(matches!(
+            tracker.poll(
+                &path,
+                &in_memory,
+                Instant::now(),
+                None,
+                EnvCookieFill::Allow
+            ),
+            ReloadEvent::Quiet
+        ));
+    }
+
+    /// #378：写盘失败时内存已是新值、盘上还是旧文件。失败路径也会把盘上这份
+    /// 指纹登记成自写，所以轮询看到它应当认领、安静返回，不把内存回滚成旧值。
+    #[test]
+    fn failed_write_does_not_roll_back_newer_in_memory_settings() {
+        let _serial = crate::env_test_lock();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        // 盘上停在旧值 0.4。
+        let mut on_disk = Settings::default();
+        on_disk.normalize_signers();
+        on_disk.set_volume(0.4);
+        std::fs::write(&path, serde_json::to_string(&on_disk).unwrap()).unwrap();
+        let disk_fp = fingerprint(&path);
+        // 内存已经被用户改成 0.9，但这次写盘失败了（文件没动）。
+        let mut in_memory = on_disk.clone();
+        in_memory.set_volume(0.9);
+
+        let mut tracker = ReloadTracker::new();
+        // 失败路径登记的是盘上旧指纹；轮询命中它就认领，安静，不回滚内存。
+        assert!(matches!(
+            tracker.poll(
+                &path,
+                &in_memory,
+                Instant::now(),
+                disk_fp,
+                EnvCookieFill::Allow
+            ),
+            ReloadEvent::Quiet
+        ));
+    }
+
+    /// 认领自己的写盘之后，外部对文件的改动仍然照常重载并应用（#185 语义不变）。
+    #[test]
+    fn external_change_still_applies_after_a_self_write() {
+        let _serial = crate::env_test_lock();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        let mut current = Settings::default();
+        current.normalize_signers();
+        std::fs::write(&path, serde_json::to_string(&current).unwrap()).unwrap();
+        let written = fingerprint(&path);
+        let mut tracker = ReloadTracker::new();
+        // 先认领自己写的那份。
+        assert!(matches!(
+            tracker.poll(
+                &path,
+                &current,
+                Instant::now(),
+                written,
+                EnvCookieFill::Allow
+            ),
+            ReloadEvent::Quiet
+        ));
+        // 外部编辑器改成 dark。
+        std::fs::write(&path, r#"{"theme":"dark"}"#).unwrap();
+        // 窗口内即便还传着上次自写指纹，新指纹对不上，不会被误认领。
+        assert!(matches!(
+            tracker.poll(
+                &path,
+                &current,
+                Instant::now(),
+                written,
+                EnvCookieFill::Allow
+            ),
             ReloadEvent::Quiet
         ));
         std::thread::sleep(APPLY_AFTER + Duration::from_millis(100));
-        assert!(matches!(
-            tracker.poll(&path, &current, Instant::now(), false, EnvCookieFill::Allow),
-            ReloadEvent::Unchanged
-        ));
+        match tracker.poll(&path, &current, Instant::now(), None, EnvCookieFill::Allow) {
+            ReloadEvent::Apply { settings, .. } => assert_eq!(settings.theme, "dark"),
+            other => panic!("外部改动稳定后应应用，实际 {other:?}"),
+        }
     }
 
     /// 编辑器「先截断再写全」：截断态解析失败不报损坏，写全后照常应用。
@@ -292,17 +418,17 @@ mod tests {
 
         std::fs::write(&path, r#"{"theme":"dar"#).unwrap();
         assert!(matches!(
-            tracker.poll(&path, &current, Instant::now(), false, EnvCookieFill::Allow),
+            tracker.poll(&path, &current, Instant::now(), None, EnvCookieFill::Allow),
             ReloadEvent::Quiet,
         ));
         std::fs::write(&path, r#"{"theme":"dark"}"#).unwrap();
         assert!(matches!(
-            tracker.poll(&path, &current, Instant::now(), false, EnvCookieFill::Allow),
+            tracker.poll(&path, &current, Instant::now(), None, EnvCookieFill::Allow),
             ReloadEvent::Quiet,
         ));
 
         std::thread::sleep(APPLY_AFTER + Duration::from_millis(100));
-        match tracker.poll(&path, &current, Instant::now(), false, EnvCookieFill::Allow) {
+        match tracker.poll(&path, &current, Instant::now(), None, EnvCookieFill::Allow) {
             ReloadEvent::Apply { settings, .. } => assert_eq!(settings.theme, "dark"),
             other => panic!("写全后应应用新内容，实际 {other:?}"),
         }
@@ -321,28 +447,28 @@ mod tests {
 
         std::fs::write(&path, "{oops").unwrap();
         assert!(matches!(
-            tracker.poll(&path, &current, Instant::now(), false, EnvCookieFill::Allow),
+            tracker.poll(&path, &current, Instant::now(), None, EnvCookieFill::Allow),
             ReloadEvent::Quiet,
         ));
 
         std::thread::sleep(CORRUPT_AFTER + Duration::from_millis(100));
-        match tracker.poll(&path, &current, Instant::now(), false, EnvCookieFill::Allow) {
+        match tracker.poll(&path, &current, Instant::now(), None, EnvCookieFill::Allow) {
             ReloadEvent::Corrupt(error) => assert!(error.contains("line"), "{error}"),
             other => panic!("稳定损坏应提示一次，实际 {other:?}"),
         }
         // 同一份坏文件不再重复提示。
         assert!(matches!(
-            tracker.poll(&path, &current, Instant::now(), false, EnvCookieFill::Allow),
+            tracker.poll(&path, &current, Instant::now(), None, EnvCookieFill::Allow),
             ReloadEvent::Quiet
         ));
         // 用户修好之后照常应用。
         std::fs::write(&path, r#"{"theme":"light"}"#).unwrap();
         assert!(matches!(
-            tracker.poll(&path, &current, Instant::now(), false, EnvCookieFill::Allow),
+            tracker.poll(&path, &current, Instant::now(), None, EnvCookieFill::Allow),
             ReloadEvent::Quiet,
         ));
         std::thread::sleep(APPLY_AFTER + Duration::from_millis(100));
-        match tracker.poll(&path, &current, Instant::now(), false, EnvCookieFill::Allow) {
+        match tracker.poll(&path, &current, Instant::now(), None, EnvCookieFill::Allow) {
             ReloadEvent::Apply { settings, .. } => assert_eq!(settings.theme, "light"),
             other => panic!("修好后应应用新内容，实际 {other:?}"),
         }
@@ -361,22 +487,22 @@ mod tests {
 
         std::fs::write(&path, r#"{"theme":"dark"}"#).unwrap();
         assert!(matches!(
-            tracker.poll(&path, &current, Instant::now(), false, EnvCookieFill::Allow),
+            tracker.poll(&path, &current, Instant::now(), None, EnvCookieFill::Allow),
             ReloadEvent::Quiet
         ));
         std::fs::remove_file(&path).unwrap();
         assert!(matches!(
-            tracker.poll(&path, &current, Instant::now(), false, EnvCookieFill::Allow),
+            tracker.poll(&path, &current, Instant::now(), None, EnvCookieFill::Allow),
             ReloadEvent::Quiet
         ));
         std::thread::sleep(APPLY_AFTER + Duration::from_millis(100));
         std::fs::write(&path, r#"{"theme":"light"}"#).unwrap();
         assert!(matches!(
-            tracker.poll(&path, &current, Instant::now(), false, EnvCookieFill::Allow),
+            tracker.poll(&path, &current, Instant::now(), None, EnvCookieFill::Allow),
             ReloadEvent::Quiet
         ));
         std::thread::sleep(APPLY_AFTER + Duration::from_millis(100));
-        match tracker.poll(&path, &current, Instant::now(), false, EnvCookieFill::Allow) {
+        match tracker.poll(&path, &current, Instant::now(), None, EnvCookieFill::Allow) {
             ReloadEvent::Apply { settings, .. } => assert_eq!(settings.theme, "light"),
             other => panic!("文件回来后应应用新内容，实际 {other:?}"),
         }
@@ -413,12 +539,12 @@ mod tests {
         std::fs::write(&path, &content).unwrap();
         let mut opted_out = ReloadTracker::new();
         assert!(matches!(
-            opted_out.poll(&path, &current, Instant::now(), false, EnvCookieFill::Skip),
+            opted_out.poll(&path, &current, Instant::now(), None, EnvCookieFill::Skip),
             ReloadEvent::Quiet
         ));
         std::thread::sleep(APPLY_AFTER + Duration::from_millis(100));
         assert!(matches!(
-            opted_out.poll(&path, &current, Instant::now(), false, EnvCookieFill::Skip),
+            opted_out.poll(&path, &current, Instant::now(), None, EnvCookieFill::Skip),
             ReloadEvent::Unchanged
         ));
 
@@ -432,7 +558,7 @@ mod tests {
                 &other_path,
                 &current,
                 Instant::now(),
-                false,
+                None,
                 EnvCookieFill::Allow
             ),
             ReloadEvent::Quiet
@@ -442,7 +568,7 @@ mod tests {
             &other_path,
             &current,
             Instant::now(),
-            false,
+            None,
             EnvCookieFill::Allow,
         ) {
             ReloadEvent::Apply { settings, .. } => {
