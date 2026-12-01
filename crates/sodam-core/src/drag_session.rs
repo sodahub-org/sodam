@@ -99,7 +99,8 @@ impl DragSession {
 /// 轨道位置和宽度由画布测量后传进来；宽度拿不到有效值（未测量 / 退化成一个点）就返回
 /// `None`，调用方据此跳过本次换算。超出两端的值夹到 [0, 1]。
 pub fn slider_fraction(left: f32, width: f32, x: f32) -> Option<f32> {
-    if !(width > 1.0) {
+    // 宽度得是有限值且大于 1 个像素才能换算；NaN / 无穷 / 退化点都当作量不到。
+    if !width.is_finite() || width <= 1.0 {
         return None;
     }
     Some(((x - left) / width).clamp(0.0, 1.0))
