@@ -97,16 +97,21 @@ impl ReloadTracker {
         }
         if let Some(written) = &self_write {
             // 盘上内容和应用自己写的一致：认领、推进基线，安静返回。
-            if std::fs::read(path)
-                .map(|disk| disk.as_slice() == written.as_slice())
-                .unwrap_or(false)
-            {
-                self.acknowledge(observed);
-                return ReloadEvent::Quiet;
+            if let Ok(disk) = std::fs::read(path) {
+                if disk.as_slice() == written.as_slice() {
+                    self.acknowledge(observed);
+                    return ReloadEvent::Quiet;
+                }
+                // 内容对不上：可能是写盘刚落盘、传进来的快照还慢一拍。重读一次当前
+                // 记录，若已更新成盘上这份就认领；否则才算外部覆盖，比较后再清掉旧记录。
+                let fresh = crate::config::recent_self_write();
+                if fresh.as_deref() == Some(disk.as_slice()) {
+                    self.acknowledge(observed);
+                    return ReloadEvent::Quiet;
+                }
+                crate::config::retire_self_write(written.as_slice());
             }
-            // 盘上已是别的内容：这份自写被外部覆盖了，比较后再清掉，免得外部以后
-            // 改回同样字节被误认领；不影响还没被观察到的自写（那种盘上就是它）。
-            crate::config::retire_self_write(written.as_slice());
+            // 读不到（文件被删/占用）：不清记录，交给下面的删除分支安静处理。
         }
         let Some(observed) = observed else {
             // 文件被外部删掉：不动内存设置，等它回来再重载。

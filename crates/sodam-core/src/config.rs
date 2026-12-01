@@ -59,9 +59,7 @@ pub fn recent_self_write() -> Option<Vec<u8>> {
     slot.clone()
 }
 
-/// 盘上已是外部内容时调用：若「自己写出的内容」还停在 `expected` 这份，就清掉；
-/// 已被更新的自写覆盖则不动。这样外部把内容改回「上次写过的同样字节」时不会被
-/// 误认成自写，同时不会误删还没被观察到的更新自写。
+/// 盘上出现外部内容时，若自写记录还停在 `expected` 这份就清掉，避免以后被误认领。
 pub(crate) fn retire_self_write(expected: &[u8]) {
     let mut slot = LAST_SELF_WRITE
         .lock()
