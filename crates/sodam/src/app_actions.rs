@@ -900,6 +900,8 @@ impl Root {
             const IDLE: std::time::Duration = std::time::Duration::from_secs(1);
             const PREFETCH_PATROL: std::time::Duration = std::time::Duration::from_secs(5);
             const CACHE_MAINTENANCE: std::time::Duration = std::time::Duration::from_secs(60);
+            // 丢了松手事件时的兜底：按住停得远超正常停顿就收尾，免得手势永久挂着。
+            const VOLUME_DRAG_ABANDON: std::time::Duration = std::time::Duration::from_secs(30);
             enum Waited {
                 Timer,
                 Signal,
@@ -1002,7 +1004,15 @@ impl Root {
                             root.report_settings_failure(failure, cx);
                         }
                     }
-                    root.settle_volume_scrub();
+                    // 音量拖动停手够久就补一次落盘，但不结束手势（#185 的兜底）：
+                    // 丢了松手事件也不会漏写这次拖动，按住停一下再拖也照常接着算。
+                    if root.volume_drag.flush_due(std::time::Instant::now()) {
+                        root.save_settings();
+                    }
+                    // 真丢了松手事件时别让手势一直挂着（热档常驻、外部音量重载被吞）：
+                    // 停得远超正常停顿就收尾；已经 flush 过，这里不用再落盘。
+                    root.volume_drag
+                        .abandon_if_stale(std::time::Instant::now(), VOLUME_DRAG_ABANDON);
                     // 预取巡检按真实时间算间隔，不数心跳拍子，队列增删不会把巡检往后拖；
                     // 落闸期间跳过，撤闸后第一拍立刻补跑。
                     let now = std::time::Instant::now();
@@ -1032,7 +1042,7 @@ impl Root {
                         root.check_cache_maintenance(cx);
                     }
                     root.load_more_recommendation(cx);
-                    next_interval = if hot || root.volume_scrub.scrubbing() {
+                    next_interval = if hot || root.volume_drag.scrubbing() {
                         HOT
                     } else {
                         IDLE
@@ -1236,40 +1246,102 @@ impl Root {
     pub fn set_volume(&mut self, volume: f32) {
         self.settings.set_volume(volume);
         self.engine.set_volume(self.settings.volume);
-        // 拖滑条时每动一下就排一份整份快照太浪费：拖动中只记时刻，
-        // 松手（或停手一会儿）再补一次整份落盘。
-        if !self.volume_scrub.touch(std::time::Instant::now()) {
+        // 拖滑条时每动一下就排一份整份快照太浪费：拖动中先不落盘，
+        // 松手（或退出）时再补一次整份落盘；停手够久的落盘兜底在心跳里（flush_due）。
+        if !self.volume_drag.touch(std::time::Instant::now()) {
             self.save_settings();
         }
     }
 
-    /// 音量拖动开始（按下滑条）：之后的外部重载不弹回音量，落盘等停手再说。
-    pub(crate) fn begin_volume_scrub(&mut self) {
-        let started = !self.volume_scrub.scrubbing();
-        self.volume_scrub.begin(std::time::Instant::now());
-        if started {
-            self.wake_heartbeat();
+    /// 把窗口 x 换成滑条轨道上的 0~1 比例。轨道宽度由画布测量，拿不到就没法换算。
+    fn track_fraction(
+        slot: &Arc<std::sync::Mutex<Option<gpui::Bounds<gpui::Pixels>>>>,
+        x: f32,
+    ) -> Option<f32> {
+        let (left, width) = slot.lock().ok().and_then(|value| {
+            value.map(|rect| (f32::from(rect.left()), f32::from(rect.size.width)))
+        })?;
+        if width <= 1.0 {
+            return None;
+        }
+        Some(((x - left) / width).clamp(0.0, 1.0))
+    }
+
+    /// 在音量条上按下：开始一次拖动会话，并把音量挪到按下的位置。
+    ///
+    /// 只有这里会开启会话——在别处长按拖进来不会触发，于是音量不会跟着乱跳（#379）。
+    pub(crate) fn begin_volume_drag(&mut self, x: f32) {
+        self.volume_drag.begin(std::time::Instant::now());
+        self.wake_heartbeat();
+        if let Some(ratio) = Self::track_fraction(&self.volume_track_bounds, x) {
+            self.set_volume(ratio);
         }
     }
 
-    /// 音量拖动结束（松手 / 拖出滑条）：补排一次落盘。
-    ///
-    /// 松手事件不一定会来（拖到窗口外松手、拖动中切走窗口），所以心跳还会用
-    /// [`Self::settle_volume_scrub`] 兜一层。
-    pub(crate) fn end_volume_scrub(&mut self) {
-        if self.volume_scrub.finish() {
+    /// 音量拖动收尾（松手 / 拖出 / 失焦）：补排一次落盘；重复调用只生效一次。
+    /// 返回这次是否真的收尾了一个手势。
+    pub(crate) fn finish_volume_drag(&mut self) -> bool {
+        let unsaved = self.volume_drag.unsaved();
+        let active = self.volume_drag.finish();
+        if unsaved {
             self.save_settings();
         }
+        active
     }
 
-    /// 停手够久就当这次拖动结束了：补排落盘、清掉记号。
+    /// 在进度条上按下：开始一次拖动会话，只更新预览、不 seek。
     ///
-    /// 只靠 `on_mouse_up` 收尾的话，收不到松手时会丢两样：音量没落盘（重启回到旧值），
-    /// 拖动记号一直挂着（之后外部热重载送来的音量全被忽略）。
-    pub(crate) fn settle_volume_scrub(&mut self) {
-        if self.volume_scrub.settled(std::time::Instant::now()) {
-            self.end_volume_scrub();
+    /// 只有这里会开启会话——在别处长按拖进来不会触发，进度条不会跟着跳（#379）。
+    pub(crate) fn begin_progress_drag(&mut self, x: f32) {
+        // 加载中的曲目进度条不可拖，进度也没意义。
+        if self.pending_track.is_some() {
+            return;
         }
+        self.progress_drag.begin(std::time::Instant::now());
+        if let Some(fraction) = Self::track_fraction(&self.progress_track_bounds, x) {
+            self.progress_preview = Some(fraction);
+        }
+    }
+
+    /// 进度拖动收尾：按最后位置提交一次 seek，并清掉预览。返回这次是否真有拖动。
+    pub(crate) fn finish_progress_drag(&mut self) -> bool {
+        if !self.progress_drag.finish() {
+            return false;
+        }
+        if let Some(fraction) = self.progress_preview.take() {
+            if self.pending_track.is_none() {
+                self.seek_fraction(fraction);
+            }
+        }
+        true
+    }
+
+    /// 一次左键拖动收尾：音量补落盘、进度提交 seek。松手 / 拖出 / 失焦共用。
+    ///
+    /// 返回这次是否真的收尾了一个会话，调用方据此决定要不要重绘。
+    pub(crate) fn finish_slider_drags(&mut self) -> bool {
+        let volume = self.finish_volume_drag();
+        let progress = self.finish_progress_drag();
+        volume || progress
+    }
+
+    /// 左键拖动滑条时续跟：起点必须落在滑条上（`begin_*_drag` 已置位），
+    /// 这里用当前窗口 x 更新值。返回是否有值变化。
+    pub(crate) fn drag_sliders_move(&mut self, x: f32) -> bool {
+        let mut changed = false;
+        if self.volume_drag.scrubbing() {
+            if let Some(ratio) = Self::track_fraction(&self.volume_track_bounds, x) {
+                self.set_volume(ratio);
+                changed = true;
+            }
+        }
+        if self.progress_drag.scrubbing() {
+            if let Some(fraction) = Self::track_fraction(&self.progress_track_bounds, x) {
+                self.progress_preview = Some(fraction);
+                changed = true;
+            }
+        }
+        changed
     }
 
     /// 静音 / 恢复。以设置中的即时值判断，快速连点不依赖音频线程的回执时机。
@@ -5703,7 +5775,7 @@ impl Root {
         let old = self.settings.clone();
 
         // 防回跳：用户正拖着音量滑条时，外部重载不动音量。
-        if self.volume_scrub.scrubbing() {
+        if self.volume_drag.scrubbing() {
             incoming.volume = old.volume;
             incoming.volume_before_mute = old.volume_before_mute;
         }
