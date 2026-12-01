@@ -93,7 +93,8 @@ impl ReloadTracker {
     ) -> ReloadEvent {
         let observed = fingerprint(path);
         // 盘上这份就是应用自己刚写的：认领、推进基线，安静返回。
-        // 比内容而不是只比指纹——mtime 粒度粗的盘上，外部等长改动可能骗过指纹。
+        // 指纹变了才比内容：mtime 粒度粗的盘上，「指纹没变、内容却换了」（外部等长
+        // 改写撞上同一时间粒度）这里挡不住——属 (mtime, len) 指纹的已知限制。
         if observed != self.seen
             && self_write.as_ref().is_some_and(|written| {
                 std::fs::read(path)

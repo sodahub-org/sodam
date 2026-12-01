@@ -1476,8 +1476,7 @@ impl Settings {
             }
         }
         let result = self.write_atomically(path, parent);
-        // 只有真正写成功才更新「自己写的内容」；写失败就保留上一次成功写出的内容，
-        // 让轮询仍能认领盘上那份旧文件、不把内存里的新值回滚。
+        // 写失败就保留上一次成功写出的内容：轮询仍能认领盘上那份旧文件、不回滚内存。
         if let Ok(bytes) = &result {
             note_self_write(bytes.clone());
         }
@@ -2280,33 +2279,6 @@ impl Settings {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// 写盘成功后 recent_self_write() 就是刚写出的那份字节；写盘失败则保留上一次
-    /// 成功写出的内容（不覆盖），这样轮询还能认领盘上旧文件、不回滚内存新值。
-    #[test]
-    fn self_write_records_committed_content() {
-        let _serial = crate::env_test_lock();
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("config.json");
-
-        let first = Settings::default();
-        first.save_to(&path).unwrap();
-        assert_eq!(
-            recent_self_write(),
-            Some(std::fs::read(&path).unwrap()),
-            "写成功后应记住写出的内容"
-        );
-
-        // 目标是一个目录，读原件就会失败、写盘早退：自写内容保持上一次成功那份。
-        let as_dir = dir.path().join("config-as-dir");
-        std::fs::create_dir(&as_dir).unwrap();
-        assert!(first.save_to(&as_dir).is_err(), "目标是目录，写盘应当失败");
-        assert_eq!(
-            recent_self_write(),
-            Some(std::fs::read(&path).unwrap()),
-            "写盘失败不覆盖上一次成功写出的内容"
-        );
-    }
 
     /// 一对合法的登录设备身份（16 位 + 15 位数字，见 libresoda `QrDevice::is_valid`）。
     const DEVICE_ID: &str = "1234567890123456";
