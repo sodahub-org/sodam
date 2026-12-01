@@ -5677,9 +5677,6 @@ impl Root {
                         .lock()
                         .unwrap_or_else(|err| err.into_inner());
                     tracker.acknowledge(Some(fingerprint));
-                    // 接受了外部版本，盘上已不是应用自己写的内容：清掉旧的自写记录，
-                    // 免得以后外部把内容改回「上次应用写过的同样字节」时被误认领。
-                    sodam_core::config::clear_self_write();
                 }
             }
             sodam_core::config_watch::ReloadEvent::Corrupt(error) => {

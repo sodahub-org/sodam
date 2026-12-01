@@ -59,13 +59,16 @@ pub fn recent_self_write() -> Option<Vec<u8>> {
     slot.clone()
 }
 
-/// 清掉「自己写出的内容」记录。热重载接受外部改动后调用，避免旧记录把
-/// 外部改回「上次应用写过的同样字节」误认成自写、导致改动不生效。
-pub fn clear_self_write() {
+/// 盘上已是外部内容时调用：若「自己写出的内容」还停在 `expected` 这份，就清掉；
+/// 已被更新的自写覆盖则不动。这样外部把内容改回「上次写过的同样字节」时不会被
+/// 误认成自写，同时不会误删还没被观察到的更新自写。
+pub(crate) fn retire_self_write(expected: &[u8]) {
     let mut slot = LAST_SELF_WRITE
         .lock()
         .unwrap_or_else(|err| err.into_inner());
-    *slot = None;
+    if slot.as_deref() == Some(expected) {
+        *slot = None;
+    }
 }
 
 /// 配置文件加载结果：启动与热重载共用，能区分「不存在」「正常」「存在但坏了」。

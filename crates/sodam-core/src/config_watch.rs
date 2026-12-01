@@ -92,21 +92,21 @@ impl ReloadTracker {
         cookie_fill: EnvCookieFill,
     ) -> ReloadEvent {
         let observed = fingerprint(path);
-        // 盘上这份就是应用自己刚写的：认领、推进基线，安静返回。
-        // 指纹变了才比内容：mtime 粒度粗的盘上，「指纹没变、内容却换了」（外部等长
-        // 改写撞上同一时间粒度）这里挡不住——属 (mtime, len) 指纹的已知限制。
-        if observed != self.seen
-            && self_write.as_ref().is_some_and(|written| {
-                std::fs::read(path)
-                    .map(|disk| disk.as_slice() == written.as_slice())
-                    .unwrap_or(false)
-            })
-        {
-            self.acknowledge(observed);
-            return ReloadEvent::Quiet;
-        }
         if observed == self.seen {
             return ReloadEvent::Quiet;
+        }
+        if let Some(written) = &self_write {
+            // 盘上内容和应用自己写的一致：认领、推进基线，安静返回。
+            if std::fs::read(path)
+                .map(|disk| disk.as_slice() == written.as_slice())
+                .unwrap_or(false)
+            {
+                self.acknowledge(observed);
+                return ReloadEvent::Quiet;
+            }
+            // 盘上已是别的内容：这份自写被外部覆盖了，比较后再清掉，免得外部以后
+            // 改回同样字节被误认领；不影响还没被观察到的自写（那种盘上就是它）。
+            crate::config::retire_self_write(written.as_slice());
         }
         let Some(observed) = observed else {
             // 文件被外部删掉：不动内存设置，等它回来再重载。
