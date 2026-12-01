@@ -1351,40 +1351,28 @@ impl Root {
         changed
     }
 
-    /// 丢掉可能残留的拖动会话：音量照常落盘，进度预览直接清掉、不 seek。
+    /// 这次按下该保留谁的拖动会话：落点在哪条滑条上就留谁。
     ///
-    /// 用在新的一次按下「确定不在任何滑条上」的时候：之前若丢了松手事件，旧会话就是残留，
-    /// 不清掉的话接下来的拖动会把旧预览带着走（#379 的连带问题）。
-    pub(crate) fn cancel_slider_drags(&mut self) -> bool {
-        let volume_unsaved = self.volume_drag.unsaved();
-        let volume = self.volume_drag.finish();
-        if volume_unsaved {
-            self.save_settings();
-        }
-        let progress = self.progress_drag.finish();
-        if progress {
-            self.progress_preview = None;
-        }
-        volume || progress
+    /// 返回 `(收不收音量, 收不收进度)`：没被按到的那条（可能是上一次丢松手后的残留）
+    /// 收掉，被按到的交给它自己的 `on_mouse_down` 开新会话。`None` 表示那条轨道还没量到
+    /// 位置，按「不在它上面」处理。
+    fn slider_press_keep(
+        volume: Option<gpui::Bounds<gpui::Pixels>>,
+        progress: Option<gpui::Bounds<gpui::Pixels>>,
+        pos: gpui::Point<gpui::Pixels>,
+    ) -> (bool, bool) {
+        let on_volume = volume.is_some_and(|bounds| bounds.contains(&pos));
+        let on_progress = progress.is_some_and(|bounds| bounds.contains(&pos));
+        (!on_volume, !on_progress)
     }
 
-    /// 这次按下是不是「确定不在任何滑条上」：两个轨道的位置都量到了，且都不包含这个点。
-    ///
-    /// 量不到就返回 `false`（宁可不动，也别在首帧把刚开始的会话误杀）。
-    pub(crate) fn press_definitely_off_sliders(&self, pos: gpui::Point<gpui::Pixels>) -> bool {
-        let volume = self
-            .volume_track_bounds
-            .lock()
-            .ok()
-            .and_then(|value| *value);
-        let progress = self
-            .progress_track_bounds
-            .lock()
-            .ok()
-            .and_then(|value| *value);
-        match (volume, progress) {
-            (Some(volume), Some(progress)) => !volume.contains(&pos) && !progress.contains(&pos),
-            _ => false,
+    /// 丢掉进度会话并清预览，不 seek（切换 / 残留清理用，跟松手提交的 finish 区分开）。
+    fn cancel_progress_drag(&mut self) -> bool {
+        if self.progress_drag.finish() {
+            self.progress_preview = None;
+            true
+        } else {
+            false
         }
     }
 
@@ -1410,14 +1398,38 @@ impl Root {
         }
     }
 
-    /// 根元素上的左键按下：只处理「确定不在滑条上」的那种，用来清掉可能残留的旧会话。
-    /// 按在滑条上就什么都不做——交给滑条自己的 on_mouse_down 开新会话，别抢。
+    /// 根元素上的左键按下：落点在哪条滑条上就保留那条的会话，另一条若还挂着
+    /// （上一次丢了松手的残留）就收掉——音量补落盘、进度只清预览不 seek。
     pub(crate) fn on_root_left_press(
         &mut self,
         pos: gpui::Point<gpui::Pixels>,
         cx: &mut Context<Self>,
     ) {
-        if self.press_definitely_off_sliders(pos) && self.cancel_slider_drags() {
+        let volume = self
+            .volume_track_bounds
+            .lock()
+            .ok()
+            .and_then(|value| *value);
+        let progress = self
+            .progress_track_bounds
+            .lock()
+            .ok()
+            .and_then(|value| *value);
+        let (finish_volume, cancel_progress) = Self::slider_press_keep(volume, progress, pos);
+        let mut changed = false;
+        if finish_volume {
+            let unsaved = self.volume_drag.unsaved();
+            if self.volume_drag.finish() {
+                if unsaved {
+                    self.save_settings();
+                }
+                changed = true;
+            }
+        }
+        if cancel_progress && self.cancel_progress_drag() {
+            changed = true;
+        }
+        if changed {
             cx.notify();
         }
     }
@@ -7641,6 +7653,52 @@ mod tests {
     use sodam_core::models::{LyricLine, LyricWord, TrackItem};
     use sodam_core::upgrade::NotImprovedReason;
     use std::path::PathBuf;
+
+    #[test]
+    fn press_keeps_only_the_slider_under_the_pointer() {
+        use gpui::{px, size, Bounds, Point};
+
+        // 按在哪个滑条上，就只保留哪个；另一条（上一次丢松手后的残留）要收掉。
+        let bounds = |x: f32, y: f32, w: f32, h: f32| Bounds {
+            origin: Point { x: px(x), y: px(y) },
+            size: size(px(w), px(h)),
+        };
+        let volume = Some(bounds(0.0, 0.0, 96.0, 16.0));
+        let progress = Some(bounds(200.0, 0.0, 300.0, 14.0));
+        let on_volume = Point {
+            x: px(50.0),
+            y: px(8.0),
+        };
+        let on_progress = Point {
+            x: px(300.0),
+            y: px(5.0),
+        };
+        let elsewhere = Point {
+            x: px(150.0),
+            y: px(200.0),
+        };
+
+        assert_eq!(
+            super::Root::slider_press_keep(volume, progress, on_volume),
+            (false, true),
+            "按音量条：保留音量，收掉残留进度"
+        );
+        assert_eq!(
+            super::Root::slider_press_keep(volume, progress, on_progress),
+            (true, false),
+            "按进度条：保留进度，收掉残留音量"
+        );
+        assert_eq!(
+            super::Root::slider_press_keep(volume, progress, elsewhere),
+            (true, true),
+            "点别处：两条残留都收"
+        );
+        assert_eq!(
+            super::Root::slider_press_keep(None, None, elsewhere),
+            (true, true),
+            "量不到位置就当两条都不在"
+        );
+    }
 
     #[test]
     fn cache_upgrade_log_distinguishes_not_improved_reasons() {
