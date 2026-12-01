@@ -1294,17 +1294,28 @@ impl Root {
         }
     }
 
-    /// 进度拖动收尾：按最后位置提交一次 seek，并清掉预览。返回这次是否真有拖动。
-    pub(crate) fn finish_progress_drag(&mut self) -> bool {
+    /// 结束进度拖动会话：`commit` 为真就按最后预览位置提交一次 seek，否则只丢预览。
+    /// 返回这次是否真有拖动会话。
+    fn end_progress_drag(&mut self, commit: bool) -> bool {
         if !self.progress_drag.finish() {
             return false;
         }
         if let Some(fraction) = self.progress_preview.take() {
-            if self.pending_track.is_none() {
+            if commit && self.pending_track.is_none() {
                 self.seek_fraction(fraction);
             }
         }
         true
+    }
+
+    /// 进度拖动收尾（松手）：按最后位置提交一次 seek，并清掉预览。
+    pub(crate) fn finish_progress_drag(&mut self) -> bool {
+        self.end_progress_drag(true)
+    }
+
+    /// 进度拖动打断（失焦 / 关窗 / 隐藏）：只丢预览，不 seek。
+    fn cancel_progress_drag(&mut self) -> bool {
+        self.end_progress_drag(false)
     }
 
     /// 作废进度预览：清掉预览值，**同时结束进度拖动会话**。
@@ -1316,7 +1327,7 @@ impl Root {
         self.progress_drag.finish();
     }
 
-    /// 一次左键拖动收尾：音量补落盘、进度提交 seek。松手 / 拖出 / 失焦共用。
+    /// 一次左键拖动收尾：音量补落盘、进度提交 seek。松手 / 拖出共用（失焦 / 关窗走 abort）。
     ///
     /// 返回这次是否真的收尾了一个会话，调用方据此决定要不要重绘。
     pub(crate) fn finish_slider_drags(&mut self) -> bool {
@@ -1369,16 +1380,6 @@ impl Root {
         (!on_volume, !on_progress)
     }
 
-    /// 丢掉进度会话并清预览，不 seek（切换 / 残留清理用，跟松手提交的 finish 区分开）。
-    fn cancel_progress_drag(&mut self) -> bool {
-        if self.progress_drag.finish() {
-            self.progress_preview = None;
-            true
-        } else {
-            false
-        }
-    }
-
     /// 根元素上的鼠标移动统一入口：中键拖动、左键滑条续跟都在这里分派。
     pub(crate) fn on_root_mouse_move(
         &mut self,
@@ -1395,8 +1396,9 @@ impl Root {
             if self.drag_sliders_move(f32::from(event.position.x)) {
                 cx.notify();
             }
-        } else if self.finish_slider_drags() {
+        } else if self.abort_slider_drags() {
             // 左键已经松开却没收到 up（例如在别处松开）：这里兜一次收尾。
+            // 当作「被打断」，进度只丢预览、不 seek，免得偶发悬停把播放位置带跑。
             cx.notify();
         }
     }
@@ -8260,17 +8262,22 @@ mod queue_switch_callback_tests {
         });
     }
 
-    /// 失焦收尾只在「失焦」那一拍发生：仍激活不收，失焦收一次，再失焦没有可收的。
+    /// 失焦收尾只在「失焦」那一拍发生：仍激活不收，失焦收一次（音量落盘、进度丢预览不 seek）。
     #[gpui::test]
-    async fn deactivate_finishes_an_active_drag_once(cx: &mut TestAppContext) {
+    async fn deactivate_aborts_an_active_drag_once(cx: &mut TestAppContext) {
         let root = open_root(cx);
         cx.update_entity(&root, |root, _cx| {
+            default_slider_tracks(root);
             root.volume_drag.begin(std::time::Instant::now());
             root.volume_drag.touch(std::time::Instant::now());
+            root.begin_progress_drag(300.0);
+            assert!(root.progress_preview.is_some(), "先造一个进度预览");
             assert!(!root.finish_drags_on_deactivate(true), "仍激活：不收尾");
-            assert!(root.volume_drag.scrubbing(), "仍激活：会话还在");
+            assert!(root.volume_drag.scrubbing(), "仍激活：音量会话还在");
             assert!(root.finish_drags_on_deactivate(false), "失焦：收尾一次");
-            assert!(!root.volume_drag.scrubbing());
+            assert!(!root.volume_drag.scrubbing(), "失焦：音量会话收掉");
+            assert!(!root.progress_drag.scrubbing(), "失焦：进度会话收掉");
+            assert_eq!(root.progress_preview, None, "失焦：进度预览丢弃");
             assert!(
                 !root.finish_drags_on_deactivate(false),
                 "再失焦：没有会话可收"
@@ -8286,8 +8293,8 @@ mod queue_switch_callback_tests {
             use sodam_core::config::CloseAction;
             root.settings.close_action = CloseAction::Hide.key().to_string();
             root.tray_available.store(true, Ordering::Release);
+            // 只造一个「按住但没改值」的会话：不需要落盘，免得把 close_action 写进共享沙箱配置。
             root.volume_drag.begin(std::time::Instant::now());
-            root.volume_drag.touch(std::time::Instant::now());
             assert!(root.volume_drag.scrubbing(), "先造一个音量会话");
 
             let should_close = root.handle_close_request(cx);
