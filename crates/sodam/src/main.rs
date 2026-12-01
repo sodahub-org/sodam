@@ -297,7 +297,9 @@ fn open_main_window(cx: &mut App, app: &Entity<app::Root>) -> anyhow::Result<()>
             close_root.update(cx, |root, cx| root.handle_close_request(cx))
         });
         // 窗口失焦时收尾滑条拖动：每个窗口打开时重挂一次观察者。
-        let _ = root.update(cx, move |root, cx| root.watch_window_activation(window, cx));
+        root.update(cx, move |root, cx| {
+            root.watch_window_activation(window, cx);
+        });
         root
     })
     .map(|_| ())

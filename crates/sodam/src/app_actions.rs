@@ -8190,7 +8190,7 @@ mod queue_switch_callback_tests {
             root.volume_drag.begin(std::time::Instant::now());
             root.volume_drag.touch(std::time::Instant::now());
             // 这次按在进度条上，进度条自己开新会话。
-            root.begin_progress_drag(slider_test_point(300.0, 5.0));
+            root.begin_progress_drag(300.0);
             assert!(root.progress_drag.scrubbing(), "进度条自己开了会话");
 
             root.on_root_left_press(slider_test_point(300.0, 5.0), cx);
@@ -8208,7 +8208,7 @@ mod queue_switch_callback_tests {
         cx.update_entity(&root, |root, cx| {
             slider_test_bounds(&root.volume_track_bounds, 0.0, 0.0, 96.0, 16.0);
             slider_test_bounds(&root.progress_track_bounds, 200.0, 0.0, 300.0, 14.0);
-            root.begin_progress_drag(slider_test_point(250.0, 5.0));
+            root.begin_progress_drag(250.0);
             root.volume_drag.begin(std::time::Instant::now());
             root.volume_drag.touch(std::time::Instant::now());
 
@@ -8227,7 +8227,7 @@ mod queue_switch_callback_tests {
         cx.update_entity(&root, |root, cx| {
             slider_test_bounds(&root.volume_track_bounds, 0.0, 0.0, 96.0, 16.0);
             slider_test_bounds(&root.progress_track_bounds, 200.0, 0.0, 300.0, 14.0);
-            root.begin_progress_drag(slider_test_point(300.0, 5.0));
+            root.begin_progress_drag(300.0);
             root.on_root_left_press(slider_test_point(50.0, 8.0), cx);
 
             assert!(
