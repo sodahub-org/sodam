@@ -6,29 +6,16 @@ use serde::{Deserialize, Serialize};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 pub(crate) static SETTINGS_WRITE_LOCK: Mutex<()> = Mutex::new(());
 
-/// 一次「应用自己写盘」的记录：时刻 + 这次写盘后盘上那份文件的指纹。
+/// 最近一次应用自己写出的配置内容（确切字节）。
 ///
-/// 热重载轮询靠它区分外部改动与自己保存：窗口期内看到同一份指纹，就直接认作
-/// 应用自己的状态、推进已确认基线，不当外部改动提示或重载（见 #185 / #378）。
-/// 光记时刻不够——拖音量时内存领先文件，窗口一过内容对不上就会被当成外部改动。
-#[derive(Clone, Copy)]
-struct SelfWriteMark {
-    at: Instant,
-    /// 写盘结束后盘上文件的指纹（写成功是新内容，写失败是还没换掉的旧内容）。
-    /// 读不到文件时是 `None`。
-    fingerprint: Option<crate::config_watch::Fingerprint>,
-}
-
-/// 最近一次应用自己写盘的记录。见 [`SelfWriteMark`]。
-static LAST_SELF_WRITE: Mutex<Option<SelfWriteMark>> = Mutex::new(None);
-
-/// 应用自己保存后，这段窗口内的文件变化都按「自己写的」认领。
-/// 覆盖所有保存路径（登录那次同步写、写队列里的排队落盘、登出摘 Cookie）。
-const SELF_WRITE_WINDOW: Duration = Duration::from_millis(1500);
+/// 热重载轮询拿它和盘上内容逐字节比对：一样就是应用自己的写盘，认领、不提示、
+/// 不回滚；不一样就按外部改动处理。存内容而不是只存指纹，是因为 mtime 粒度粗的
+/// 盘上，外部写出等长内容可能和自写指纹撞车，只比指纹会把它误认成自己的写盘。
+static LAST_SELF_WRITE: Mutex<Option<Vec<u8>>> = Mutex::new(None);
 
 /// 登录设备身份的环境变量名：启动期补全、公共合并与单测共用一份名字。
 const ENV_LOGIN_DEVICE_ID: &str = "SODA_LOGIN_DEVICE_ID";
@@ -56,66 +43,20 @@ pub fn env_cookie_present() -> bool {
         .unwrap_or(false)
 }
 
-/// 记录一次应用自身写盘：时刻 + 写盘后盘上的文件指纹。
-fn note_self_write(fingerprint: Option<crate::config_watch::Fingerprint>) {
+/// 记下这次写出的配置字节。写盘失败时不要调它——保留上一次成功写出的内容做认领依据。
+fn note_self_write(bytes: Vec<u8>) {
     let mut slot = LAST_SELF_WRITE
         .lock()
         .unwrap_or_else(|err| err.into_inner());
-    *slot = Some(SelfWriteMark {
-        at: Instant::now(),
-        fingerprint,
-    });
+    *slot = Some(bytes);
 }
 
-/// 刚刚（窗口期内）应用自己写过盘的话，返回写盘后盘上那份文件的指纹。
-///
-/// 热重载轮询拿它认领自己的改动：观察到同一份指纹就直接推进已确认基线。
-/// 窗口外返回 `None`，照常按内容比较兜底。指纹本身也可能是 `None`（写盘时读不到
-/// 文件），此时轮询那边同样观察到 `None`，会走「文件被删」的安静分支，不冲突。
-pub fn recent_self_write() -> Option<crate::config_watch::Fingerprint> {
+/// 最近一次应用自己写出的配置字节；本次运行还没成功写过盘时返回 `None`。
+pub fn recent_self_write() -> Option<Vec<u8>> {
     let slot = LAST_SELF_WRITE
         .lock()
         .unwrap_or_else(|err| err.into_inner());
-    let mark = (*slot)?;
-    if mark.at.elapsed() < SELF_WRITE_WINDOW {
-        mark.fingerprint
-    } else {
-        None
-    }
-}
-
-/// 上一次应用自己写盘后盘上那份文件的指纹（不看时间窗口）。
-///
-/// 失败时用它判断「写前盘上这份是不是应用自己的快照」：是才登记，避免把别人的
-/// 外部改动当成自己写的吞掉。
-fn last_self_write_fingerprint() -> Option<crate::config_watch::Fingerprint> {
-    let slot = LAST_SELF_WRITE
-        .lock()
-        .unwrap_or_else(|err| err.into_inner());
-    (*slot).and_then(|mark| mark.fingerprint)
-}
-
-/// 写盘结束后该登记哪份指纹。
-///
-/// - 成功：记刚写出的这份内容指纹（`after`），让轮询认领自己的写盘。
-/// - 失败：只有写前盘上就是应用自己的快照（`before_known`）时才登记 `before`，
-///   让轮询认领、内存里的新值不被回滚；否则盘上很可能是别的程序写的，不登记，
-///   留它走正常重载——免得把外部改动冒充成自己写的、把改动吞掉（#378）。
-fn self_write_fp_after(
-    result: &anyhow::Result<Option<crate::config_watch::Fingerprint>>,
-    before: Option<crate::config_watch::Fingerprint>,
-    before_known: bool,
-) -> Option<crate::config_watch::Fingerprint> {
-    match result {
-        Ok(after) => *after,
-        Err(_) => {
-            if before_known {
-                before
-            } else {
-                None
-            }
-        }
-    }
+    slot.clone()
 }
 
 /// 配置文件加载结果：启动与热重载共用，能区分「不存在」「正常」「存在但坏了」。
@@ -1501,10 +1442,7 @@ impl Settings {
     /// 这几条都先取 [`Self::persisted_snapshot`]。同模块内新写的函数仍然可以直接调它，
     /// 所以往这里传的必须是快照，不是内存里那份。
     ///
-    /// 落盘后记下盘上指纹，供热重载认领自己的改动（见 [`SelfWriteMark`]，#378）。
-    /// 只在「盘上这份是可解析的好文件或不存在」之后才登记：读不出原件、坏文件又
-    /// 留不住这类**写前早退**不登记——那时盘上可能就是个坏文件，登记会把它的损坏
-    /// 悄悄冒充成「自己写的」，让热重载不再提示（#185）。
+    /// 写成功后记下写出的内容，供热重载认领、不把它当外部改动。
     fn save_to_locked(&self, path: &Path) -> anyhow::Result<()> {
         let parent = path
             .parent()
@@ -1537,37 +1475,26 @@ impl Settings {
                 anyhow::bail!("配置文件无法读取（{err}），已取消本次保存");
             }
         }
-        // 走到这里，盘上这份要么不存在、要么是一份能解析的好文件。
-        let before = crate::config_watch::fingerprint(path);
-        // 写前盘上这份是不是应用自己上一次写出的快照：是，才在失败时认领它，
-        // 免得把别人的外部改动当成自己写的吞掉。
-        let before_known = before.is_some() && last_self_write_fingerprint() == before;
         let result = self.write_atomically(path, parent);
-        note_self_write(self_write_fp_after(&result, before, before_known));
+        // 只有真正写成功才更新「自己写的内容」；写失败就保留上一次成功写出的内容，
+        // 让轮询仍能认领盘上那份旧文件、不把内存里的新值回滚。
+        if let Ok(bytes) = &result {
+            note_self_write(bytes.clone());
+        }
         result.map(|_| ())
     }
 
-    /// 把主文件与备份原子写到同目录：前置校验已做完，这里只管写。
-    ///
-    /// 返回刚写出的那份主文件指纹：趁刷备份之前立刻取，记录的就是我们提交的内容；
-    /// 之后外部若再把主文件换掉，指纹对不上会被轮询发现并重载（#378）。
-    fn write_atomically(
-        &self,
-        path: &Path,
-        parent: &Path,
-    ) -> anyhow::Result<Option<crate::config_watch::Fingerprint>> {
+    /// 把主文件与备份原子写到同目录，返回写出的确切字节。
+    fn write_atomically(&self, path: &Path, parent: &Path) -> anyhow::Result<Vec<u8>> {
         // 同目录原子替换，避免退出/并发保存留下半份 JSON（Windows 也支持替换旧文件）。
+        let bytes = serde_json::to_vec_pretty(self)?;
         let mut file = tempfile::NamedTempFile::new_in(parent)?;
-        file.write_all(&serde_json::to_vec_pretty(self)?)?;
+        file.write_all(&bytes)?;
         file.persist(path).map_err(|err| err.error)?;
-        // 先取「刚写出的这份」的指纹，再刷备份：备份写的窗口里若外部把主文件换掉，
-        // 我们记的仍是自己提交的那份，外部改动不会被误当成自写（#378）。
-        let written = crate::config_watch::fingerprint(path);
-        // 备份同步刷新到最新一份可用配置：备份只在加载时写的话，运行期间的
-        // 保存（换 Cookie、改设置）之后主文件损坏，恢复会退回加载时的旧值（#185）。
-        // 已在写锁内，走 locked 变体，不重复加锁。
+        // 备份跟着刷新到最新一份可用配置，免得主文件以后损坏时恢复回加载时的旧值。
+        // 与主文件同一把写锁，走 locked 变体，不重复加锁。
         let _ = write_settings_backup_locked(path, self);
-        Ok(written)
+        Ok(bytes)
     }
 
     pub fn normalize_playback(&mut self) {
@@ -2354,35 +2281,30 @@ impl Settings {
 mod tests {
     use super::*;
 
-    /// #378 写盘结果决定登记哪份指纹：成功记写后那份；失败只在盘上原本是自己的
-    /// 快照时才登记，否则（盘上是别人的改动）不登记，留给正常重载。
+    /// 写盘成功后 recent_self_write() 就是刚写出的那份字节；写盘失败则保留上一次
+    /// 成功写出的内容（不覆盖），这样轮询还能认领盘上旧文件、不回滚内存新值。
     #[test]
-    fn self_write_fingerprint_follows_write_outcome() {
-        let fp_old = Some((std::time::SystemTime::UNIX_EPOCH, 1u64));
-        let fp_new = Some((std::time::SystemTime::UNIX_EPOCH, 9u64));
-        let ok_written: anyhow::Result<Option<crate::config_watch::Fingerprint>> = Ok(fp_new);
-        let ok_none: anyhow::Result<Option<crate::config_watch::Fingerprint>> = Ok(None);
-        let failed: anyhow::Result<Option<crate::config_watch::Fingerprint>> =
-            Err(anyhow::anyhow!("磁盘只读"));
+    fn self_write_records_committed_content() {
+        let _serial = crate::env_test_lock();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+
+        let first = Settings::default();
+        first.save_to(&path).unwrap();
         assert_eq!(
-            self_write_fp_after(&ok_written, fp_old, false),
-            fp_new,
-            "成功记写后指纹"
+            recent_self_write(),
+            Some(std::fs::read(&path).unwrap()),
+            "写成功后应记住写出的内容"
         );
+
+        // 目标是一个目录，读原件就会失败、写盘早退：自写内容保持上一次成功那份。
+        let as_dir = dir.path().join("config-as-dir");
+        std::fs::create_dir(&as_dir).unwrap();
+        assert!(first.save_to(&as_dir).is_err(), "目标是目录，写盘应当失败");
         assert_eq!(
-            self_write_fp_after(&failed, fp_old, true),
-            fp_old,
-            "失败但写前盘上是自己的快照：登记它，内存不回滚"
-        );
-        assert_eq!(
-            self_write_fp_after(&failed, fp_old, false),
-            None,
-            "失败但写前盘上是外部内容：不登记，留给正常重载"
-        );
-        assert_eq!(
-            self_write_fp_after(&ok_none, fp_old, false),
-            None,
-            "成功但读不到写后文件，不能拿写前指纹顶替"
+            recent_self_write(),
+            Some(std::fs::read(&path).unwrap()),
+            "写盘失败不覆盖上一次成功写出的内容"
         );
     }
 
