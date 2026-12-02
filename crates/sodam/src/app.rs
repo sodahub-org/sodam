@@ -807,15 +807,9 @@ impl ConfigPollRequest {
     /// 避免拿旧快照整份覆盖用户刚保存的新值（#185 审计）。
     pub(crate) fn poll(self) -> (sodam_core::config_watch::ReloadEvent, Settings) {
         let now = std::time::Instant::now();
-        let self_write_recent = sodam_core::config::recent_self_write();
+        let self_write = sodam_core::config::recent_self_write();
         let mut tracker = self.tracker.lock().unwrap_or_else(|err| err.into_inner());
-        let event = tracker.poll(
-            &self.path,
-            &self.current,
-            now,
-            self_write_recent,
-            self.cookie_fill,
-        );
+        let event = tracker.poll(&self.path, &self.current, now, self_write, self.cookie_fill);
         (event, self.current)
     }
 }

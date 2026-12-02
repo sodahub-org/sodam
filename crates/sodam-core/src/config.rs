@@ -6,17 +6,16 @@ use serde::{Deserialize, Serialize};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 pub(crate) static SETTINGS_WRITE_LOCK: Mutex<()> = Mutex::new(());
 
-/// 最近一次「应用自己写盘」的时刻。热重载轮询靠它区分外部改动与自己保存，
-/// 自己写的文件不当作外部改动提示或重载（见 #185）。
-static LAST_SELF_WRITE: Mutex<Option<Instant>> = Mutex::new(None);
-
-/// 应用自己保存后，这段窗口内的文件变化都按「自己写的」静默处理。
-/// 覆盖所有保存路径（登录那次同步写、写队列里的排队落盘、登出摘 Cookie）。
-const SELF_WRITE_WINDOW: Duration = Duration::from_millis(1500);
+/// 最近一次应用自己写出的配置内容（确切字节）。
+///
+/// 热重载轮询拿它和盘上内容逐字节比对：一样就是应用自己的写盘，认领、不提示、
+/// 不回滚；不一样就按外部改动处理。存内容而不是只存指纹，是因为 mtime 粒度粗的
+/// 盘上，外部写出等长内容可能和自写指纹撞车，只比指纹会把它误认成自己的写盘。
+static LAST_SELF_WRITE: Mutex<Option<Vec<u8>>> = Mutex::new(None);
 
 /// 登录设备身份的环境变量名：启动期补全、公共合并与单测共用一份名字。
 const ENV_LOGIN_DEVICE_ID: &str = "SODA_LOGIN_DEVICE_ID";
@@ -44,20 +43,30 @@ pub fn env_cookie_present() -> bool {
         .unwrap_or(false)
 }
 
-/// 记录一次应用自身写盘（保存成功后调用）。
-fn note_self_write() {
+/// 记下这次写出的配置字节。写盘失败时不要调它——保留上一次成功写出的内容做认领依据。
+fn note_self_write(bytes: Vec<u8>) {
     let mut slot = LAST_SELF_WRITE
         .lock()
         .unwrap_or_else(|err| err.into_inner());
-    *slot = Some(Instant::now());
+    *slot = Some(bytes);
 }
 
-/// 刚刚（窗口期内）是否发生过应用自身写盘。热重载轮询用来跳过自己的改动。
-pub fn recent_self_write() -> bool {
+/// 最近一次应用自己写出的配置字节；本次运行还没成功写过盘时返回 `None`。
+pub fn recent_self_write() -> Option<Vec<u8>> {
     let slot = LAST_SELF_WRITE
         .lock()
         .unwrap_or_else(|err| err.into_inner());
-    slot.is_some_and(|at| at.elapsed() < SELF_WRITE_WINDOW)
+    slot.clone()
+}
+
+/// 盘上出现外部内容时，若自写记录还停在 `expected` 这份就清掉，避免以后被误认领。
+pub(crate) fn retire_self_write(expected: &[u8]) {
+    let mut slot = LAST_SELF_WRITE
+        .lock()
+        .unwrap_or_else(|err| err.into_inner());
+    if slot.as_deref() == Some(expected) {
+        *slot = None;
+    }
 }
 
 /// 配置文件加载结果：启动与热重载共用，能区分「不存在」「正常」「存在但坏了」。
@@ -1435,13 +1444,15 @@ impl Settings {
         Some(std::time::Duration::from_millis(ms))
     }
 
-    /// 真正写主文件的那个函数：**不做任何归一化**，进来什么写什么。
+    /// 真正写主文件的函数：**不做任何归一化**，进来什么写什么。
     ///
     /// 收成私有只是把范围关在 `config` 模块里：别的模块想写配置，只能走
     /// [`Self::save_to`]、[`Self::save_queued_to`]、[`Self::save_signed_out_to`]、
     /// [`Self::apply_login_cookie_to`]、启动回存和 [`write_settings_backup`]，
     /// 这几条都先取 [`Self::persisted_snapshot`]。同模块内新写的函数仍然可以直接调它，
     /// 所以往这里传的必须是快照，不是内存里那份。
+    ///
+    /// 写成功后记下写出的内容，供热重载认领、不把它当外部改动。
     fn save_to_locked(&self, path: &Path) -> anyhow::Result<()> {
         let parent = path
             .parent()
@@ -1474,17 +1485,25 @@ impl Settings {
                 anyhow::bail!("配置文件无法读取（{err}），已取消本次保存");
             }
         }
+        let result = self.write_atomically(path, parent);
+        // 写失败就保留上一次成功写出的内容：轮询仍能认领盘上那份旧文件、不回滚内存。
+        if let Ok(bytes) = &result {
+            note_self_write(bytes.clone());
+        }
+        result.map(|_| ())
+    }
+
+    /// 把主文件与备份原子写到同目录，返回写出的确切字节。
+    fn write_atomically(&self, path: &Path, parent: &Path) -> anyhow::Result<Vec<u8>> {
         // 同目录原子替换，避免退出/并发保存留下半份 JSON（Windows 也支持替换旧文件）。
+        let bytes = serde_json::to_vec_pretty(self)?;
         let mut file = tempfile::NamedTempFile::new_in(parent)?;
-        file.write_all(&serde_json::to_vec_pretty(self)?)?;
+        file.write_all(&bytes)?;
         file.persist(path).map_err(|err| err.error)?;
-        // 备份同步刷新到最新一份可用配置：备份只在加载时写的话，运行期间的
-        // 保存（换 Cookie、改设置）之后主文件损坏，恢复会退回加载时的旧值（#185）。
-        // 已在写锁内，走 locked 变体，不重复加锁。
+        // 备份跟着刷新到最新一份可用配置，免得主文件以后损坏时恢复回加载时的旧值。
+        // 与主文件同一把写锁，走 locked 变体，不重复加锁。
         let _ = write_settings_backup_locked(path, self);
-        // 热重载轮询要靠这个区分「自己写的」和「外部改的」。
-        note_self_write();
-        Ok(())
+        Ok(bytes)
     }
 
     pub fn normalize_playback(&mut self) {
