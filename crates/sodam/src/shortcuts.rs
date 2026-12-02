@@ -228,15 +228,11 @@ pub fn apply(cx: &mut App, settings: &Settings) {
 ///
 /// Esc 是「让我出去」，Enter 走安全项——两个弹窗里都没有破坏性默认动作，
 /// 所以 Enter 和 Esc 一样只是把弹窗收掉，不会顺手把「退出应用」点下去。
-fn modal_binding_specs() -> [&'static str; 2] {
-    ["escape", "enter"]
-}
-
 fn modal_bindings() -> Vec<KeyBinding> {
-    modal_binding_specs()
-        .into_iter()
-        .map(|source| KeyBinding::new(source, DismissModal, Some(MODAL_CONTEXT)))
-        .collect()
+    vec![
+        KeyBinding::new("escape", DismissModal, Some(MODAL_CONTEXT)),
+        KeyBinding::new("enter", DismissModal, Some(MODAL_CONTEXT)),
+    ]
 }
 
 /// 按配置生成三个播放动作的绑定。
@@ -266,9 +262,11 @@ mod tests {
     #[test]
     fn modal_bindings_target_dismiss_in_modal_context() {
         let expected_context = gpui::KeyBindingContextPredicate::parse(MODAL_CONTEXT).unwrap();
-        assert_eq!(modal_binding_specs(), ["escape", "enter"]);
         let bindings = modal_bindings();
         assert_eq!(bindings.len(), 2);
+        // 直接盯真正生成的绑定：escape / enter 写反会在这里红。
+        assert_eq!(bindings[0].keystrokes()[0].key(), "escape");
+        assert_eq!(bindings[1].keystrokes()[0].key(), "enter");
         for binding in &bindings {
             assert_eq!(binding.keystrokes().len(), 1);
             assert!(
