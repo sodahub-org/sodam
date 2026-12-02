@@ -1294,7 +1294,8 @@ impl Root {
             return;
         }
         self.progress_drag.begin(std::time::Instant::now());
-        // 进度条滑块贴着已播段右端走，换算不扣半径（thumb=0）；这块属于 #379，本票不动。
+        // 进度条的滑块是贴着已播段右端走的 3px 小点，扣不扣半径都不影响手感，
+        // 所以传 0 沿用原来的换算。
         if let Some(fraction) = Self::track_fraction(&self.progress_track_bounds, x, 0.0) {
             self.progress_preview = Some(fraction);
         }
@@ -7693,8 +7694,13 @@ mod tests {
             origin: Point { x: px(x), y: px(y) },
             size: size(px(w), px(h)),
         };
-        // 音量条实际命中带是 96×32（#377），这里照实际尺寸来，别再用旧的 16。
-        let volume = Some(bounds(0.0, 0.0, 96.0, 32.0));
+        // 音量条宽度和命中带都取 widget 的常量 / 主题，别手抄 96×32，改布局时用例跟着走。
+        let volume = Some(bounds(
+            0.0,
+            0.0,
+            crate::ui::player_bar::VOLUME_TRACK_W,
+            crate::ui::theme::size::CONTROL_SM,
+        ));
         let progress = Some(bounds(200.0, 0.0, 300.0, 14.0));
         let on_volume = Point {
             x: px(50.0),
@@ -8200,9 +8206,15 @@ mod queue_switch_callback_tests {
         gpui::Point { x: px(x), y: px(y) }
     }
 
-    /// 两条滑条都按默认尺寸量好（音量 96×32 带命中带、进度 300×14），省得每条用例各抄两行。
+    /// 两条滑条都按默认尺寸量好（音量宽度/命中带取 widget 常量、进度 300×14），省得每条用例各抄两行。
     fn default_slider_tracks(root: &Root) {
-        slider_test_bounds(&root.volume_track_bounds, 0.0, 0.0, 96.0, 32.0);
+        slider_test_bounds(
+            &root.volume_track_bounds,
+            0.0,
+            0.0,
+            crate::ui::player_bar::VOLUME_TRACK_W,
+            crate::ui::theme::size::CONTROL_SM,
+        );
         slider_test_bounds(&root.progress_track_bounds, 200.0, 0.0, 300.0, 14.0);
     }
 
@@ -8275,17 +8287,20 @@ mod queue_switch_callback_tests {
         let root = open_root(cx);
         cx.update_entity(&root, |root, _cx| {
             default_slider_tracks(root);
-            // 轨道宽 96、滑块 11：滑块中心从 5.5 走到 90.5，行程 85。
-            // 特意用 0.25 这种偏轴音量：旧公式（忘了扣半个滑块）会把 26.75 算成 26.75/96≈0.279
-            // 而跳一下；新公式按在滑块中心 5.5 + 85 * 0.25 = 26.75 应原样回到 0.25。
+            // 轨道宽、滑块直径都取 widget 常量：滑块中心 = 直径/2 + (轨道宽 - 直径) * 音量。
+            let width = crate::ui::player_bar::VOLUME_TRACK_W;
+            let thumb = crate::ui::player_bar::VOLUME_THUMB;
+            let center = |v: f32| thumb / 2.0 + (width - thumb) * v;
+            // 特意用 0.25 这种偏轴音量：旧公式（忘了扣半个滑块）会把 center(0.25) 算偏到
+            // 约 0.279 而跳一下；新公式按在滑块中心应原样回到 0.25。
             root.settings.set_volume(0.25);
-            root.begin_volume_drag(26.75);
+            root.begin_volume_drag(center(0.25));
             assert!(
                 (root.settings.volume - 0.25).abs() < 1e-6,
                 "按在滑块中心，音量不该变"
             );
-            // 按到 60% 的滑块中心（5.5 + 85 * 0.6 = 56.5），音量应变成 0.6。
-            root.begin_volume_drag(56.5);
+            // 按到 60% 的滑块中心，音量应变成 0.6。
+            root.begin_volume_drag(center(0.6));
             assert!(
                 (root.settings.volume - 0.6).abs() < 1e-6,
                 "按在轨道某点，音量等于该点比例"
