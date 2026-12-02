@@ -7699,7 +7699,7 @@ mod tests {
             0.0,
             0.0,
             crate::ui::player_bar::VOLUME_TRACK_W,
-            crate::ui::theme::size::CONTROL_SM,
+            crate::ui::player_bar::VOLUME_HIT_H,
         ));
         let progress = Some(bounds(200.0, 0.0, 300.0, 14.0));
         let on_volume = Point {
@@ -8213,7 +8213,7 @@ mod queue_switch_callback_tests {
             0.0,
             0.0,
             crate::ui::player_bar::VOLUME_TRACK_W,
-            crate::ui::theme::size::CONTROL_SM,
+            crate::ui::player_bar::VOLUME_HIT_H,
         );
         slider_test_bounds(&root.progress_track_bounds, 200.0, 0.0, 300.0, 14.0);
     }
@@ -8287,10 +8287,9 @@ mod queue_switch_callback_tests {
         let root = open_root(cx);
         cx.update_entity(&root, |root, _cx| {
             default_slider_tracks(root);
-            // 轨道宽、滑块直径都取 widget 常量：滑块中心 = 直径/2 + (轨道宽 - 直径) * 音量。
-            let width = crate::ui::player_bar::VOLUME_TRACK_W;
+            // 直接用 widget 画滑块的那套几何算中心，别在用例里另抄一份公式。
             let thumb = crate::ui::player_bar::VOLUME_THUMB;
-            let center = |v: f32| thumb / 2.0 + (width - thumb) * v;
+            let center = |v: f32| crate::ui::player_bar::volume_thumb_left(v) + thumb / 2.0;
             // 特意用 0.25 这种偏轴音量：旧公式（忘了扣半个滑块）会把 center(0.25) 算偏到
             // 约 0.279 而跳一下；新公式按在滑块中心应原样回到 0.25。
             root.settings.set_volume(0.25);
