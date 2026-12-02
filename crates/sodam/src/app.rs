@@ -2059,6 +2059,8 @@ impl Root {
             return;
         };
         self.modal_focus_pending = false;
+        // 弹窗关了就丢掉那次「待聚焦搜索框」，别让半分钟前的 Ctrl+F 在关窗后突然抢焦点。
+        self.search_focus_pending = false;
         // 记住的是用户点的那个；降级只对这一次关窗生效，别拿瞬时状态改掉偏好。
         if prompt.remember {
             self.settings.close_action = action.key().to_string();
@@ -2092,6 +2094,7 @@ impl Root {
     pub(crate) fn cancel_close_prompt(&mut self, cx: &mut Context<Self>) {
         if self.close_prompt.take().is_some() {
             self.modal_focus_pending = false;
+            self.search_focus_pending = false;
             cx.notify();
         }
     }
@@ -2105,6 +2108,7 @@ impl Root {
         if self.login_modal_open {
             self.login_modal_open = false;
             self.modal_focus_pending = false;
+            self.search_focus_pending = false;
             self.login_epoch = self.login_epoch.wrapping_add(1);
             cx.notify();
         }
@@ -2345,11 +2349,10 @@ impl Render for Root {
         // 关掉后把焦点还回根元素，别停在已经不在树里的句柄上，否则带谓词的快捷键会整片失效。
         let modal_open = self.close_prompt.is_some() || self.login_modal_visible();
         if modal_open {
-            // 打开时收一次焦点，收完立即清标记，不会变成「每帧都抢」的常驻条件；窗口若没有任何
-            // 焦点元素（比如从托盘恢复的新窗口），也补收一次——`focus` 一旦落上，下一帧就不再满足。
-            if std::mem::take(&mut self.modal_focus_pending) {
-                window.focus(&self.modal_focus, cx);
-            } else if window.focused(cx).is_none() {
+            // 打开时收一次焦点；窗口若没有任何焦点元素（比如从托盘恢复的新窗口）也补收一次。
+            // 合成一个条件是因为 clippy 不允许两个相同的 if 分支；`focus` 落上后 `focused` 就不再是
+            // None，无焦点兜底自然只触发一次，不会变成每帧抢。
+            if std::mem::take(&mut self.modal_focus_pending) || window.focused(cx).is_none() {
                 window.focus(&self.modal_focus, cx);
             }
         } else if window.focused(cx).is_none() || self.modal_focus.is_focused(window) {

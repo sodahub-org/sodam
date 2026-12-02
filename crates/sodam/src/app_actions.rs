@@ -8205,7 +8205,6 @@ mod queue_switch_callback_tests {
             assert!(!root.modal_focus_pending, "取消关窗询问后要复位");
 
             // 重开登录：弹窗刚打开，要重新置位。
-            root.modal_focus_pending = false;
             root.restart_login(cx);
             assert!(root.modal_focus_pending, "重开登录后要置位");
 
