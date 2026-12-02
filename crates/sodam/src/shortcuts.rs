@@ -281,7 +281,7 @@ fn volume_key_is_bindable(settings: &Settings, slot: Slot) -> bool {
 pub fn reset_shortcut(settings: &mut Settings, slot: Slot) -> Result<(), ShortcutConflict> {
     // 默认键 = 配置清空后的生效值；先算成 owned 串再查，免得借用临时 Settings。
     let default = keystroke_of(&Settings::default(), slot).to_string();
-    match shortcut_conflict(settings, slot, default) {
+    match shortcut_conflict(settings, slot, &default) {
         Some(conflict) => Err(conflict),
         None => {
             set_keystroke(settings, slot, String::new());
