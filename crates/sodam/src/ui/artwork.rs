@@ -46,7 +46,7 @@ fn cover_placeholder(size: f32, radius: f32) -> AnyElement {
 }
 
 /// 大尺寸封面加载态：背景占位 + 旋转圆圈。
-pub fn loading_placeholder(size: f32, radius: f32) -> AnyElement {
+pub(crate) fn loading_placeholder(size: f32, radius: f32) -> AnyElement {
     div()
         .relative()
         .w(px(size))
@@ -64,6 +64,27 @@ pub fn loading_placeholder(size: f32, radius: f32) -> AnyElement {
                 .rounded(px(radius))
                 .bg(theme::surface_hover()),
         )
+        .child(crate::ui::spinner::spinner(
+            (size * 0.28).max(theme::ICON_LG),
+            theme::text(),
+        ))
+        .into_any_element()
+}
+
+/// 原图下载中：在已有缩略图上叠一层半透明遮罩 + 转圈，缩略图透出来（#385）。
+pub fn cover_scrim(size: f32, radius: f32) -> AnyElement {
+    let mut bg = theme::surface();
+    bg.a = 0.45;
+    div()
+        .relative()
+        .w(px(size))
+        .h(px(size))
+        .flex_none()
+        .rounded(px(radius))
+        .bg(bg)
+        .flex()
+        .items_center()
+        .justify_center()
         .child(crate::ui::spinner::spinner(
             (size * 0.28).max(theme::ICON_LG),
             theme::text(),

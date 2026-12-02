@@ -711,22 +711,20 @@ pub(crate) fn lyrics_view(root: &Root, window: &Window, cx: &mut Context<Root>) 
                                             cover_size,
                                             theme::radius::CARD,
                                         ))
-                                        // 原图还在下载/排队：叠一层转圈，
-                                        // 缩略图在底下、转圈在上面（#385）。
+                                        // 原图还在下载/排队且有缩略图：叠一层
+                                        // 半透明遮罩+转圈，缩略图透出来（#385）。
+                                        // 没缩略图时 cover_loading(None) 已经画过
+                                        // 转圈占位，不用再叠。
                                         .when(
-                                            original_cover_pending && !cover_loading_gate,
+                                            original_cover_pending
+                                                && !cover_loading_gate
+                                                && cover_path.is_some(),
                                             |this| {
                                                 this.child(
-                                                    div()
-                                                        .absolute()
-                                                        .left_0()
-                                                        .top_0()
-                                                        .w(px(cover_size))
-                                                        .h(px(cover_size))
-                                                        .child(crate::ui::artwork::loading_placeholder(
-                                                            cover_size,
-                                                            theme::radius::CARD,
-                                                        )),
+                                                    crate::ui::artwork::cover_scrim(
+                                                        cover_size,
+                                                        theme::radius::CARD,
+                                                    ),
                                                 )
                                             },
                                         )
