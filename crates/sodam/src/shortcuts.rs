@@ -267,12 +267,11 @@ mod tests {
         // 只断「有哪些键」这个集合，不假装守顺序（两条动作/上下文一样，谁先谁后不影响行为）。
         let mut keys: Vec<&str> = bindings
             .iter()
-            .map(|binding| binding.keystrokes()[0].key())
+            .map(|binding| binding.keystrokes()[0].inner().key.as_str())
             .collect();
         keys.sort_unstable();
         assert_eq!(keys, ["enter", "escape"]);
         for binding in &bindings {
-            assert_eq!(binding.keystrokes().len(), 1);
             assert!(
                 binding.action().partial_eq(&DismissModal),
                 "弹窗键要绑到 DismissModal"

@@ -7323,6 +7323,17 @@ mod view_takeover_tests {
         assert!(checked >= 8, "start_login 的回写点不该少于 8 处");
     }
 
+    /// 关窗询问收尾（resolve_close_prompt）要复位「待收焦点」。这条路径要 `&mut Window`，
+    /// 运行时用例拿不到窗口，用源码守卫锁住那一行（review-fish 第五轮）。
+    #[test]
+    fn resolve_close_prompt_resets_modal_focus_pending() {
+        let body = body_of(include_str!("app.rs"), "fn resolve_close_prompt");
+        assert!(
+            body.contains("self.modal_focus_pending = false;"),
+            "关窗询问收尾要复位待收焦点标记"
+        );
+    }
+
     /// 换码额度是 3 张：前 3 次拿得走，第 4 次起返回 `None`。
     ///
     /// 上限写死 3：改常数这条会红。
@@ -8196,6 +8207,11 @@ mod queue_switch_callback_tests {
             root.modal_focus_pending = false;
             root.restart_login(cx);
             assert!(root.modal_focus_pending, "重开登录后要置位");
+
+            // 收尾：关掉登录弹窗，顺便把刚才起的轮询停掉，并确认标记复位。
+            root.login_modal_open = true;
+            root.close_login_modal(cx);
+            assert!(!root.modal_focus_pending, "关闭登录弹窗后要复位");
         });
     }
 

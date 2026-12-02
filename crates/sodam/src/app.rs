@@ -2345,8 +2345,15 @@ impl Render for Root {
         // 关掉后把焦点还回根元素，别停在已经不在树里的句柄上，否则带谓词的快捷键会整片失效。
         let modal_open = self.close_prompt.is_some() || self.login_modal_visible();
         if modal_open {
-            if std::mem::take(&mut self.modal_focus_pending) || window.focused(cx).is_none() {
+            // 待收焦点只在真正落到弹窗上之后才清：窗口没激活 / 句柄还没进树时先留着，下一帧再试。
+            // 另外「当前窗口没有任何焦点元素」（比如从托盘恢复的新窗口）也要补收一次。
+            let needs_modal_focus = (self.modal_focus_pending
+                && !self.modal_focus.is_focused(window))
+                || window.focused(cx).is_none();
+            if needs_modal_focus {
                 window.focus(&self.modal_focus, cx);
+            } else {
+                self.modal_focus_pending = false;
             }
         } else if window.focused(cx).is_none() || self.modal_focus.is_focused(window) {
             // 没有元素聚焦时把焦点收回根元素；刚关掉弹窗时也一样收回来。
