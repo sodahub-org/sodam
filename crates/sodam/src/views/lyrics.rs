@@ -713,8 +713,6 @@ pub(crate) fn lyrics_view(root: &Root, window: &Window, cx: &mut Context<Root>) 
                                             cover_size,
                                             theme::radius::CARD,
                                         ))
-                                        // 原图还在下载/排队且有缩略图：叠一层
-                                        // 半透明遮罩+转圈，缩略图透出来。
                                         // 没缩略图时 cover_loading(None) 已经画过
                                         // 转圈占位，不用再叠。
                                         .when(
