@@ -82,16 +82,23 @@ scripts/run.sh     # 启动 GUI（带 MemoryMax 护栏）
 
 1. 改版本号：`Cargo.toml` 的 `[workspace.package] version`（`Cargo.lock` 同步）、
    `packaging/arch/PKGBUILD`、README 里的版本示例。
-2. 发版工作流以 `workflow_dispatch` 先构建产物；从 `SHA256SUMS` 取 macOS zip
-   的 sha256，更新 `packaging/homebrew/sodam.rb` 后提交。
-3. 在包含正式 cask 校验和的提交上打**附注 tag**，tag message 就是发布说明：
+2. 先把发布说明写进 `changelog.txt`，直接打**附注 tag**（tag message 就是发布说明），
+   随 `main` 一起推：
    ```bash
    git tag -a v0.3.2 -F changelog.txt
    git push origin main && git push origin v0.3.2
    ```
-4. tag 触发的 CI 构建四平台产物、创建 GitHub Release，并自动重建 pacman 源与官网。
+3. tag 触发的 CI 构建四平台产物、创建 GitHub Release，并自动重建 pacman 源与官网。
+   ⚠️ macOS zip 不是确定性构建（打包时间戳、ad-hoc 签名等会让两次构建字节不同），
+   **cask 的 sha256 一律以 Release 里 `SHA256SUMS` 的值为准**，不要用本地或预构建的值。
+4. Release 建好后，从 Release 的 `SHA256SUMS` 取 macOS zip 的真实 sha256，更新
+   `packaging/homebrew/sodam.rb`（`version` + `sha256`）后提交推送 `main`。
 5. 用 `packaging/homebrew/sync-tap.sh` 把同一 cask 同步到
-   [homebrew-tap](https://github.com/sodahub-org/homebrew-tap)。
+   [homebrew-tap](https://github.com/sodahub-org/homebrew-tap)（它会从 Release 的
+   `SHA256SUMS` 再核对一遍 sha）。
+
+   > 想提前确认能编过时，可以单独跑一次 `workflow_dispatch`，但它只是预构建验证，
+   > 产物 sha 不能写进 cask（和正式 tag 构建不是同一份字节）。
 
 ## 行为准则
 
