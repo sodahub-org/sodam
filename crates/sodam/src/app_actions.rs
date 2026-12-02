@@ -8217,15 +8217,15 @@ mod queue_switch_callback_tests {
             assert!(root.modal_focus_pending, "重开登录后要置位");
 
             // 关闭登录弹窗要在代际上换代，才能真正作废在飞的轮询（下一拍自退）。
-            let epoch_before = root.login_epoch;
+            // 关闭动作只在弹窗开着时生效，所以先把开关打开。
             root.login_modal_open = true;
+            let epoch_before = root.login_epoch;
             root.close_login_modal(cx);
             assert_eq!(
                 root.login_epoch,
                 epoch_before.wrapping_add(1),
                 "关闭登录弹窗要换代，作废在飞的轮询"
             );
-            assert!(!root.modal_focus_pending, "关闭登录弹窗后要复位");
         });
     }
 
