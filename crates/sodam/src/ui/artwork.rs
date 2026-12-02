@@ -76,7 +76,9 @@ pub fn cover_scrim(size: f32, radius: f32) -> AnyElement {
     let mut bg = theme::surface();
     bg.a = 0.45;
     div()
-        .relative()
+        .absolute()
+        .left_0()
+        .top_0()
         .w(px(size))
         .h(px(size))
         .flex_none()
