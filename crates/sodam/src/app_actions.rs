@@ -8204,23 +8204,18 @@ mod queue_switch_callback_tests {
             root.cancel_close_prompt(cx);
             assert!(!root.modal_focus_pending, "取消关窗询问后要复位");
 
-            // 关闭登录弹窗：复位。
-            root.login_modal_open = true;
-            root.modal_focus_pending = true;
-            root.close_login_modal(cx);
-            assert!(!root.login_modal_open, "关闭后登录弹窗要收起");
-            assert!(!root.modal_focus_pending, "关闭登录弹窗后要复位");
-
             // 重开登录：弹窗刚打开，要重新置位。
             root.modal_focus_pending = false;
             root.restart_login(cx);
             assert!(root.modal_focus_pending, "重开登录后要置位");
 
-            // 关闭登录弹窗要在代际上换代，才能真正作废在飞的轮询（下一拍自退）。
-            // 关闭动作只在弹窗开着时生效，所以先把开关打开。
+            // 关闭登录弹窗：一次断三样——弹窗收起、标记复位、代际 +1（在飞的轮询下一拍自退）。
+            // close_login_modal 只在弹窗开着时才生效，所以先把开关打开。
             root.login_modal_open = true;
             let epoch_before = root.login_epoch;
             root.close_login_modal(cx);
+            assert!(!root.login_modal_open, "关闭后登录弹窗要收起");
+            assert!(!root.modal_focus_pending, "关闭登录弹窗后要复位");
             assert_eq!(
                 root.login_epoch,
                 epoch_before.wrapping_add(1),

@@ -2358,7 +2358,9 @@ impl Render for Root {
         }
         // Ctrl+F 的焦点不在动作里落：从别的页过来时搜索框要到这一帧的渲染才进 dispatch
         // tree，早一帧 focus 拿不到 `input` 上下文。这里与上面收回根焦点是同一处时机。
-        if self.search_focus_pending {
+        // 弹窗开着时先不抢搜索框焦点：Ctrl+F 设了「待聚焦搜索框」，但关窗询问/登录弹窗可能
+        // 刚弹出来，这里再抢会把焦点从弹窗夺走，Esc/Enter 就收不到。等弹窗关掉、下一帧再落。
+        if self.search_focus_pending && !modal_open {
             self.search_focus_pending = false;
             window.focus(&self.search_focus, cx);
         }
