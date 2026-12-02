@@ -505,7 +505,7 @@ pub(crate) fn lyrics_view(root: &Root, window: &Window, cx: &mut Context<Root>) 
 
     let original_cover_path = root.cover_store.original_path(&track.cover);
     // 重试按钮只看原图是否已失败，不看「没就绪」：原图还在下载/排队时
-    // 封面里转圈就行，不该挂按钮（#385）。
+    // 封面里转圈就行，不该挂按钮。
     let original_cover_failed = root.cover_store.original_failed(&track.cover);
     // 原图还在下载/排队时叠一层转圈，告诉用户原图在取。
     let original_cover_pending = root.cover_store.original_pending(&track.cover);
@@ -714,7 +714,7 @@ pub(crate) fn lyrics_view(root: &Root, window: &Window, cx: &mut Context<Root>) 
                                             theme::radius::CARD,
                                         ))
                                         // 原图还在下载/排队且有缩略图：叠一层
-                                        // 半透明遮罩+转圈，缩略图透出来（#385）。
+                                        // 半透明遮罩+转圈，缩略图透出来。
                                         // 没缩略图时 cover_loading(None) 已经画过
                                         // 转圈占位，不用再叠。
                                         .when(

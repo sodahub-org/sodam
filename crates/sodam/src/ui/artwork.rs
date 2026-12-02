@@ -71,8 +71,8 @@ pub(crate) fn loading_placeholder(size: f32, radius: f32) -> AnyElement {
         .into_any_element()
 }
 
-/// 原图下载中：在已有缩略图上叠一层半透明遮罩 + 转圈，缩略图透出来（#385）。
-pub fn cover_scrim(size: f32, radius: f32) -> AnyElement {
+/// 原图下载中：在已有缩略图上叠一层半透明遮罩 + 转圈，缩略图透出来。
+pub(crate) fn cover_scrim(size: f32, radius: f32) -> AnyElement {
     let mut bg = theme::surface();
     bg.a = 0.45;
     div()
@@ -81,7 +81,6 @@ pub fn cover_scrim(size: f32, radius: f32) -> AnyElement {
         .top_0()
         .w(px(size))
         .h(px(size))
-        .flex_none()
         .rounded(px(radius))
         .bg(bg)
         .flex()
