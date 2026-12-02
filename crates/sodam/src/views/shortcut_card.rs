@@ -113,6 +113,31 @@ fn slot_label(root: &Root, slot: Slot) -> &'static str {
     }
 }
 
+/// 冲突提示文案：录制新键与恢复默认两条路径共用。
+fn conflict_message(root: &Root, conflict: shortcuts::ShortcutConflict) -> String {
+    match conflict {
+        shortcuts::ShortcutConflict::Playback(other) => {
+            let label = slot_label(root, other);
+            if root.language.is_zh() {
+                root.localized("该组合键已被「{}」占用", &[label.to_string()])
+            } else {
+                format!("Shortcut already used by \"{label}\"")
+            }
+        }
+        shortcuts::ShortcutConflict::MacosMenu => {
+            root.localized("该组合键由 macOS 菜单保留，不能绑定", &[])
+        }
+        shortcuts::ShortcutConflict::Fixed(feature) => {
+            let label = root.tr(feature).to_string();
+            if root.language.is_zh() {
+                root.localized("该组合键已用于「{}」，不能绑定", &[label])
+            } else {
+                format!("Shortcut is already used by \"{label}\"")
+            }
+        }
+    }
+}
+
 /// 一行：动作名 + 当前按键 + 操作按钮。
 fn shortcut_row(root: &Root, slot: Slot, cx: &mut Context<Root>) -> AnyElement {
     let capturing = root.shortcut_capture == Some(slot);
@@ -133,8 +158,8 @@ fn shortcut_row(root: &Root, slot: Slot, cx: &mut Context<Root>) -> AnyElement {
         _ => None,
     };
 
-    // 三行必须各有各的 id：gpui 的 `Div::id` 直接把传入值当 ElementId，不混父路径也不报错，
-    // 共用字面量的话只有第一行拿到可交互节点，后两行的 on_click 永远不触发（见 #35）。
+    // 五行必须各有各的 id：gpui 的 `Div::id` 直接把传入值当 ElementId，不混父路径也不报错，
+    // 共用字面量的话只有第一行拿到可交互节点，后四行的 on_click 永远不触发（见 #35）。
     let slot_key = match slot {
         Slot::Toggle => "toggle",
         Slot::Previous => "previous",
@@ -238,6 +263,25 @@ fn shortcut_row(root: &Root, slot: Slot, cx: &mut Context<Root>) -> AnyElement {
                         )
                         .on_click(cx.listener(
                             move |root, _event: &ClickEvent, _window, cx| {
+                                // 恢复默认也可能撞车：先前把别的动作绑到了这个默认键上
+                                // （比如音量加挪走后「下一首」占了 ctrl-up，再恢复默认就重叠）。
+                                // 先查再写，撞了就拒绝并提示。
+                                if let Some(conflict) = shortcuts::shortcut_conflict(
+                                    &root.settings,
+                                    slot,
+                                    shortcuts::default_of(slot),
+                                ) {
+                                    let message = conflict_message(root, conflict);
+                                    root.set_status_text(message.clone());
+                                    root.push_message_once(
+                                        crate::ui::message::MessageKind::Warning,
+                                        message,
+                                        Some(crate::ui::message::DEFAULT_DURATION),
+                                        "shortcut-conflict",
+                                    );
+                                    cx.notify();
+                                    return;
+                                }
                                 shortcuts::set_keystroke(&mut root.settings, slot, String::new());
                                 root.shortcuts_dirty.store(true, Ordering::Release);
                                 root.save_settings();
@@ -259,16 +303,11 @@ fn shortcut_row(root: &Root, slot: Slot, cx: &mut Context<Root>) -> AnyElement {
 /// 设置页 → 快捷键板块。
 pub(crate) fn section(root: &Root, cx: &mut Context<Root>) -> AnyElement {
     let capturing = root.shortcut_capture.is_some();
-    let rows: Vec<AnyElement> = [
-        Slot::Toggle,
-        Slot::Previous,
-        Slot::Next,
-        Slot::VolumeUp,
-        Slot::VolumeDown,
-    ]
-    .into_iter()
-    .map(|slot| shortcut_row(root, slot, cx))
-    .collect();
+    // 行序跟 Slot::ALL 走，加动作只改那一处。
+    let rows: Vec<AnyElement> = Slot::ALL
+        .into_iter()
+        .map(|slot| shortcut_row(root, slot, cx))
+        .collect();
 
     div()
         .flex()
@@ -329,27 +368,7 @@ pub(crate) fn section(root: &Root, cx: &mut Context<Root>) -> AnyElement {
                     if let Some(conflict) =
                         shortcuts::shortcut_conflict(&root.settings, slot, &stored)
                     {
-                        let message = match conflict {
-                            shortcuts::ShortcutConflict::Playback(other) => {
-                                let label = slot_label(root, other);
-                                if root.language.is_zh() {
-                                    root.localized("该组合键已被「{}」占用", &[label.to_string()])
-                                } else {
-                                    format!("Shortcut already used by \"{label}\"")
-                                }
-                            }
-                            shortcuts::ShortcutConflict::MacosMenu => {
-                                root.localized("该组合键由 macOS 菜单保留，不能绑定", &[])
-                            }
-                            shortcuts::ShortcutConflict::Fixed(feature) => {
-                                let label = root.tr(feature).to_string();
-                                if root.language.is_zh() {
-                                    root.localized("该组合键已用于「{}」，不能绑定", &[label])
-                                } else {
-                                    format!("Shortcut is already used by \"{label}\"")
-                                }
-                            }
-                        };
+                        let message = conflict_message(root, conflict);
                         root.set_status_text(message.clone());
                         root.push_message_once(
                             crate::ui::message::MessageKind::Warning,

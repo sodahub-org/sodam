@@ -22,6 +22,11 @@ actions!(
     [TogglePlayback, SongPrevious, SongNext, VolumeUp, VolumeDown]
 );
 
+/// 音量快捷键每按一次的步长（0.05 = 5%），夹在 0~1 两端不环绕。
+///
+/// 只约束键盘路径；拖滑条走的是连续比例，没有步长。调完都走 `set_volume`。
+const VOLUME_STEP: f32 = 0.05;
+
 /// 文本输入元素挂的 key context。
 pub const INPUT_CONTEXT: &str = "input";
 /// 设置页录制新快捷键时挂在卡片上的 key context。
@@ -56,7 +61,8 @@ pub enum Slot {
 }
 
 impl Slot {
-    const ALL: [Self; 5] = [
+    /// 五个槽位的固定顺序：设置页行序、冲突遍历都跟它走。
+    pub(crate) const ALL: [Self; 5] = [
         Self::Toggle,
         Self::Previous,
         Self::Next,
@@ -212,17 +218,13 @@ pub fn install(cx: &mut App, settings: &Settings, root: Entity<Root>) {
     cx.on_action({
         let root = root.clone();
         move |_: &VolumeUp, cx: &mut App| {
-            root.update(cx, |root, cx| {
-                root.adjust_volume(sodam_core::config::VOLUME_STEP, cx)
-            });
+            root.update(cx, |root, cx| root.adjust_volume(VOLUME_STEP, cx))
         }
     });
     cx.on_action({
         let root = root.clone();
         move |_: &VolumeDown, cx: &mut App| {
-            root.update(cx, |root, cx| {
-                root.adjust_volume(-sodam_core::config::VOLUME_STEP, cx)
-            });
+            root.update(cx, |root, cx| root.adjust_volume(-VOLUME_STEP, cx))
         }
     });
 
@@ -247,14 +249,44 @@ pub fn apply(cx: &mut App, settings: &Settings) {
 ///
 /// 坏值只丢它自己那一条，另外几条照常生效：`KeyBinding::new` 解析失败会 panic，
 /// 而这个字符串来自用户可以手改的 `config.json`（设置页还给了「打开配置文件」入口）。
+///
+/// 音量两条注册前过 [`volume_key_is_bindable`]：升级前自绑过「上一首 / 下一首」的用户
+/// 可能已把 `ctrl-up` / `ctrl-down` 用掉了（音量字段是老配置里没有的），不查的话同一
+/// 键位会有两条绑定、其中一个动作失灵。撞车时让路的是音量键——播放键是用户既有配置，
+/// 保留它；设置页里那行按「重绑」换个键即可恢复。
 fn bindings(settings: &Settings) -> Vec<KeyBinding> {
     let mut bindings = Vec::with_capacity(5);
     push_binding(&mut bindings, settings.shortcut_toggle(), TogglePlayback);
     push_binding(&mut bindings, settings.shortcut_previous(), SongPrevious);
     push_binding(&mut bindings, settings.shortcut_next(), SongNext);
-    push_binding(&mut bindings, settings.shortcut_volume_up(), VolumeUp);
-    push_binding(&mut bindings, settings.shortcut_volume_down(), VolumeDown);
+    if volume_key_is_bindable(settings, Slot::VolumeUp) {
+        push_binding(&mut bindings, settings.shortcut_volume_up(), VolumeUp);
+    }
+    if volume_key_is_bindable(settings, Slot::VolumeDown) {
+        push_binding(&mut bindings, settings.shortcut_volume_down(), VolumeDown);
+    }
     bindings
+}
+
+/// 音量槽位的键现在能不能注册：坏值、撞上播放键或固定功能都不行（见 [`bindings`]）。
+fn volume_key_is_bindable(settings: &Settings, slot: Slot) -> bool {
+    let source = match slot {
+        Slot::VolumeUp => settings.shortcut_volume_up(),
+        Slot::VolumeDown => settings.shortcut_volume_down(),
+        _ => return false,
+    };
+    is_bindable_source(source) && shortcut_conflict(settings, slot, source).is_none()
+}
+
+/// 某个动作的内置默认键（「恢复默认」按钮拿它做冲突检查）。
+pub fn default_of(slot: Slot) -> &'static str {
+    match slot {
+        Slot::Toggle => sodam_core::config::DEFAULT_SHORTCUT_TOGGLE,
+        Slot::Previous => sodam_core::config::DEFAULT_SHORTCUT_PREVIOUS,
+        Slot::Next => sodam_core::config::DEFAULT_SHORTCUT_NEXT,
+        Slot::VolumeUp => sodam_core::config::DEFAULT_SHORTCUT_VOLUME_UP,
+        Slot::VolumeDown => sodam_core::config::DEFAULT_SHORTCUT_VOLUME_DOWN,
+    }
 }
 
 fn push_binding<A: Action>(bindings: &mut Vec<KeyBinding>, source: &str, action: A) {
@@ -399,12 +431,8 @@ mod tests {
     #[test]
     fn volume_slots_reject_playback_shortcuts_and_vice_versa() {
         let settings = Settings::default();
-        // 默认音量加 = ctrl-up / cmd-up；把它绑到上一首槽位上应当报冲突。
-        let volume_up_default = if cfg!(target_os = "macos") {
-            "cmd-up"
-        } else {
-            "ctrl-up"
-        };
+        // 生效值直接从 Settings 拿，不抄平台分支——改默认键时测试跟着走。
+        let volume_up_default = settings.shortcut_volume_up();
         assert_eq!(
             shortcut_conflict(&settings, Slot::Previous, volume_up_default),
             Some(ShortcutConflict::Playback(Slot::VolumeUp))
@@ -414,17 +442,45 @@ mod tests {
             Some(ShortcutConflict::Playback(Slot::Toggle))
         );
         // 音量加与音量减之间同样互斥。
-        let volume_down_default = if cfg!(target_os = "macos") {
-            "cmd-down"
-        } else {
-            "ctrl-down"
-        };
+        let volume_down_default = settings.shortcut_volume_down();
         assert_eq!(
             shortcut_conflict(&settings, Slot::VolumeUp, volume_down_default),
             Some(ShortcutConflict::Playback(Slot::VolumeDown))
         );
         // 没人占用的键照常可绑。
         assert_eq!(shortcut_conflict(&settings, Slot::VolumeUp, "alt-k"), None);
+        assert!(volume_key_is_bindable(&settings, Slot::VolumeUp));
+        assert!(volume_key_is_bindable(&settings, Slot::VolumeDown));
+        // 坏值（符号形式）不算可注册。
+        let bad = Settings {
+            shortcut_volume_up: "⌘↑".into(),
+            ..Default::default()
+        };
+        assert!(!volume_key_is_bindable(&bad, Slot::VolumeUp));
+        assert!(volume_key_is_bindable(&bad, Slot::VolumeDown));
+        // 升级场景：老配置把上一首自绑成 ctrl-up，音量默认也是 ctrl-up——音量加让路。
+        let upgraded = Settings {
+            shortcut_previous: "ctrl-up".into(),
+            ..Default::default()
+        };
+        assert!(
+            !volume_key_is_bindable(&upgraded, Slot::VolumeUp),
+            "ctrl-up 已被上一首占用，音量加不注册"
+        );
+        assert!(volume_key_is_bindable(&upgraded, Slot::VolumeDown));
+        // 「恢复默认」要查冲突的那个键就是内置默认（分平台）。
+        assert_eq!(
+            default_of(Slot::Toggle),
+            sodam_core::config::DEFAULT_SHORTCUT_TOGGLE
+        );
+        assert_eq!(
+            default_of(Slot::VolumeUp),
+            sodam_core::config::DEFAULT_SHORTCUT_VOLUME_UP
+        );
+        assert_eq!(
+            default_of(Slot::VolumeDown),
+            sodam_core::config::DEFAULT_SHORTCUT_VOLUME_DOWN
+        );
     }
 
     #[cfg(target_os = "macos")]

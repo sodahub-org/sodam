@@ -329,9 +329,7 @@ fn qr_device(device_id: &str, install_id: &str) -> libresoda::soda::qr_login::Qr
 /// 播放操作绑在 `!input` 上下文上，所以在文本框里 `⌘←` 仍是「行首」，不受影响。
 ///
 /// 音量加/减与上一首/下一首成套：上/下箭头对左/右箭头，三个平台都用主修饰键
-/// （macOS `⌘↑`/`⌘↓`、其他平台 `Ctrl+↑`/`Ctrl+↓`）。这三个键在三个平台都没被占用：
-/// macOS 菜单只留 `⌘Q`/`⌘M`/`⌘W`，`⌘↑`/`⌘↓` 没人用；Windows/Linux 的 `Ctrl+↑`/`Ctrl+↓`
-/// 也没有系统默认绑定。
+/// （macOS `⌘↑`/`⌘↓`、其他平台 `Ctrl+↑`/`Ctrl+↓`）。具体默认值见下面的常量。
 pub const DEFAULT_SHORTCUT_TOGGLE: &str = "space";
 #[cfg(target_os = "macos")]
 pub const DEFAULT_SHORTCUT_PREVIOUS: &str = "cmd-left";
@@ -349,13 +347,6 @@ pub const DEFAULT_SHORTCUT_VOLUME_UP: &str = "ctrl-up";
 pub const DEFAULT_SHORTCUT_VOLUME_DOWN: &str = "cmd-down";
 #[cfg(not(target_os = "macos"))]
 pub const DEFAULT_SHORTCUT_VOLUME_DOWN: &str = "ctrl-down";
-
-/// 音量快捷键每按一次的步长（0.05 = 5%）。
-///
-/// 键盘路径（快捷键）与鼠标路径（拖滑条）共用这一个数：拖滑条是连续的，
-/// 步长只约束键盘；调完都走 `set_volume`，音量值、引擎输出与界面滑条三者
-/// 永远同源。夹在 0~1 两端，调到头就停，不环绕。
-pub const VOLUME_STEP: f32 = 0.05;
 
 /// 配置为空（或只有空白）时回退到内置默认值。
 fn effective_shortcut<'a>(value: &'a str, default: &'a str) -> &'a str {

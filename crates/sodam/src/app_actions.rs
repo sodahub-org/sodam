@@ -1248,15 +1248,10 @@ impl Root {
         }
     }
 
-    /// 键盘快捷键调音量：按一次 ±`VOLUME_STEP`（5%），夹在 0~1 两端不环绕。
+    /// 键盘快捷键调音量：按一次 ±步长（5%），夹在 0~1 两端不环绕。
     ///
-    /// 必须走 [`Self::set_volume`]：引擎输出、配置里的音量值（重启保持）、
-    /// 静音前音量记忆三件事都在那一条路径里做，单独喂引擎或直接赋
-    /// `settings.volume` 会让「声音变了但界面音量条不动」或静音记忆错乱。
-    ///
-    /// 与鼠标路径的差别只在改完补一次重绘：`set_volume` 不触发重绘，
-    /// 而暂停状态下心跳的重绘挂在「正在播放/加载中」条件上，等不到兜底（#384）。
-    /// 按住不放连续变化由系统按键重复驱动，不写自己的连发定时器。
+    /// 走 `set_volume`（引擎输出、配置落盘、静音前音量记忆都在那条路径里）；
+    /// 补一次 notify 是因为暂停时心跳不重绘。
     pub fn adjust_volume(&mut self, delta: f32, cx: &mut Context<Self>) {
         let target = (self.settings.volume + delta).clamp(0.0, 1.0);
         self.set_volume(target);
@@ -8323,6 +8318,41 @@ mod queue_switch_callback_tests {
             assert!(
                 (root.settings.volume - 0.6).abs() < 1e-6,
                 "按在轨道某点，音量等于该点比例"
+            );
+        });
+    }
+
+    /// 音量快捷键：加一档夹在 1、减一档夹在 0，不环绕；静音前音量记忆不乱。
+    #[gpui::test]
+    async fn adjust_volume_clamps_and_keeps_pre_mute(cx: &mut TestAppContext) {
+        let root = open_root(cx);
+        cx.update_entity(&root, |root, cx| {
+            root.settings.set_volume(0.98);
+            root.adjust_volume(0.05, cx);
+            assert!(
+                (root.settings.volume - 1.0).abs() < 1e-6,
+                "0.98 再加一档应停在 1，不环绕"
+            );
+            root.adjust_volume(-0.05, cx);
+            assert!(
+                (root.settings.volume - 0.95).abs() < 1e-6,
+                "从 1 减一档是 0.95"
+            );
+            // 按到底：volume_before_mute 保留最后一个非零档，点喇叭回到它。
+            root.settings.set_volume(0.03);
+            root.adjust_volume(-0.05, cx);
+            assert!(
+                (root.settings.volume - 0.0).abs() < 1e-6,
+                "0.03 再减一档夹在 0"
+            );
+            assert!(
+                (root.settings.volume_before_mute - 0.03).abs() < 1e-6,
+                "按到 0 不更新静音前音量"
+            );
+            root.adjust_volume(0.05, cx);
+            assert!(
+                (root.settings.volume - 0.05).abs() < 1e-6,
+                "从 0 加一档回到 0.05"
             );
         });
     }
