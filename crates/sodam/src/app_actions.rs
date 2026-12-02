@@ -7339,8 +7339,8 @@ mod view_takeover_tests {
             .next()
             .expect("按动作分派之前");
         assert!(
-            before_dispatch.contains("self.modal_focus_pending = false;"),
-            "关窗询问收尾要在取出 prompt 之后、分派动作之前复位待收焦点标记"
+            before_dispatch.contains("self.reset_modal_focus_state();"),
+            "关窗询问收尾要在取出 prompt 之后、分派动作之前重置弹窗焦点状态"
         );
     }
 
