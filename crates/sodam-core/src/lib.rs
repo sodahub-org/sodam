@@ -11,6 +11,7 @@ pub mod config_watch;
 pub mod contributors;
 pub mod cover;
 pub mod decode;
+pub mod drag_session;
 pub mod failure;
 pub mod library;
 pub mod log_outlet;
@@ -28,7 +29,6 @@ pub mod session;
 pub mod settings_writer;
 pub mod signers;
 pub mod upgrade;
-pub mod volume_scrub;
 
 pub use audio::{PlaybackEngine, PlaybackSnapshot};
 pub use config::Settings;

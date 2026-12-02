@@ -1002,7 +1002,11 @@ impl Root {
                             root.report_settings_failure(failure, cx);
                         }
                     }
-                    root.settle_volume_scrub();
+                    // 音量拖动停手够久就补一次落盘，但不结束手势（#185 的兜底）：
+                    // 丢了松手事件也不会漏写这次拖动，按住停一下再拖也照常接着算。
+                    if root.volume_drag.flush_due(std::time::Instant::now()) {
+                        root.save_settings();
+                    }
                     // 预取巡检按真实时间算间隔，不数心跳拍子，队列增删不会把巡检往后拖；
                     // 落闸期间跳过，撤闸后第一拍立刻补跑。
                     let now = std::time::Instant::now();
@@ -1032,7 +1036,7 @@ impl Root {
                         root.check_cache_maintenance(cx);
                     }
                     root.load_more_recommendation(cx);
-                    next_interval = if hot || root.volume_scrub.scrubbing() {
+                    next_interval = if hot || root.volume_drag.scrubbing() {
                         HOT
                     } else {
                         IDLE
@@ -1236,39 +1240,228 @@ impl Root {
     pub fn set_volume(&mut self, volume: f32) {
         self.settings.set_volume(volume);
         self.engine.set_volume(self.settings.volume);
-        // 拖滑条时每动一下就排一份整份快照太浪费：拖动中只记时刻，
-        // 松手（或停手一会儿）再补一次整份落盘。
-        if !self.volume_scrub.touch(std::time::Instant::now()) {
+        // 拖滑条时每动一下就排一份整份快照太浪费：拖动中先不落盘，
+        // 松手（或退出）时再补一次整份落盘；停手够久的落盘兜底在心跳里（flush_due）。
+        if !self.volume_drag.touch(std::time::Instant::now()) {
             self.save_settings();
         }
     }
 
-    /// 音量拖动开始（按下滑条）：之后的外部重载不弹回音量，落盘等停手再说。
-    pub(crate) fn begin_volume_scrub(&mut self) {
-        let started = !self.volume_scrub.scrubbing();
-        self.volume_scrub.begin(std::time::Instant::now());
-        if started {
-            self.wake_heartbeat();
+    /// 把窗口 x 换成滑条轨道上的 0~1 比例。轨道宽高由画布测量，拿不到就没法换算。
+    fn track_fraction(
+        slot: &Arc<std::sync::Mutex<Option<gpui::Bounds<gpui::Pixels>>>>,
+        x: f32,
+    ) -> Option<f32> {
+        let (left, width) = slot.lock().ok().and_then(|value| {
+            value.map(|rect| (f32::from(rect.left()), f32::from(rect.size.width)))
+        })?;
+        sodam_core::drag_session::slider_fraction(left, width, x)
+    }
+
+    /// 在音量条上按下：开始一次拖动会话，并把音量挪到按下的位置。
+    ///
+    /// 只有这里会开启会话——在别处长按拖进来不会触发，于是音量不会跟着乱跳（#379）。
+    pub(crate) fn begin_volume_drag(&mut self, x: f32) {
+        self.volume_drag.begin(std::time::Instant::now());
+        self.wake_heartbeat();
+        if let Some(ratio) = Self::track_fraction(&self.volume_track_bounds, x) {
+            self.set_volume(ratio);
         }
     }
 
-    /// 音量拖动结束（松手 / 拖出滑条）：补排一次落盘。
-    ///
-    /// 松手事件不一定会来（拖到窗口外松手、拖动中切走窗口），所以心跳还会用
-    /// [`Self::settle_volume_scrub`] 兜一层。
-    pub(crate) fn end_volume_scrub(&mut self) {
-        if self.volume_scrub.finish() {
+    /// 音量拖动收尾（松手 / 拖出 / 失焦）：补排一次落盘；重复调用只生效一次。
+    /// 返回这次是否真的收尾了一个手势。
+    pub(crate) fn finish_volume_drag(&mut self) -> bool {
+        let unsaved = self.volume_drag.unsaved();
+        let active = self.volume_drag.finish();
+        if unsaved {
             self.save_settings();
         }
+        active
     }
 
-    /// 停手够久就当这次拖动结束了：补排落盘、清掉记号。
+    /// 在进度条上按下：开始一次拖动会话，只更新预览、不 seek。
     ///
-    /// 只靠 `on_mouse_up` 收尾的话，收不到松手时会丢两样：音量没落盘（重启回到旧值），
-    /// 拖动记号一直挂着（之后外部热重载送来的音量全被忽略）。
-    pub(crate) fn settle_volume_scrub(&mut self) {
-        if self.volume_scrub.settled(std::time::Instant::now()) {
-            self.end_volume_scrub();
+    /// 只有这里会开启会话——在别处长按拖进来不会触发，进度条不会跟着跳（#379）。
+    pub(crate) fn begin_progress_drag(&mut self, x: f32) {
+        // 加载中的曲目进度条不可拖，进度也没意义。
+        if self.pending_track.is_some() {
+            return;
+        }
+        self.progress_drag.begin(std::time::Instant::now());
+        if let Some(fraction) = Self::track_fraction(&self.progress_track_bounds, x) {
+            self.progress_preview = Some(fraction);
+        }
+    }
+
+    /// 结束进度拖动会话：`commit` 为真就按最后预览位置提交一次 seek，否则只丢预览。
+    /// 返回这次是否真有拖动会话。
+    fn end_progress_drag(&mut self, commit: bool) -> bool {
+        if !self.progress_drag.finish() {
+            return false;
+        }
+        if let Some(fraction) = self.progress_preview.take() {
+            if commit && self.pending_track.is_none() {
+                self.seek_fraction(fraction);
+            }
+        }
+        true
+    }
+
+    /// 进度拖动收尾（松手）：按最后位置提交一次 seek，并清掉预览。
+    pub(crate) fn finish_progress_drag(&mut self) -> bool {
+        self.end_progress_drag(true)
+    }
+
+    /// 进度拖动打断（失焦 / 关窗 / 隐藏）：只丢预览，不 seek。
+    fn cancel_progress_drag(&mut self) -> bool {
+        self.end_progress_drag(false)
+    }
+
+    /// 作废进度预览：清掉预览值，**同时结束进度拖动会话**。
+    ///
+    /// 换歌 / 切队列时用：只清 `progress_preview` 不结束会话的话，之后的鼠标移动会又把
+    /// 预览写回来，松手时还把 seek 用到新曲目上（拖动中途换歌就会这样）。
+    fn drop_progress_preview(&mut self) {
+        self.progress_preview = None;
+        self.progress_drag.finish();
+    }
+
+    /// 一次左键拖动收尾：音量补落盘、进度提交 seek。松手 / 拖出共用（失焦 / 关窗走 abort）。
+    ///
+    /// 返回这次是否真的收尾了一个会话，调用方据此决定要不要重绘。
+    pub(crate) fn finish_slider_drags(&mut self) -> bool {
+        let volume = self.finish_volume_drag();
+        let progress = self.finish_progress_drag();
+        volume || progress
+    }
+
+    /// 打断式收尾（失焦 / 关窗 / 隐藏）：音量补落盘，进度只丢预览、**不 seek**。
+    ///
+    /// 和「松手」的 [`Self::finish_slider_drags`] 分开：被中途打断不该把播放位置跳到
+    /// 预览处；只有真正松开鼠标才提交 seek。
+    pub(crate) fn abort_slider_drags(&mut self) -> bool {
+        let volume = self.finish_volume_drag();
+        let progress = self.cancel_progress_drag();
+        volume || progress
+    }
+
+    /// 左键拖动滑条时续跟：起点必须落在滑条上（`begin_*_drag` 已置位），
+    /// 这里用当前窗口 x 更新值。返回是否有值变化。
+    pub(crate) fn drag_sliders_move(&mut self, x: f32) -> bool {
+        let mut changed = false;
+        if self.volume_drag.scrubbing() {
+            if let Some(ratio) = Self::track_fraction(&self.volume_track_bounds, x) {
+                self.set_volume(ratio);
+                changed = true;
+            }
+        }
+        if self.progress_drag.scrubbing() {
+            if let Some(fraction) = Self::track_fraction(&self.progress_track_bounds, x) {
+                self.progress_preview = Some(fraction);
+                changed = true;
+            }
+        }
+        changed
+    }
+
+    /// 这次按下该保留谁的拖动会话：落点在哪条滑条上就留谁。
+    ///
+    /// 返回 `(收不收音量, 收不收进度)`：没被按到的那条（可能是上一次丢松手后的残留）
+    /// 收掉，被按到的交给它自己的 `on_mouse_down` 开新会话。`None` 表示那条轨道还没量到
+    /// 位置，按「不在它上面」处理。
+    fn slider_press_keep(
+        volume: Option<gpui::Bounds<gpui::Pixels>>,
+        progress: Option<gpui::Bounds<gpui::Pixels>>,
+        pos: gpui::Point<gpui::Pixels>,
+    ) -> (bool, bool) {
+        let on_volume = volume.is_some_and(|bounds| bounds.contains(&pos));
+        let on_progress = progress.is_some_and(|bounds| bounds.contains(&pos));
+        (!on_volume, !on_progress)
+    }
+
+    /// 根元素上的鼠标移动统一入口：中键拖动、左键滑条续跟都在这里分派。
+    pub(crate) fn on_root_mouse_move(
+        &mut self,
+        event: &gpui::MouseMoveEvent,
+        window: &mut gpui::Window,
+        cx: &mut Context<Self>,
+    ) {
+        if event.pressed_button == Some(gpui::MouseButton::Middle) {
+            self.middle_drag_move(f32::from(event.position.y), window, cx);
+        } else {
+            self.finish_middle_drag();
+        }
+        if event.pressed_button == Some(gpui::MouseButton::Left) {
+            if self.drag_sliders_move(f32::from(event.position.x)) {
+                cx.notify();
+            }
+        } else if self.abort_slider_drags() {
+            // 左键已经松开却没收到 up（例如在别处松开）：这里兜一次收尾。
+            // 当作「被打断」，进度只丢预览、不 seek，免得偶发悬停把播放位置带跑。
+            cx.notify();
+        }
+    }
+
+    /// 根元素上的左键按下：落点在哪条滑条上就保留那条的会话，另一条若还挂着
+    /// （上一次丢了松手的残留）就收掉——音量补落盘、进度只清预览不 seek。
+    pub(crate) fn on_root_left_press(
+        &mut self,
+        pos: gpui::Point<gpui::Pixels>,
+        cx: &mut Context<Self>,
+    ) {
+        let volume = self
+            .volume_track_bounds
+            .lock()
+            .ok()
+            .and_then(|value| *value);
+        let progress = self
+            .progress_track_bounds
+            .lock()
+            .ok()
+            .and_then(|value| *value);
+        let (finish_volume, cancel_progress) = Self::slider_press_keep(volume, progress, pos);
+        let mut changed = false;
+        if finish_volume && self.finish_volume_drag() {
+            changed = true;
+        }
+        if cancel_progress && self.cancel_progress_drag() {
+            changed = true;
+        }
+        if changed {
+            cx.notify();
+        }
+    }
+
+    /// 根元素上的左键松开：收尾两个滑条会话（音量落盘、进度提交 seek）。
+    pub(crate) fn on_root_left_release(&mut self, cx: &mut Context<Self>) {
+        if self.finish_slider_drags() {
+            cx.notify();
+        }
+    }
+
+    /// 挂上窗口激活观察：窗口一失焦就把当时拖着的滑条会话收掉。
+    ///
+    /// 用平台事件而不是 render 判断：窗口最小化 / 藏进托盘后可能不再刷帧，靠 render 判
+    /// 「激活→失焦」会漏掉；这里由平台直接回调。每个新窗口打开时重挂，旧句柄随之丢弃。
+    pub(crate) fn watch_window_activation(
+        &mut self,
+        window: &mut gpui::Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.activation_sub = Some(cx.observe_window_activation(window, |root, window, cx| {
+            if root.finish_drags_on_deactivate(window.is_window_active()) {
+                cx.notify();
+            }
+        }));
+    }
+
+    /// 失焦那一刻才收尾滑条拖动；窗口仍激活就什么都不做。抽出来便于单测。
+    pub(crate) fn finish_drags_on_deactivate(&mut self, window_active: bool) -> bool {
+        if window_active {
+            false
+        } else {
+            self.abort_slider_drags()
         }
     }
 
@@ -2761,7 +2954,7 @@ impl Root {
                 }
                 root.pending_track = None;
                 root.playing = false;
-                root.progress_preview = None;
+                root.drop_progress_preview();
                 // 这次尝试横跨了一次登录 / 换账号：旧账号的结论不能拿来记不可播、
                 // 挂预取、落闸或替用户换歌，提示也一起丢掉，新一轮会重写（#108 的做法）。
                 // 装载没成功，引擎里还是原来那首，`playing` 交还给引擎快照。
@@ -2892,7 +3085,7 @@ impl Root {
         self.engine.stop();
         self.playing = false;
         self.pending_track = None;
-        self.progress_preview = None;
+        self.drop_progress_preview();
         self.lyrics = Arc::new(Vec::new());
         self.lyrics_active = None;
         self.lyrics_error = None;
@@ -5145,7 +5338,7 @@ impl Root {
     /// 与 [`Self::next_track`] 分开，是因为手动「下一首」是用户显式动作，
     /// 单曲循环下的「播完重播」也仍走 [`Self::next_track`] 的既有语义。
     pub(crate) fn auto_advance_track(&mut self, cx: &mut Context<Self>) {
-        self.progress_preview = None;
+        self.drop_progress_preview();
         let has_candidate = {
             let unplayable = &self.unplayable;
             self.queue
@@ -5296,7 +5489,7 @@ impl Root {
         let request_seq = self.play_seq;
         self.pending_track = Some(track.clone());
         self.pending_engine_load = None;
-        self.progress_preview = None;
+        self.drop_progress_preview();
         self.wake_heartbeat();
         self.set_status("正在准备播放：{}…", std::slice::from_ref(&track.title));
         // 每次切歌都只留新曲目的原图需求；不在歌词页时也要清掉上一轮的排队和补排。
@@ -5576,7 +5769,7 @@ impl Root {
             Advance::Stay => {}
             Advance::RetrySame => self.advance_next(false, cx),
             Advance::Next => {
-                self.progress_preview = None;
+                self.drop_progress_preview();
                 self.sync_queue_cache();
                 self.start_track(false, cx);
             }
@@ -5608,7 +5801,7 @@ impl Root {
     fn advance_next(&mut self, user_initiated: bool, cx: &mut Context<Self>) {
         // 切歌时丢掉进度预览，避免「拖到一半换歌」把 seek 用到新歌上。
         // 队列当前项不会被移除（remove 拒绝当前项），所以直接推进即可。
-        self.progress_preview = None;
+        self.drop_progress_preview();
         self.queue.advance();
         self.sync_queue_cache();
         self.start_track(user_initiated, cx);
@@ -5616,7 +5809,7 @@ impl Root {
 
     /// 用户点了上一首：同样算主动播放。
     pub fn prev_track(&mut self, cx: &mut Context<Self>) {
-        self.progress_preview = None;
+        self.drop_progress_preview();
         self.queue.rewind();
         self.sync_queue_cache();
         self.start_track(true, cx);
@@ -5703,7 +5896,14 @@ impl Root {
         let old = self.settings.clone();
 
         // 防回跳：用户正拖着音量滑条时，外部重载不动音量。
-        if self.volume_scrub.scrubbing() {
+        if self.volume_drag.scrubbing() {
+            // 外部改的音量和内存里保留的不一样：这份保留值收尾时要落盘，否则盘上留着
+            // 外部那个值，重启会回到另一个音量。没变就不动，免得白写一次。
+            if incoming.volume != old.volume
+                || incoming.volume_before_mute != old.volume_before_mute
+            {
+                self.volume_drag.mark_unsaved();
+            }
             incoming.volume = old.volume;
             incoming.volume_before_mute = old.volume_before_mute;
         }
@@ -7479,6 +7679,52 @@ mod tests {
     use std::path::PathBuf;
 
     #[test]
+    fn press_keeps_only_the_slider_under_the_pointer() {
+        use gpui::{px, size, Bounds, Point};
+
+        // 按在哪个滑条上，就只保留哪个；另一条（上一次丢松手后的残留）要收掉。
+        let bounds = |x: f32, y: f32, w: f32, h: f32| Bounds {
+            origin: Point { x: px(x), y: px(y) },
+            size: size(px(w), px(h)),
+        };
+        let volume = Some(bounds(0.0, 0.0, 96.0, 16.0));
+        let progress = Some(bounds(200.0, 0.0, 300.0, 14.0));
+        let on_volume = Point {
+            x: px(50.0),
+            y: px(8.0),
+        };
+        let on_progress = Point {
+            x: px(300.0),
+            y: px(5.0),
+        };
+        let elsewhere = Point {
+            x: px(150.0),
+            y: px(200.0),
+        };
+
+        assert_eq!(
+            super::Root::slider_press_keep(volume, progress, on_volume),
+            (false, true),
+            "按音量条：保留音量，收掉残留进度"
+        );
+        assert_eq!(
+            super::Root::slider_press_keep(volume, progress, on_progress),
+            (true, false),
+            "按进度条：保留进度，收掉残留音量"
+        );
+        assert_eq!(
+            super::Root::slider_press_keep(volume, progress, elsewhere),
+            (true, true),
+            "点别处：两条残留都收"
+        );
+        assert_eq!(
+            super::Root::slider_press_keep(None, None, elsewhere),
+            (true, true),
+            "量不到位置就当两条都不在"
+        );
+    }
+
+    #[test]
     fn cache_upgrade_log_distinguishes_not_improved_reasons() {
         for (reason, expected) in [
             (NotImprovedReason::PreviewOnly, "preview_only"),
@@ -7826,6 +8072,8 @@ mod scene_modes_gate_tests {
 /// 推荐请求）、签名器不可达（teardown flush 的在飞请求被挡在签名一步）、
 /// 配置与缓存读写全在临时沙箱。前提由 ctor 与 `write_sandbox_config`
 /// 落实，防线由 `fixture_defenses_are_in_place` 断言守着。
+///
+/// 底下的滑条拖动几条用例也借这里的 `open_root` 造沙箱 Root（每条用例各造一个，不共享状态）。
 #[cfg(test)]
 mod queue_switch_callback_tests {
     use super::*;
@@ -7923,6 +8171,136 @@ mod queue_switch_callback_tests {
             title: title.to_string(),
             ..Default::default()
         }
+    }
+
+    /// 给滑条轨道塞一个测量好的矩形（模拟画布测到的位置）。
+    fn slider_test_bounds(
+        slot: &std::sync::Arc<std::sync::Mutex<Option<gpui::Bounds<gpui::Pixels>>>>,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+    ) {
+        use gpui::{px, size, Bounds, Point};
+        *slot.lock().unwrap() = Some(Bounds {
+            origin: Point { x: px(x), y: px(y) },
+            size: size(px(w), px(h)),
+        });
+    }
+
+    fn slider_test_point(x: f32, y: f32) -> gpui::Point<gpui::Pixels> {
+        use gpui::px;
+        gpui::Point { x: px(x), y: px(y) }
+    }
+
+    /// 两条滑条都按默认尺寸量好（音量 96×16、进度 300×14），省得每条用例各抄两行。
+    fn default_slider_tracks(root: &Root) {
+        slider_test_bounds(&root.volume_track_bounds, 0.0, 0.0, 96.0, 16.0);
+        slider_test_bounds(&root.progress_track_bounds, 200.0, 0.0, 300.0, 14.0);
+    }
+
+    /// 按在进度条上：进度条自己开的会话保留、预览照常；残留的旧音量会话被收掉。
+    #[gpui::test]
+    async fn pressing_progress_clears_a_stale_volume_drag(cx: &mut TestAppContext) {
+        let root = open_root(cx);
+        cx.update_entity(&root, |root, cx| {
+            default_slider_tracks(root);
+            // 上次音量拖动丢了松手：会话还挂着、还有未落盘的改动。
+            root.volume_drag.begin(std::time::Instant::now());
+            root.volume_drag.touch(std::time::Instant::now());
+            // 这次按在进度条上，进度条自己开新会话。
+            root.begin_progress_drag(300.0);
+            assert!(root.progress_drag.scrubbing(), "进度条自己开了会话");
+
+            root.on_root_left_press(slider_test_point(300.0, 5.0), cx);
+
+            assert!(!root.volume_drag.scrubbing(), "残留音量会话要被收掉");
+            assert!(root.progress_drag.scrubbing(), "进度会话要保留");
+            assert!(root.progress_preview.is_some(), "进度预览照常");
+        });
+    }
+
+    /// 按在别处：两条残留会话都收掉，进度预览清空（不 seek）。
+    #[gpui::test]
+    async fn pressing_elsewhere_clears_both_stale_drags(cx: &mut TestAppContext) {
+        let root = open_root(cx);
+        cx.update_entity(&root, |root, cx| {
+            default_slider_tracks(root);
+            root.begin_progress_drag(250.0);
+            assert!(root.progress_preview.is_some(), "进度预览已开");
+            root.volume_drag.begin(std::time::Instant::now());
+            root.volume_drag.touch(std::time::Instant::now());
+
+            root.on_root_left_press(slider_test_point(150.0, 200.0), cx);
+
+            assert!(!root.progress_drag.scrubbing(), "点别处：进度残留要收");
+            assert_eq!(root.progress_preview, None, "点别处：预览要清空");
+            assert!(!root.volume_drag.scrubbing(), "点别处：音量残留要收");
+        });
+    }
+
+    /// 按在音量条上：残留的旧进度会话要被收掉、预览清空，音量侧保留。
+    #[gpui::test]
+    async fn pressing_volume_clears_a_stale_progress_drag(cx: &mut TestAppContext) {
+        let root = open_root(cx);
+        cx.update_entity(&root, |root, cx| {
+            default_slider_tracks(root);
+            root.begin_progress_drag(300.0);
+            assert!(root.progress_preview.is_some(), "进度预览已开");
+            // 这次按在音量条上，音量条自己开新会话。
+            root.begin_volume_drag(50.0);
+            assert!(root.volume_drag.scrubbing(), "音量条自己开了会话");
+
+            root.on_root_left_press(slider_test_point(50.0, 8.0), cx);
+
+            assert!(
+                !root.progress_drag.scrubbing(),
+                "按音量条时残留进度会话要收"
+            );
+            assert_eq!(root.progress_preview, None, "残留进度预览要清空");
+            assert!(root.volume_drag.scrubbing(), "被按到的音量会话要保留");
+        });
+    }
+
+    /// 失焦收尾只在「失焦」那一拍发生：仍激活不收，失焦收一次（音量落盘、进度丢预览不 seek）。
+    #[gpui::test]
+    async fn deactivate_aborts_an_active_drag_once(cx: &mut TestAppContext) {
+        let root = open_root(cx);
+        cx.update_entity(&root, |root, _cx| {
+            default_slider_tracks(root);
+            root.volume_drag.begin(std::time::Instant::now());
+            root.volume_drag.touch(std::time::Instant::now());
+            root.begin_progress_drag(300.0);
+            assert!(root.progress_preview.is_some(), "先造一个进度预览");
+            assert!(!root.finish_drags_on_deactivate(true), "仍激活：不收尾");
+            assert!(root.volume_drag.scrubbing(), "仍激活：音量会话还在");
+            assert!(root.finish_drags_on_deactivate(false), "失焦：收尾一次");
+            assert!(!root.volume_drag.scrubbing(), "失焦：音量会话收掉");
+            assert!(!root.progress_drag.scrubbing(), "失焦：进度会话收掉");
+            assert_eq!(root.progress_preview, None, "失焦：进度预览丢弃");
+            assert!(
+                !root.finish_drags_on_deactivate(false),
+                "再失焦：没有会话可收"
+            );
+        });
+    }
+
+    /// 隐藏到托盘前把滑条会话收掉：handle_close_request 放行，音量会话不再挂着。
+    #[gpui::test]
+    async fn hiding_to_tray_aborts_slider_drags(cx: &mut TestAppContext) {
+        let root = open_root(cx);
+        cx.update_entity(&root, |root, cx| {
+            use sodam_core::config::CloseAction;
+            root.settings.close_action = CloseAction::Hide.key().to_string();
+            root.tray_available.store(true, Ordering::Release);
+            // 只造一个「按住但没改值」的会话：不需要落盘，免得把 close_action 写进共享沙箱配置。
+            root.volume_drag.begin(std::time::Instant::now());
+            assert!(root.volume_drag.scrubbing(), "先造一个音量会话");
+
+            let should_close = root.handle_close_request(cx);
+            assert!(should_close, "收进托盘：放行关窗");
+            assert!(!root.volume_drag.scrubbing(), "隐藏前音量会话要收掉");
+        });
     }
 
     /// 被顶掉的电台装载回来：用户已选的队列一个字节都不许动。

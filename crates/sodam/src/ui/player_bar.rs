@@ -6,7 +6,7 @@
 use gpui::prelude::*;
 use gpui::{
     canvas, div, px, svg, uniform_list, ClickEvent, Context, IntoElement, MouseButton,
-    MouseDownEvent, MouseMoveEvent, MouseUpEvent,
+    MouseDownEvent,
 };
 
 use crate::app::Root;
@@ -35,22 +35,12 @@ fn transport_button(
 }
 
 /// 内联音量滑条：细轨道 + 强调色已播段 + 圆形滑块，点或拖都能调。
+///
+/// 拖动会话的开与收都在根元素上：`on_mouse_down` 只负责「这次按压从滑条开始」，
+/// 之后的移动由根元素按窗口坐标续跟，松手（含落在滑条外）也在根上收尾（#379）。
 fn volume_slider(root: &Root, cx: &mut Context<Root>) -> impl IntoElement {
     let volume = root.settings.volume;
     let filled = (VOLUME_TRACK_W - VOLUME_THUMB) * volume;
-    let bounds_slot = root.volume_track_bounds.clone();
-    let apply = move |x: f32, root: &mut Root, cx: &mut Context<Root>| {
-        let left = bounds_slot
-            .lock()
-            .ok()
-            .and_then(|value| value.map(|rect| f32::from(rect.left())))
-            .unwrap_or(0.0);
-        let ratio = ((x - left) / VOLUME_TRACK_W).clamp(0.0, 1.0);
-        root.set_volume(ratio);
-        cx.notify();
-    };
-    let apply_down = apply.clone();
-    let apply_move = apply.clone();
     let slot_for_canvas = root.volume_track_bounds.clone();
 
     div()
@@ -108,38 +98,14 @@ fn volume_slider(root: &Root, cx: &mut Context<Root>) -> impl IntoElement {
                 .absolute()
                 .size_full()
                 .cursor_pointer()
+                // 只有从滑条上按下才算「这次拖动从我这开始」；之后的续跟和收尾都在根元素上做，
+                // 这样指针移出滑条（甚至移出窗口）也能继续跟、松手也能收敛（#379）。
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(move |root, event: &MouseDownEvent, _window, cx| {
                         // 拖动期间外部配置重载不得把滑条值弹回去（#185），落盘等停手再说。
-                        root.begin_volume_scrub();
-                        apply_down(f32::from(event.position.x), root, cx);
-                    }),
-                )
-                .on_mouse_move(
-                    cx.listener(move |root, event: &MouseMoveEvent, _window, cx| {
-                        if event.pressed_button == Some(MouseButton::Left) {
-                            root.begin_volume_scrub();
-                            apply_move(f32::from(event.position.x), root, cx);
-                        } else {
-                            // 鼠标移到滑条上但没按着：拖动已经结束（松手多半走 up，
-                            // 这里兜「按键早就松开」的情况），补排一次落盘。
-                            root.end_volume_scrub();
-                        }
-                    }),
-                )
-                .on_mouse_up(
-                    MouseButton::Left,
-                    cx.listener(move |root, _event: &MouseUpEvent, _window, _cx| {
-                        root.end_volume_scrub();
-                    }),
-                )
-                // 拖出滑条外松手收不到 on_mouse_up，用元素外的 up 兜底，
-                // 否则标记卡 true，之后的外部音量重载会一直被吞（#185）。
-                .on_mouse_up_out(
-                    MouseButton::Left,
-                    cx.listener(move |root, _event: &MouseUpEvent, _window, _cx| {
-                        root.end_volume_scrub();
+                        root.begin_volume_drag(f32::from(event.position.x));
+                        cx.notify();
                     }),
                 ),
         )
@@ -149,6 +115,9 @@ fn volume_slider(root: &Root, cx: &mut Context<Root>) -> impl IntoElement {
 ///
 /// 之前是「每移动一次就 try_seek 一次」，解码器被反复打断，
 /// 听起来像变速/鬼畜；sonora 的做法也是拖动预览、松手提交。
+///
+/// 拖动会话照样只在「从进度条上按下」时开启（`begin_progress_drag`），续跟和松手提交
+/// 放在根元素上，这样松手落在进度条外也能按最后位置提交一次、并清掉预览（#379）。
 fn progress_bar(
     root: &Root,
     progress: f32,
@@ -156,18 +125,6 @@ fn progress_bar(
     cx: &mut Context<Root>,
 ) -> impl IntoElement {
     let shown = root.progress_preview.unwrap_or(progress).clamp(0.0, 1.0);
-    let bounds_slot = root.progress_track_bounds.clone();
-    let fraction_at = move |x: f32| -> Option<f32> {
-        let (left, width) = bounds_slot.lock().ok().and_then(|value| {
-            value.map(|rect| (f32::from(rect.left()), f32::from(rect.size.width)))
-        })?;
-        if width <= 1.0 {
-            return None;
-        }
-        Some(((x - left) / width).clamp(0.0, 1.0))
-    };
-    let fraction_for_down = fraction_at.clone();
-    let fraction_for_move = fraction_at.clone();
     let slot_for_canvas = root.progress_track_bounds.clone();
 
     div()
@@ -225,40 +182,12 @@ fn progress_bar(
                 .absolute()
                 .size_full()
                 .when(!loading, |this| this.cursor_pointer())
+                // 只有从进度条上按下才开始拖动会话；续跟、松手提交都在根元素上做（#379）。
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(move |root, event: &MouseDownEvent, _window, cx| {
-                        if root.pending_track.is_some() {
-                            return;
-                        }
-                        if let Some(fraction) = fraction_for_down(f32::from(event.position.x)) {
-                            root.progress_preview = Some(fraction);
-                            cx.notify();
-                        }
-                    }),
-                )
-                .on_mouse_move(
-                    cx.listener(move |root, event: &MouseMoveEvent, _window, cx| {
-                        if root.pending_track.is_some()
-                            || event.pressed_button != Some(MouseButton::Left)
-                        {
-                            return;
-                        }
-                        if let Some(fraction) = fraction_for_move(f32::from(event.position.x)) {
-                            root.progress_preview = Some(fraction);
-                            cx.notify();
-                        }
-                    }),
-                )
-                .on_mouse_up(
-                    MouseButton::Left,
-                    cx.listener(move |root, _event: &gpui::MouseUpEvent, _window, cx| {
-                        if let Some(fraction) = root.progress_preview.take() {
-                            if root.pending_track.is_none() {
-                                root.seek_fraction(fraction);
-                            }
-                            cx.notify();
-                        }
+                        root.begin_progress_drag(f32::from(event.position.x));
+                        cx.notify();
                     }),
                 ),
         )
