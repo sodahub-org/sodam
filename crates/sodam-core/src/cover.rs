@@ -75,6 +75,15 @@ impl CoverPaths {
             .contains_key(url.trim())
     }
 
+    /// 这张图是否被标记为失败（本会话不再自动重试）。
+    pub fn is_failed(&self, url: &str) -> bool {
+        self.inner
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .failed
+            .contains(url.trim())
+    }
+
     /// 查一张图的本地路径（只查内存）。
     pub fn get(&self, url: &str) -> Option<PathBuf> {
         self.inner
@@ -607,6 +616,15 @@ impl CoverStore {
                 };
             }
         }
+        // 原图失败到顶后打失败标记，和缩略图对称（缩略图在 complete 里打）。
+        // forget / clear_completed 会清 failed，重试和清缓存自动复位。
+        if self
+            .records
+            .get(url)
+            .is_some_and(|record| record.original.state == State::Failed)
+        {
+            self.original_paths.mark_failed(url);
+        }
         // 清缓存时当前曲目的原图还在下载：这次按文件在不在落账，落完还缺就补排。
         self.originals.requeue_if_demanded(
             url,
@@ -735,6 +753,11 @@ impl CoverStore {
     /// 原图本地路径：只查内存。
     pub fn original_path(&self, url: &str) -> Option<PathBuf> {
         self.original_paths.get(url)
+    }
+
+    /// 原图是否已标记为失败（本会话不再自动重试）。
+    pub fn original_failed(&self, url: &str) -> bool {
+        self.original_paths.is_failed(url)
     }
 
     /// 氛围色：只查内存。

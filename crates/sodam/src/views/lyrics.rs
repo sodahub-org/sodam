@@ -504,7 +504,9 @@ pub(crate) fn lyrics_view(root: &Root, window: &Window, cx: &mut Context<Root>) 
     };
 
     let original_cover_path = root.cover_store.original_path(&track.cover);
-    let original_cover_ready = original_cover_path.is_some();
+    // 重试按钮只看原图是否已失败，不看「没就绪」：原图还在下载/排队时
+    // 封面里转圈就行，不该挂按钮（#385）。
+    let original_cover_failed = root.cover_store.original_failed(&track.cover);
     let cover_path = original_cover_path.or_else(|| root.cover_of(&track.cover));
     // 切曲后的前 200ms 强制显示加载态（即便图在缓存里）。
     let cover_loading_gate = root
@@ -710,7 +712,7 @@ pub(crate) fn lyrics_view(root: &Root, window: &Window, cx: &mut Context<Root>) 
                                         // 原图加载失败：把重试按钮放进封面内（底部居中），
                                         // 不再占封面下方一行。
                                         .when(
-                                            !original_cover_ready && !cover_loading_gate,
+                                            original_cover_failed && !cover_loading_gate,
                                             |this| {
                                                 this.child(
                                                     div()
