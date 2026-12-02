@@ -7324,13 +7324,21 @@ mod view_takeover_tests {
     }
 
     /// 关窗询问收尾（resolve_close_prompt）要复位「待收焦点」。这条路径要 `&mut Window`，
-    /// 运行时用例拿不到窗口，用源码守卫锁住那一行（review-fish 第五轮）。
+    /// 用源码守卫锁住那段：复位必须落在取出 prompt 之后、真正按动作分派之前。
     #[test]
     fn resolve_close_prompt_resets_modal_focus_pending() {
         let body = body_of(include_str!("app.rs"), "fn resolve_close_prompt");
+        let after_take = body
+            .split("let Some(prompt) = self.close_prompt.take()")
+            .nth(1)
+            .expect("resolve_close_prompt 要先取出 prompt");
+        let before_dispatch = after_take
+            .split("match action")
+            .next()
+            .expect("按动作分派之前");
         assert!(
-            body.contains("self.modal_focus_pending = false;"),
-            "关窗询问收尾要复位待收焦点标记"
+            before_dispatch.contains("self.modal_focus_pending = false;"),
+            "关窗询问收尾要在取出 prompt 之后、分派动作之前复位待收焦点标记"
         );
     }
 
@@ -8208,9 +8216,15 @@ mod queue_switch_callback_tests {
             root.restart_login(cx);
             assert!(root.modal_focus_pending, "重开登录后要置位");
 
-            // 收尾：关掉登录弹窗，顺便把刚才起的轮询停掉，并确认标记复位。
+            // 关闭登录弹窗要在代际上换代，才能真正作废在飞的轮询（下一拍自退）。
+            let epoch_before = root.login_epoch;
             root.login_modal_open = true;
             root.close_login_modal(cx);
+            assert_eq!(
+                root.login_epoch,
+                epoch_before.wrapping_add(1),
+                "关闭登录弹窗要换代，作废在飞的轮询"
+            );
             assert!(!root.modal_focus_pending, "关闭登录弹窗后要复位");
         });
     }

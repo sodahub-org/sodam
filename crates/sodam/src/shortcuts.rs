@@ -272,6 +272,8 @@ mod tests {
         keys.sort_unstable();
         assert_eq!(keys, ["enter", "escape"]);
         for binding in &bindings {
+            // 一条绑定只能按一个键：源串写成 "escape enter" 这种组合键是死键，要拦住。
+            assert_eq!(binding.keystrokes().len(), 1);
             assert!(
                 binding.action().partial_eq(&DismissModal),
                 "弹窗键要绑到 DismissModal"
