@@ -2045,6 +2045,7 @@ impl Root {
                         }
                         root.login = LoginState::Idle;
                         root.login_modal_open = false;
+                        root.reset_modal_focus_state();
                         cx.notify();
                     });
                     let _ = this.update(cx, |root, cx| {
@@ -3928,6 +3929,7 @@ impl Root {
         }
         self.login = LoginState::Idle;
         self.login_modal_open = false;
+        self.reset_modal_focus_state();
         self.results = Arc::new(Vec::new());
         self.searching = false;
         self.playlists.clear();
@@ -8201,8 +8203,13 @@ mod queue_switch_callback_tests {
             assert!(!root.handle_close_request(cx), "每次询问要拦下关窗");
             assert!(root.close_prompt.is_some(), "要弹出询问");
             assert!(root.modal_focus_pending, "打开弹窗要置位待收焦点");
+            root.search_focus_pending = true;
             root.cancel_close_prompt(cx);
             assert!(!root.modal_focus_pending, "取消关窗询问后要复位");
+            assert!(
+                !root.search_focus_pending,
+                "取消关窗询问后要丢掉待聚焦搜索框"
+            );
 
             // 重开登录：弹窗刚打开，要重新置位。
             root.restart_login(cx);
@@ -8211,10 +8218,15 @@ mod queue_switch_callback_tests {
             // 关闭登录弹窗：一次断三样——弹窗收起、标记复位、代际 +1（在飞的轮询下一拍自退）。
             // close_login_modal 只在弹窗开着时才生效，所以先把开关打开。
             root.login_modal_open = true;
+            root.search_focus_pending = true;
             let epoch_before = root.login_epoch;
             root.close_login_modal(cx);
             assert!(!root.login_modal_open, "关闭后登录弹窗要收起");
             assert!(!root.modal_focus_pending, "关闭登录弹窗后要复位");
+            assert!(
+                !root.search_focus_pending,
+                "关闭登录弹窗后要丢掉待聚焦搜索框"
+            );
             assert_eq!(
                 root.login_epoch,
                 epoch_before.wrapping_add(1),

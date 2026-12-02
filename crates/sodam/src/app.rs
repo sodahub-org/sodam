@@ -2058,9 +2058,7 @@ impl Root {
         let Some(prompt) = self.close_prompt.take() else {
             return;
         };
-        self.modal_focus_pending = false;
-        // 弹窗关了就丢掉那次「待聚焦搜索框」，别让半分钟前的 Ctrl+F 在关窗后突然抢焦点。
-        self.search_focus_pending = false;
+        self.reset_modal_focus_state();
         // 记住的是用户点的那个；降级只对这一次关窗生效，别拿瞬时状态改掉偏好。
         if prompt.remember {
             self.settings.close_action = action.key().to_string();
@@ -2090,11 +2088,16 @@ impl Root {
         }
     }
 
+    /// 弹窗关掉后重置与弹窗相关的焦点状态：待收焦点、以及挂住的「待聚焦搜索框」。
+    fn reset_modal_focus_state(&mut self) {
+        self.modal_focus_pending = false;
+        self.search_focus_pending = false;
+    }
+
     /// 关掉弹窗，什么都不做。
     pub(crate) fn cancel_close_prompt(&mut self, cx: &mut Context<Self>) {
         if self.close_prompt.take().is_some() {
-            self.modal_focus_pending = false;
-            self.search_focus_pending = false;
+            self.reset_modal_focus_state();
             cx.notify();
         }
     }
@@ -2107,8 +2110,7 @@ impl Root {
     pub(crate) fn close_login_modal(&mut self, cx: &mut Context<Self>) {
         if self.login_modal_open {
             self.login_modal_open = false;
-            self.modal_focus_pending = false;
-            self.search_focus_pending = false;
+            self.reset_modal_focus_state();
             self.login_epoch = self.login_epoch.wrapping_add(1);
             cx.notify();
         }
