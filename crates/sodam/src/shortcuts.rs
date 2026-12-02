@@ -258,6 +258,16 @@ fn push_binding<A: Action>(bindings: &mut Vec<KeyBinding>, source: &str, action:
 mod tests {
     use super::*;
 
+    /// 弹窗的 Esc/Enter 绑定要真能按（每个都是能解析的 keystroke），别成死绑定。
+    #[test]
+    fn modal_bindings_resolve_to_keystrokes() {
+        let bindings = modal_bindings();
+        assert_eq!(bindings.len(), 2);
+        for binding in &bindings {
+            assert_eq!(binding.keystrokes().len(), 1);
+        }
+    }
+
     /// 规范串必须能被 parse 吃回去，并且再规范化一次不变（幂等）——#39 的锁。
     #[test]
     fn canonical_keystrokes_are_stable_under_the_parser() {

@@ -2069,15 +2069,24 @@ impl Root {
         }
     }
 
-    /// Esc/Enter 收起当前模态：关窗询问走「取消」，登录二维码直接关掉。
+    /// 关掉登录弹窗的唯一出口：`dismiss_modal`、遮罩点击、关闭按钮都走这里，
+    /// 以后要加「关弹窗时取消轮询 / 清 LoginState」只改一处，不会漏。
+    pub(crate) fn close_login_modal(&mut self, cx: &mut Context<Self>) {
+        if self.login_modal_open {
+            self.login_modal_open = false;
+            cx.notify();
+        }
+    }
+
+    /// Esc/Enter 收起当前模态：关窗询问走「取消」，登录二维码关掉。
     ///
-    /// 两个弹窗里都没有破坏性默认动作，所以两者都只是把弹窗收起来。
+    /// 两个弹窗极少同开；真撞上时关窗询问优先（它是关窗动作，别被登录弹窗抢走）。
+    /// 两个弹窗里都没有破坏性默认动作，所以 Enter 和 Esc 一样只是把弹窗收起来。
     pub(crate) fn dismiss_modal(&mut self, cx: &mut Context<Self>) {
         if self.close_prompt.is_some() {
             self.cancel_close_prompt(cx);
-        } else if self.login_modal_visible() {
-            self.login_modal_open = false;
-            cx.notify();
+        } else {
+            self.close_login_modal(cx);
         }
     }
 
@@ -2299,11 +2308,14 @@ impl Render for Root {
         };
         let titlebar_anchor = self.titlebar_anchor.clone();
         // 弹窗是模态：开着就把焦点收进弹窗，让 Esc/Enter 先落到它身上，全局快捷键也被
-        // `modal` 上下文挡掉。关掉后把焦点还回根元素——别停在一个已经不在树里的句柄上，
-        // 否则带谓词的快捷键会整片失效（gpui 的空上下文栈恒为 false）。
+        // `modal` 上下文挡掉。只在焦点还没在弹窗上时才收，别每帧硬抢——将来弹窗里放输入框
+        // 也不至于打不了字。关掉后把焦点还回根元素，别停在已经不在树里的句柄上，否则
+        // 带谓词的快捷键会整片失效（gpui 的空上下文栈恒为 false）。
         let modal_open = self.close_prompt.is_some() || self.login_modal_visible();
         if modal_open {
-            window.focus(&self.modal_focus, cx);
+            if !self.modal_focus.is_focused(window) {
+                window.focus(&self.modal_focus, cx);
+            }
         } else if window.focused(cx).is_none() || self.modal_focus.is_focused(window) {
             // 没有元素聚焦时把焦点收回根元素；刚关掉弹窗时也一样收回来。
             window.focus(&self.workspace_focus, cx);

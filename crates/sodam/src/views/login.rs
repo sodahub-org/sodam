@@ -22,6 +22,7 @@ pub fn login_modal(root: &Root, cx: &mut Context<Root>) -> gpui::AnyElement {
                 root.tr("正在创建二维码…"),
             ))
             .child(close_button(root.language, cx))
+            .occlude()
             .into_any_element(),
         LoginState::Waiting {
             matrix,
@@ -115,6 +116,7 @@ pub fn login_modal(root: &Root, cx: &mut Context<Root>) -> gpui::AnyElement {
                     ),
             )
             .child(close_button(root.language, cx))
+            .occlude()
             .into_any_element(),
         LoginState::LoggedIn(_) | LoginState::Failed(_) => {
             // 只有失败才给重试：已登录那张卡没有「再来一次」的理由（#353）。
@@ -150,12 +152,10 @@ pub fn login_modal(root: &Root, cx: &mut Context<Root>) -> gpui::AnyElement {
                         }),
                 )
                 .child(actions.child(close_button(root.language, cx)))
+                .occlude()
                 .into_any_element()
         }
     };
-
-    // 卡片自己挡住鼠标：点在卡片空白/内边距上别落到后面的遮罩上，把弹窗误关。
-    let card = div().flex().occlude().child(card);
 
     let scrim = div()
         .id("login-modal")
@@ -169,8 +169,7 @@ pub fn login_modal(root: &Root, cx: &mut Context<Root>) -> gpui::AnyElement {
         .on_mouse_down(
             gpui::MouseButton::Left,
             cx.listener(|root, _event, _window, cx| {
-                root.login_modal_open = false;
-                cx.notify();
+                root.close_login_modal(cx);
             }),
         );
 
@@ -182,8 +181,8 @@ pub fn login_modal(root: &Root, cx: &mut Context<Root>) -> gpui::AnyElement {
             .flex()
             .items_center()
             .justify_center()
-            // 整层挡住底下的界面：悬停高亮、左右中键、滚轮、tooltip 一起挡，这才像真模态。
-            // 焦点也收在这层上，Esc/Enter 才收得到、全局快捷键才漏不下去。
+            // 同 close_prompt 的遮罩：整层把鼠标挡在弹窗上，悬停、点击、中键/滚轮、tooltip
+            // 都不漏到下面的界面；焦点也收在这层，Esc/Enter 收得到、全局快捷键漏不下去。
             .track_focus(&root.modal_focus)
             .key_context(crate::shortcuts::MODAL_CONTEXT)
             .occlude()
@@ -272,8 +271,7 @@ fn close_button(language: crate::ui::i18n::Language, cx: &mut Context<Root>) -> 
         language.text("关闭"),
         theme::text_muted(),
         |root, cx| {
-            root.login_modal_open = false;
-            cx.notify();
+            root.close_login_modal(cx);
         },
         cx,
     )
