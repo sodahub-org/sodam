@@ -2340,11 +2340,12 @@ impl Render for Root {
         let titlebar_anchor = self.titlebar_anchor.clone();
         // 弹窗是模态：开着就把焦点收进弹窗，让 Esc/Enter 先落到它身上，全局快捷键也被
         // `modal` 上下文挡掉。只在打开时收一次（`modal_focus_pending`），收过就不再抢，
-        // 弹窗内部怎么切焦点都不受影响。关掉后把焦点还回根元素，别停在已经不在树里的
-        // 句柄上，否则带谓词的快捷键会整片失效（gpui 的空上下文栈恒为 false）。
+        // 弹窗内部怎么切焦点都不受影响；但「当前窗口没有任何焦点元素」时也要收一次——
+        // 比如从托盘恢复出来的新窗口，焦点是空的，不收的话可见弹窗的 Esc/Enter 就收不到。
+        // 关掉后把焦点还回根元素，别停在已经不在树里的句柄上，否则带谓词的快捷键会整片失效。
         let modal_open = self.close_prompt.is_some() || self.login_modal_visible();
         if modal_open {
-            if std::mem::take(&mut self.modal_focus_pending) {
+            if std::mem::take(&mut self.modal_focus_pending) || window.focused(cx).is_none() {
                 window.focus(&self.modal_focus, cx);
             }
         } else if window.focused(cx).is_none() || self.modal_focus.is_focused(window) {
