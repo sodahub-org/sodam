@@ -5,6 +5,7 @@
 use crate::loop_probe::LoopProbe;
 use crate::ui::i18n::Language;
 use crate::ui::middle_drag::DragTarget;
+use crate::ui::player_bar::VOLUME_THUMB;
 use crate::ui::theme::{self, ThemeKind};
 use futures_lite::StreamExt;
 use gpui::prelude::*;
@@ -1248,14 +1249,18 @@ impl Root {
     }
 
     /// 把窗口 x 换成滑条轨道上的 0~1 比例。轨道宽高由画布测量，拿不到就没法换算。
+    ///
+    /// `thumb` 是滑块直径：可移动行程是「轨道宽 − 直径」，分子也要先扣掉半个滑块，
+    /// 这样按在滑块中心时比例正好等于当前值，第一帧不跳（#377）。
     fn track_fraction(
         slot: &Arc<std::sync::Mutex<Option<gpui::Bounds<gpui::Pixels>>>>,
         x: f32,
+        thumb: f32,
     ) -> Option<f32> {
         let (left, width) = slot.lock().ok().and_then(|value| {
             value.map(|rect| (f32::from(rect.left()), f32::from(rect.size.width)))
         })?;
-        sodam_core::drag_session::slider_fraction(left, width, x)
+        sodam_core::drag_session::slider_fraction(left, width, x, thumb)
     }
 
     /// 在音量条上按下：开始一次拖动会话，并把音量挪到按下的位置。
@@ -1264,7 +1269,7 @@ impl Root {
     pub(crate) fn begin_volume_drag(&mut self, x: f32) {
         self.volume_drag.begin(std::time::Instant::now());
         self.wake_heartbeat();
-        if let Some(ratio) = Self::track_fraction(&self.volume_track_bounds, x) {
+        if let Some(ratio) = Self::track_fraction(&self.volume_track_bounds, x, VOLUME_THUMB) {
             self.set_volume(ratio);
         }
     }
@@ -1289,7 +1294,8 @@ impl Root {
             return;
         }
         self.progress_drag.begin(std::time::Instant::now());
-        if let Some(fraction) = Self::track_fraction(&self.progress_track_bounds, x) {
+        // 进度条滑块贴着已播段右端走，换算不扣半径（thumb=0）；这块属于 #379，本票不动。
+        if let Some(fraction) = Self::track_fraction(&self.progress_track_bounds, x, 0.0) {
             self.progress_preview = Some(fraction);
         }
     }
@@ -1351,13 +1357,13 @@ impl Root {
     pub(crate) fn drag_sliders_move(&mut self, x: f32) -> bool {
         let mut changed = false;
         if self.volume_drag.scrubbing() {
-            if let Some(ratio) = Self::track_fraction(&self.volume_track_bounds, x) {
+            if let Some(ratio) = Self::track_fraction(&self.volume_track_bounds, x, VOLUME_THUMB) {
                 self.set_volume(ratio);
                 changed = true;
             }
         }
         if self.progress_drag.scrubbing() {
-            if let Some(fraction) = Self::track_fraction(&self.progress_track_bounds, x) {
+            if let Some(fraction) = Self::track_fraction(&self.progress_track_bounds, x, 0.0) {
                 self.progress_preview = Some(fraction);
                 changed = true;
             }
@@ -8193,9 +8199,9 @@ mod queue_switch_callback_tests {
         gpui::Point { x: px(x), y: px(y) }
     }
 
-    /// 两条滑条都按默认尺寸量好（音量 96×16、进度 300×14），省得每条用例各抄两行。
+    /// 两条滑条都按默认尺寸量好（音量 96×32 带命中带、进度 300×14），省得每条用例各抄两行。
     fn default_slider_tracks(root: &Root) {
-        slider_test_bounds(&root.volume_track_bounds, 0.0, 0.0, 96.0, 16.0);
+        slider_test_bounds(&root.volume_track_bounds, 0.0, 0.0, 96.0, 32.0);
         slider_test_bounds(&root.progress_track_bounds, 200.0, 0.0, 300.0, 14.0);
     }
 
@@ -8259,6 +8265,29 @@ mod queue_switch_callback_tests {
             );
             assert_eq!(root.progress_preview, None, "残留进度预览要清空");
             assert!(root.volume_drag.scrubbing(), "被按到的音量会话要保留");
+        });
+    }
+
+    /// 音量条映射：#377 修完之后，按在滑块中心音量不跳，按在轨道某点音量等于该点比例。
+    #[gpui::test]
+    async fn pressing_volume_maps_x_to_the_thumb_center(cx: &mut TestAppContext) {
+        let root = open_root(cx);
+        cx.update_entity(&root, |root, _cx| {
+            default_slider_tracks(root);
+            // 轨道宽 96、滑块 11：滑块中心从 5.5 走到 90.5，行程 85。
+            // 音量 0.5 时滑块中心在 5.5 + 85 * 0.5 = 48。
+            root.settings.set_volume(0.5);
+            root.begin_volume_drag(48.0);
+            assert!(
+                (root.settings.volume - 0.5).abs() < 1e-6,
+                "按在滑块中心，音量不该变"
+            );
+            // 按到 60% 的滑块中心（5.5 + 85 * 0.6 = 56.5），音量应变成 0.6。
+            root.begin_volume_drag(56.5);
+            assert!(
+                (root.settings.volume - 0.6).abs() < 1e-6,
+                "按在轨道某点，音量等于该点比例"
+            );
         });
     }
 

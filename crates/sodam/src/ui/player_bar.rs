@@ -15,7 +15,12 @@ use crate::ui::{icons, theme};
 
 /// 内联音量条宽度与滑块直径。
 const VOLUME_TRACK_W: f32 = 96.0;
-const VOLUME_THUMB: f32 = 11.0;
+/// 滑块直径。动作层算「指针 x → 音量」时也要用它扣掉半个滑块，所以对外可见。
+pub(crate) const VOLUME_THUMB: f32 = 11.0;
+/// 音量条命中带高度：轨道视觉居中，上下留白把可点范围撑到 32，别再只剩细细一条（#377）。
+const VOLUME_HIT_H: f32 = 32.0;
+/// 音量条轨道粗细。
+const VOLUME_TRACK_H: f32 = 3.0;
 /// 档位菜单宽度：最宽的一项是「自动」加它的说明，200 足够且不挤压播放条。
 const QUALITY_MENU_W: f32 = 200.0;
 
@@ -38,6 +43,9 @@ fn transport_button(
 ///
 /// 拖动会话的开与收都在根元素上：`on_mouse_down` 只负责「这次按压从滑条开始」，
 /// 之后的移动由根元素按窗口坐标续跟，松手（含落在滑条外）也在根上收尾（#379）。
+///
+/// 外层高度是命中带（[`VOLUME_HIT_H`] = 32），轨道和滑块按它居中，视觉位置与改前一致；
+/// 只是上下多出来的留白也算可点区，按下去更好按（#377）。
 fn volume_slider(root: &Root, cx: &mut Context<Root>) -> impl IntoElement {
     let volume = root.settings.volume;
     let filled = (VOLUME_TRACK_W - VOLUME_THUMB) * volume;
@@ -47,33 +55,33 @@ fn volume_slider(root: &Root, cx: &mut Context<Root>) -> impl IntoElement {
         .relative()
         .flex()
         .items_center()
-        .h(px(16.0))
+        .h(px(VOLUME_HIT_H))
         .w(px(VOLUME_TRACK_W))
         .flex_none()
         .child(
             div()
                 .absolute()
-                .top(px(6.5))
+                .top(px((VOLUME_HIT_H - VOLUME_TRACK_H) / 2.0))
                 .left(px(0.0))
                 .w(px(VOLUME_TRACK_W))
-                .h(px(3.0))
+                .h(px(VOLUME_TRACK_H))
                 .rounded(px(2.0))
                 .bg(theme::surface_hover()),
         )
         .child(
             div()
                 .absolute()
-                .top(px(6.5))
+                .top(px((VOLUME_HIT_H - VOLUME_TRACK_H) / 2.0))
                 .left(px(0.0))
                 .w(px(filled + VOLUME_THUMB / 2.0))
-                .h(px(3.0))
+                .h(px(VOLUME_TRACK_H))
                 .rounded(px(2.0))
                 .bg(theme::accent()),
         )
         .child(
             div()
                 .absolute()
-                .top(px((16.0 - VOLUME_THUMB) / 2.0))
+                .top(px((VOLUME_HIT_H - VOLUME_THUMB) / 2.0))
                 .left(px(filled))
                 .size(px(VOLUME_THUMB))
                 .rounded_full()
