@@ -5,6 +5,7 @@
 use crate::loop_probe::LoopProbe;
 use crate::ui::i18n::Language;
 use crate::ui::middle_drag::DragTarget;
+use crate::ui::player_bar::VOLUME_THUMB;
 use crate::ui::theme::{self, ThemeKind};
 use futures_lite::StreamExt;
 use gpui::prelude::*;
@@ -1248,14 +1249,18 @@ impl Root {
     }
 
     /// 把窗口 x 换成滑条轨道上的 0~1 比例。轨道宽高由画布测量，拿不到就没法换算。
+    ///
+    /// `thumb` 是滑块直径：可移动行程是「轨道宽 − 直径」，分子也要先扣掉半个滑块，
+    /// 这样按在滑块中心时比例正好等于当前值，第一帧不跳（#377）。
     fn track_fraction(
         slot: &Arc<std::sync::Mutex<Option<gpui::Bounds<gpui::Pixels>>>>,
         x: f32,
+        thumb: f32,
     ) -> Option<f32> {
         let (left, width) = slot.lock().ok().and_then(|value| {
             value.map(|rect| (f32::from(rect.left()), f32::from(rect.size.width)))
         })?;
-        sodam_core::drag_session::slider_fraction(left, width, x)
+        sodam_core::drag_session::slider_fraction(left, width, x, thumb)
     }
 
     /// 在音量条上按下：开始一次拖动会话，并把音量挪到按下的位置。
@@ -1264,7 +1269,7 @@ impl Root {
     pub(crate) fn begin_volume_drag(&mut self, x: f32) {
         self.volume_drag.begin(std::time::Instant::now());
         self.wake_heartbeat();
-        if let Some(ratio) = Self::track_fraction(&self.volume_track_bounds, x) {
+        if let Some(ratio) = Self::track_fraction(&self.volume_track_bounds, x, VOLUME_THUMB) {
             self.set_volume(ratio);
         }
     }
@@ -1289,7 +1294,9 @@ impl Root {
             return;
         }
         self.progress_drag.begin(std::time::Instant::now());
-        if let Some(fraction) = Self::track_fraction(&self.progress_track_bounds, x) {
+        // 进度条的滑块是贴着已播段右端走的 3px 小点，扣不扣半径都不影响手感，
+        // 所以传 0 沿用原来的换算。
+        if let Some(fraction) = Self::track_fraction(&self.progress_track_bounds, x, 0.0) {
             self.progress_preview = Some(fraction);
         }
     }
@@ -1351,13 +1358,13 @@ impl Root {
     pub(crate) fn drag_sliders_move(&mut self, x: f32) -> bool {
         let mut changed = false;
         if self.volume_drag.scrubbing() {
-            if let Some(ratio) = Self::track_fraction(&self.volume_track_bounds, x) {
+            if let Some(ratio) = Self::track_fraction(&self.volume_track_bounds, x, VOLUME_THUMB) {
                 self.set_volume(ratio);
                 changed = true;
             }
         }
         if self.progress_drag.scrubbing() {
-            if let Some(fraction) = Self::track_fraction(&self.progress_track_bounds, x) {
+            if let Some(fraction) = Self::track_fraction(&self.progress_track_bounds, x, 0.0) {
                 self.progress_preview = Some(fraction);
                 changed = true;
             }
@@ -7687,7 +7694,13 @@ mod tests {
             origin: Point { x: px(x), y: px(y) },
             size: size(px(w), px(h)),
         };
-        let volume = Some(bounds(0.0, 0.0, 96.0, 16.0));
+        // 音量条宽度和命中带都取 widget 的常量 / 主题，别手抄 96×32，改布局时用例跟着走。
+        let volume = Some(bounds(
+            0.0,
+            0.0,
+            crate::ui::player_bar::VOLUME_TRACK_W,
+            crate::ui::player_bar::VOLUME_HIT_H,
+        ));
         let progress = Some(bounds(200.0, 0.0, 300.0, 14.0));
         let on_volume = Point {
             x: px(50.0),
@@ -8193,9 +8206,18 @@ mod queue_switch_callback_tests {
         gpui::Point { x: px(x), y: px(y) }
     }
 
-    /// 两条滑条都按默认尺寸量好（音量 96×16、进度 300×14），省得每条用例各抄两行。
+    /// 两条滑条都按默认尺寸量好（音量宽度/命中带取 widget 常量、进度 300×14），省得每条用例各抄两行。
+    ///
+    /// 注意：命中带高度是布局常量（widget 里 `.h(px(hit))`），这里只按同一常量造 bounds，
+    /// 并没有用例守着它真实渲染出来是多少；命中带手感靠真机验收，别以为这里覆盖到了。
     fn default_slider_tracks(root: &Root) {
-        slider_test_bounds(&root.volume_track_bounds, 0.0, 0.0, 96.0, 16.0);
+        slider_test_bounds(
+            &root.volume_track_bounds,
+            0.0,
+            0.0,
+            crate::ui::player_bar::VOLUME_TRACK_W,
+            crate::ui::player_bar::VOLUME_HIT_H,
+        );
         slider_test_bounds(&root.progress_track_bounds, 200.0, 0.0, 300.0, 14.0);
     }
 
@@ -8259,6 +8281,32 @@ mod queue_switch_callback_tests {
             );
             assert_eq!(root.progress_preview, None, "残留进度预览要清空");
             assert!(root.volume_drag.scrubbing(), "被按到的音量会话要保留");
+        });
+    }
+
+    /// 音量条映射：#377 修完之后，按在滑块中心音量不跳，按在轨道某点音量等于该点比例。
+    #[gpui::test]
+    async fn pressing_volume_maps_x_to_the_thumb_center(cx: &mut TestAppContext) {
+        let root = open_root(cx);
+        cx.update_entity(&root, |root, _cx| {
+            default_slider_tracks(root);
+            // 直接用 widget 画滑块的那套几何算中心，别在用例里另抄一份公式。
+            let thumb = crate::ui::player_bar::VOLUME_THUMB;
+            let center = |v: f32| crate::ui::player_bar::volume_thumb_left(v) + thumb / 2.0;
+            // 特意用 0.25 这种偏轴音量：旧公式（忘了扣半个滑块）会把 center(0.25) 算偏到
+            // 约 0.279 而跳一下；新公式按在滑块中心应原样回到 0.25。
+            root.settings.set_volume(0.25);
+            root.begin_volume_drag(center(0.25));
+            assert!(
+                (root.settings.volume - 0.25).abs() < 1e-6,
+                "按在滑块中心，音量不该变"
+            );
+            // 按到 60% 的滑块中心，音量应变成 0.6。
+            root.begin_volume_drag(center(0.6));
+            assert!(
+                (root.settings.volume - 0.6).abs() < 1e-6,
+                "按在轨道某点，音量等于该点比例"
+            );
         });
     }
 

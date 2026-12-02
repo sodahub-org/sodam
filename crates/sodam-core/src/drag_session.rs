@@ -98,14 +98,23 @@ impl DragSession {
 
 /// 把窗口 x 换算成滑条轨道上的 0~1 比例。
 ///
-/// 轨道位置和宽度由画布测量后传进来；宽度拿不到有效值（未测量 / 退化成一个点）就返回
-/// `None`，调用方据此跳过本次换算。超出两端的值夹到 [0, 1]。
-pub fn slider_fraction(left: f32, width: f32, x: f32) -> Option<f32> {
-    // 宽度得是有限值且大于 1 个像素才能换算；NaN / 无穷 / 退化点都当作量不到。
-    if !width.is_finite() || width <= 1.0 {
+/// 轨道位置和宽度由画布测量后传进来，`thumb` 是滑块直径。滑块左右各占半个直径，
+/// 真正能走的行程是「轨道宽 − 滑块直径」；指针先减去半个滑块再除行程，按在滑块中心时
+/// 算出来的比例正好等于当前值，不会第一帧就跳（#377）。
+///
+/// 宽度 / 滑块量不到有效值（未测量、退化成点、滑块比轨道还宽）就返回 `None`，
+/// 调用方据此跳过本次换算。超出两端的值夹到 [0, 1]。
+pub fn slider_fraction(left: f32, width: f32, x: f32, thumb: f32) -> Option<f32> {
+    // 宽度和滑块都得是有限值；滑块不能是负数。
+    if !width.is_finite() || !thumb.is_finite() || thumb < 0.0 {
         return None;
     }
-    Some(((x - left) / width).clamp(0.0, 1.0))
+    let travel = width - thumb;
+    // 行程得大于 1 个像素才能换算；NaN / 无穷已挡在上面，这里只剩退化点。
+    if travel <= 1.0 {
+        return None;
+    }
+    Some(((x - left - thumb / 2.0) / travel).clamp(0.0, 1.0))
 }
 
 #[cfg(test)]
@@ -212,18 +221,68 @@ mod tests {
 
     #[test]
     fn fraction_maps_and_clamps_into_the_track() {
-        // 轨道从 x=100 起、宽 200：中点正好 0.5，两端外夹到 0 / 1。
-        assert_eq!(slider_fraction(100.0, 200.0, 200.0), Some(0.5));
-        assert_eq!(slider_fraction(100.0, 200.0, 50.0), Some(0.0), "左端外");
-        assert_eq!(slider_fraction(100.0, 200.0, 400.0), Some(1.0), "右端外");
-        assert_eq!(slider_fraction(100.0, 200.0, 100.0), Some(0.0), "正好左端");
-        assert_eq!(slider_fraction(100.0, 200.0, 300.0), Some(1.0), "正好右端");
+        // 轨道从 x=100 起、宽 200、不计滑块（thumb=0）：中点正好 0.5，两端外夹到 0 / 1。
+        assert_eq!(slider_fraction(100.0, 200.0, 200.0, 0.0), Some(0.5));
+        assert_eq!(
+            slider_fraction(100.0, 200.0, 50.0, 0.0),
+            Some(0.0),
+            "左端外"
+        );
+        assert_eq!(
+            slider_fraction(100.0, 200.0, 400.0, 0.0),
+            Some(1.0),
+            "右端外"
+        );
+        assert_eq!(
+            slider_fraction(100.0, 200.0, 100.0, 0.0),
+            Some(0.0),
+            "正好左端"
+        );
+        assert_eq!(
+            slider_fraction(100.0, 200.0, 300.0, 0.0),
+            Some(1.0),
+            "正好右端"
+        );
+    }
+
+    #[test]
+    fn fraction_keeps_the_thumb_center_under_the_pointer() {
+        // 音量条：轨道宽 96、滑块 11 —— 行程 85，滑块中心从 5.5 走到 90.5（#377）。
+        // 按在滑块中心不跳：贴左端 5.5 是 0，贴右端 90.5 是 1，正中间 48 是 0.5。
+        assert_eq!(slider_fraction(0.0, 96.0, 5.5, 11.0), Some(0.0));
+        assert_eq!(slider_fraction(0.0, 96.0, 90.5, 11.0), Some(1.0));
+        assert_eq!(slider_fraction(0.0, 96.0, 48.0, 11.0), Some(0.5));
+        // 两端外照旧夹住。
+        assert_eq!(slider_fraction(0.0, 96.0, -10.0, 11.0), Some(0.0), "左端外");
+        assert_eq!(slider_fraction(0.0, 96.0, 200.0, 11.0), Some(1.0), "右端外");
     }
 
     #[test]
     fn fraction_needs_a_usable_width() {
-        assert_eq!(slider_fraction(100.0, 0.0, 150.0), None, "宽度 0 没法换算");
-        assert_eq!(slider_fraction(100.0, 1.0, 150.0), None, "宽度 1 当退化点");
-        assert_eq!(slider_fraction(100.0, f32::NAN, 150.0), None, "宽度 NaN");
+        assert_eq!(
+            slider_fraction(100.0, 0.0, 150.0, 0.0),
+            None,
+            "宽度 0 没法换算"
+        );
+        assert_eq!(
+            slider_fraction(100.0, 1.0, 150.0, 0.0),
+            None,
+            "宽度 1 当退化点"
+        );
+        assert_eq!(
+            slider_fraction(100.0, f32::NAN, 150.0, 0.0),
+            None,
+            "宽度 NaN"
+        );
+        assert_eq!(
+            slider_fraction(100.0, 10.0, 105.0, 11.0),
+            None,
+            "滑块比轨道还宽，没有行程"
+        );
+        assert_eq!(
+            slider_fraction(100.0, 200.0, 150.0, f32::NAN),
+            None,
+            "滑块 NaN"
+        );
     }
 }
