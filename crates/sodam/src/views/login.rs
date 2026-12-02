@@ -154,6 +154,9 @@ pub fn login_modal(root: &Root, cx: &mut Context<Root>) -> gpui::AnyElement {
         }
     };
 
+    // 卡片自己挡住鼠标：点在卡片空白/内边距上别落到后面的遮罩上，把弹窗误关。
+    let card = div().flex().occlude().child(card);
+
     let scrim = div()
         .id("login-modal")
         .absolute()
@@ -173,11 +176,17 @@ pub fn login_modal(root: &Root, cx: &mut Context<Root>) -> gpui::AnyElement {
 
     deferred(
         div()
+            .id("login-modal-overlay")
             .absolute()
             .size_full()
             .flex()
             .items_center()
             .justify_center()
+            // 整层挡住底下的界面：悬停高亮、左右中键、滚轮、tooltip 一起挡，这才像真模态。
+            // 焦点也收在这层上，Esc/Enter 才收得到、全局快捷键才漏不下去。
+            .track_focus(&root.modal_focus)
+            .key_context(crate::shortcuts::MODAL_CONTEXT)
+            .occlude()
             .child(scrim)
             .child(card),
     )

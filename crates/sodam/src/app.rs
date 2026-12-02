@@ -508,6 +508,11 @@ pub struct Root {
     pub workspace_focus: FocusHandle,
     /// 设置页里的快捷键卡片：录制新组合键时持有焦点，并让播放绑定让路。
     pub shortcut_focus: FocusHandle,
+    /// 模态弹窗（关窗询问、登录二维码）的焦点。
+    ///
+    /// 弹窗一开就把焦点收进来：按键（Esc/Enter）落在弹窗上，全局播放快捷键也被
+    /// `!modal` 谓词挡掉；弹窗关掉再把焦点还给根元素，别停在已经不在树里的句柄上。
+    pub(crate) modal_focus: FocusHandle,
     /// 正在录制的动作（None = 没在录制）。
     pub shortcut_capture: Option<crate::shortcuts::Slot>,
     /// 录制时的行内提示（徽标键被拒、按键无法绑定）：下一次按键、取消或离开设置页都会清掉。
@@ -1017,6 +1022,7 @@ impl Root {
             search_focus_pending: false,
             workspace_focus: cx.focus_handle(),
             shortcut_focus: cx.focus_handle(),
+            modal_focus: cx.focus_handle(),
             shortcut_capture: None,
             shortcut_note: None,
             shortcuts_dirty: Arc::new(AtomicBool::new(false)),
@@ -2063,6 +2069,18 @@ impl Root {
         }
     }
 
+    /// Esc/Enter 收起当前模态：关窗询问走「取消」，登录二维码直接关掉。
+    ///
+    /// 两个弹窗里都没有破坏性默认动作，所以两者都只是把弹窗收起来。
+    pub(crate) fn dismiss_modal(&mut self, cx: &mut Context<Self>) {
+        if self.close_prompt.is_some() {
+            self.cancel_close_prompt(cx);
+        } else if self.login_modal_visible() {
+            self.login_modal_open = false;
+            cx.notify();
+        }
+    }
+
     /// 应用内主动退出（托盘「退出」、macOS ⌘Q）：先等设置写队列刷完，再真正退出（#198）。
     ///
     /// GPUI 只给 `on_app_quit` 的等待约 200ms；慢盘 / 杀软扫描 / 写锁被占时写不完。
@@ -2280,9 +2298,14 @@ impl Render for Root {
             )
         };
         let titlebar_anchor = self.titlebar_anchor.clone();
-        // 没有元素聚焦时把焦点收回根元素：gpui 的上下文栈取自聚焦节点的路径，
-        // 空栈会让带谓词的快捷键绑定（播放三键）全部失效。
-        if window.focused(cx).is_none() {
+        // 弹窗是模态：开着就把焦点收进弹窗，让 Esc/Enter 先落到它身上，全局快捷键也被
+        // `modal` 上下文挡掉。关掉后把焦点还回根元素——别停在一个已经不在树里的句柄上，
+        // 否则带谓词的快捷键会整片失效（gpui 的空上下文栈恒为 false）。
+        let modal_open = self.close_prompt.is_some() || self.login_modal_visible();
+        if modal_open {
+            window.focus(&self.modal_focus, cx);
+        } else if window.focused(cx).is_none() || self.modal_focus.is_focused(window) {
+            // 没有元素聚焦时把焦点收回根元素；刚关掉弹窗时也一样收回来。
             window.focus(&self.workspace_focus, cx);
         }
         // Ctrl+F 的焦点不在动作里落：从别的页过来时搜索框要到这一帧的渲染才进 dispatch
@@ -2566,7 +2589,9 @@ impl Render for Root {
                                         cx.notify();
                                     }
                                 }),
-                            ),
+                            )
+                            // 挡住鼠标，别让「点外面关菜单」这一下又穿透到下面的按钮上。
+                            .occlude(),
                     )
                     .with_priority(1),
                 )
