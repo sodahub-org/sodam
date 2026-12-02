@@ -367,6 +367,27 @@ pub(crate) struct ClosePrompt {
     pub(crate) remember: bool,
 }
 
+/// Esc/Enter 该收哪个弹窗：两个都开时关窗询问优先（它是关窗动作）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ModalDismissTarget {
+    ClosePrompt,
+    LoginModal,
+    None,
+}
+
+pub(crate) fn modal_dismiss_target(
+    close_prompt_open: bool,
+    login_modal_open: bool,
+) -> ModalDismissTarget {
+    if close_prompt_open {
+        ModalDismissTarget::ClosePrompt
+    } else if login_modal_open {
+        ModalDismissTarget::LoginModal
+    } else {
+        ModalDismissTarget::None
+    }
+}
+
 /// 根视图状态。
 pub struct Root {
     pub nav: Nav,
@@ -513,6 +534,8 @@ pub struct Root {
     /// 弹窗一开就把焦点收进来：按键（Esc/Enter）落在弹窗上，全局播放快捷键也被
     /// `!modal` 谓词挡掉；弹窗关掉再把焦点还给根元素，别停在已经不在树里的句柄上。
     pub(crate) modal_focus: FocusHandle,
+    /// 弹窗刚打开时置位，渲染收到一次焦点就清掉：只收一次，别每帧硬抢。
+    pub(crate) modal_focus_pending: bool,
     /// 正在录制的动作（None = 没在录制）。
     pub shortcut_capture: Option<crate::shortcuts::Slot>,
     /// 录制时的行内提示（徽标键被拒、按键无法绑定）：下一次按键、取消或离开设置页都会清掉。
@@ -1023,6 +1046,7 @@ impl Root {
             workspace_focus: cx.focus_handle(),
             shortcut_focus: cx.focus_handle(),
             modal_focus: cx.focus_handle(),
+            modal_focus_pending: false,
             shortcut_capture: None,
             shortcut_note: None,
             shortcuts_dirty: Arc::new(AtomicBool::new(false)),
@@ -2017,6 +2041,7 @@ impl Root {
                     // 真嫌烦的人可以在弹窗里勾上，那是他自己改的设置。
                     remember: false,
                 });
+                self.modal_focus_pending = true;
                 cx.notify();
                 false
             }
@@ -2033,6 +2058,7 @@ impl Root {
         let Some(prompt) = self.close_prompt.take() else {
             return;
         };
+        self.modal_focus_pending = false;
         // 记住的是用户点的那个；降级只对这一次关窗生效，别拿瞬时状态改掉偏好。
         if prompt.remember {
             self.settings.close_action = action.key().to_string();
@@ -2065,28 +2091,33 @@ impl Root {
     /// 关掉弹窗，什么都不做。
     pub(crate) fn cancel_close_prompt(&mut self, cx: &mut Context<Self>) {
         if self.close_prompt.take().is_some() {
+            self.modal_focus_pending = false;
             cx.notify();
         }
     }
 
-    /// 关掉登录弹窗的唯一出口：`dismiss_modal`、遮罩点击、关闭按钮都走这里，
-    /// 以后要加「关弹窗时取消轮询 / 清 LoginState」只改一处，不会漏。
+    /// 用户手动关掉登录弹窗（Esc / 点遮罩 / 关闭按钮）都走这里。
+    ///
+    /// 顺手换代把在飞的轮询作废：不然关了窗还每 6 秒问一次服务端，最长约 8 分钟，
+    /// 等于背着用户打网络（#383）。登录成功、登出那两处对 `login_modal_open` 的赋值
+    /// 是另一回事，不走这里。
     pub(crate) fn close_login_modal(&mut self, cx: &mut Context<Self>) {
         if self.login_modal_open {
             self.login_modal_open = false;
+            self.modal_focus_pending = false;
+            self.login_epoch = self.login_epoch.wrapping_add(1);
             cx.notify();
         }
     }
 
     /// Esc/Enter 收起当前模态：关窗询问走「取消」，登录二维码关掉。
     ///
-    /// 两个弹窗极少同开；真撞上时关窗询问优先（它是关窗动作，别被登录弹窗抢走）。
     /// 两个弹窗里都没有破坏性默认动作，所以 Enter 和 Esc 一样只是把弹窗收起来。
     pub(crate) fn dismiss_modal(&mut self, cx: &mut Context<Self>) {
-        if self.close_prompt.is_some() {
-            self.cancel_close_prompt(cx);
-        } else {
-            self.close_login_modal(cx);
+        match modal_dismiss_target(self.close_prompt.is_some(), self.login_modal_open) {
+            ModalDismissTarget::ClosePrompt => self.cancel_close_prompt(cx),
+            ModalDismissTarget::LoginModal => self.close_login_modal(cx),
+            ModalDismissTarget::None => {}
         }
     }
 
@@ -2308,12 +2339,12 @@ impl Render for Root {
         };
         let titlebar_anchor = self.titlebar_anchor.clone();
         // 弹窗是模态：开着就把焦点收进弹窗，让 Esc/Enter 先落到它身上，全局快捷键也被
-        // `modal` 上下文挡掉。只在焦点还没在弹窗上时才收，别每帧硬抢——将来弹窗里放输入框
-        // 也不至于打不了字。关掉后把焦点还回根元素，别停在已经不在树里的句柄上，否则
-        // 带谓词的快捷键会整片失效（gpui 的空上下文栈恒为 false）。
+        // `modal` 上下文挡掉。只在打开时收一次（`modal_focus_pending`），收过就不再抢，
+        // 弹窗内部怎么切焦点都不受影响。关掉后把焦点还回根元素，别停在已经不在树里的
+        // 句柄上，否则带谓词的快捷键会整片失效（gpui 的空上下文栈恒为 false）。
         let modal_open = self.close_prompt.is_some() || self.login_modal_visible();
         if modal_open {
-            if !self.modal_focus.is_focused(window) {
+            if std::mem::take(&mut self.modal_focus_pending) {
                 window.focus(&self.modal_focus, cx);
             }
         } else if window.focused(cx).is_none() || self.modal_focus.is_focused(window) {
@@ -2639,9 +2670,27 @@ impl Render for Root {
 #[cfg(test)]
 mod tests {
     use super::{
-        apply_verify_window_result, verify_window_step, CoverMailbox, VerifyWindowState,
-        VerifyWindowStep, COVER_MAILBOX_CAPACITY,
+        apply_verify_window_result, modal_dismiss_target, verify_window_step, CoverMailbox,
+        ModalDismissTarget, VerifyWindowState, VerifyWindowStep, COVER_MAILBOX_CAPACITY,
     };
+
+    /// 两个弹窗都开着时，Esc/Enter 先收关窗询问；只剩登录弹窗才收登录。
+    #[test]
+    fn dismiss_prefers_close_prompt_when_both_open() {
+        assert_eq!(
+            modal_dismiss_target(true, true),
+            ModalDismissTarget::ClosePrompt
+        );
+        assert_eq!(
+            modal_dismiss_target(true, false),
+            ModalDismissTarget::ClosePrompt
+        );
+        assert_eq!(
+            modal_dismiss_target(false, true),
+            ModalDismissTarget::LoginModal
+        );
+        assert_eq!(modal_dismiss_target(false, false), ModalDismissTarget::None);
+    }
 
     /// 渲染推一条需求，消费循环要被叫醒，`take` 一次拿干净。
     #[test]

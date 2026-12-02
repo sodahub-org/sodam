@@ -228,11 +228,15 @@ pub fn apply(cx: &mut App, settings: &Settings) {
 ///
 /// Esc 是「让我出去」，Enter 走安全项——两个弹窗里都没有破坏性默认动作，
 /// 所以 Enter 和 Esc 一样只是把弹窗收掉，不会顺手把「退出应用」点下去。
+fn modal_binding_specs() -> [&'static str; 2] {
+    ["escape", "enter"]
+}
+
 fn modal_bindings() -> Vec<KeyBinding> {
-    vec![
-        KeyBinding::new("escape", DismissModal, Some(MODAL_CONTEXT)),
-        KeyBinding::new("enter", DismissModal, Some(MODAL_CONTEXT)),
-    ]
+    modal_binding_specs()
+        .into_iter()
+        .map(|source| KeyBinding::new(source, DismissModal, Some(MODAL_CONTEXT)))
+        .collect()
 }
 
 /// 按配置生成三个播放动作的绑定。
@@ -258,13 +262,24 @@ fn push_binding<A: Action>(bindings: &mut Vec<KeyBinding>, source: &str, action:
 mod tests {
     use super::*;
 
-    /// 弹窗的 Esc/Enter 绑定要真能按（每个都是能解析的 keystroke），别成死绑定。
+    /// 弹窗的 Esc/Enter 必须真的绑到「modal 上下文 + DismissModal」，键串也不许写反。
     #[test]
-    fn modal_bindings_resolve_to_keystrokes() {
+    fn modal_bindings_target_dismiss_in_modal_context() {
+        let expected_context = gpui::KeyBindingContextPredicate::parse(MODAL_CONTEXT).unwrap();
+        assert_eq!(modal_binding_specs(), ["escape", "enter"]);
         let bindings = modal_bindings();
         assert_eq!(bindings.len(), 2);
         for binding in &bindings {
             assert_eq!(binding.keystrokes().len(), 1);
+            assert!(
+                binding.action().partial_eq(&DismissModal),
+                "弹窗键要绑到 DismissModal"
+            );
+            assert_eq!(
+                binding.predicate().as_deref(),
+                Some(&expected_context),
+                "弹窗键必须在 modal 上下文里"
+            );
         }
     }
 

@@ -1798,6 +1798,8 @@ impl Root {
     pub fn restart_login(&mut self, cx: &mut Context<Self>) {
         self.login_renewals = 0;
         self.login_refreshed_at = None;
+        // 弹窗刚打开：让渲染把焦点收进弹窗一次（见 Root::render 的 modal_focus_pending）。
+        self.modal_focus_pending = true;
         self.start_login(cx);
     }
 
