@@ -248,6 +248,8 @@ impl Language {
             "关闭窗口" => "Close Window",
             "快捷键" => "Shortcuts",
             "播放 / 暂停" => "Play / Pause",
+            "音量加" => "Volume up",
+            "音量减" => "Volume down",
             "重绑" => "Rebind",
             "恢复默认" => "Reset",
             "取消" => "Cancel",

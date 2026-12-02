@@ -1,4 +1,4 @@
-//! 设置页的快捷键卡片：展示三个播放动作的绑定，支持录制新组合键与恢复默认。
+//! 设置页的快捷键卡片：展示五个动作的绑定，支持录制新组合键与恢复默认。
 //!
 //! 录制期间卡片自己带上 `capturing` 上下文（见 `shortcuts`），
 //! 这样按下新组合键时不会顺带触发一次播放动作。
@@ -108,6 +108,8 @@ fn slot_label(root: &Root, slot: Slot) -> &'static str {
         Slot::Toggle => root.tr("播放 / 暂停"),
         Slot::Previous => root.tr("上一首"),
         Slot::Next => root.tr("下一首"),
+        Slot::VolumeUp => root.tr("音量加"),
+        Slot::VolumeDown => root.tr("音量减"),
     }
 }
 
@@ -137,6 +139,8 @@ fn shortcut_row(root: &Root, slot: Slot, cx: &mut Context<Root>) -> AnyElement {
         Slot::Toggle => "toggle",
         Slot::Previous => "previous",
         Slot::Next => "next",
+        Slot::VolumeUp => "volume-up",
+        Slot::VolumeDown => "volume-down",
     };
 
     let action_button = |id: String, label: &'static str, primary: bool| {
@@ -255,10 +259,16 @@ fn shortcut_row(root: &Root, slot: Slot, cx: &mut Context<Root>) -> AnyElement {
 /// 设置页 → 快捷键板块。
 pub(crate) fn section(root: &Root, cx: &mut Context<Root>) -> AnyElement {
     let capturing = root.shortcut_capture.is_some();
-    let rows: Vec<AnyElement> = [Slot::Toggle, Slot::Previous, Slot::Next]
-        .into_iter()
-        .map(|slot| shortcut_row(root, slot, cx))
-        .collect();
+    let rows: Vec<AnyElement> = [
+        Slot::Toggle,
+        Slot::Previous,
+        Slot::Next,
+        Slot::VolumeUp,
+        Slot::VolumeDown,
+    ]
+    .into_iter()
+    .map(|slot| shortcut_row(root, slot, cx))
+    .collect();
 
     div()
         .flex()

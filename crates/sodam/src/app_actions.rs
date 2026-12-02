@@ -1248,6 +1248,21 @@ impl Root {
         }
     }
 
+    /// 键盘快捷键调音量：按一次 ±`VOLUME_STEP`（5%），夹在 0~1 两端不环绕。
+    ///
+    /// 必须走 [`Self::set_volume`]：引擎输出、配置里的音量值（重启保持）、
+    /// 静音前音量记忆三件事都在那一条路径里做，单独喂引擎或直接赋
+    /// `settings.volume` 会让「声音变了但界面音量条不动」或静音记忆错乱。
+    ///
+    /// 与鼠标路径的差别只在改完补一次重绘：`set_volume` 不触发重绘，
+    /// 而暂停状态下心跳的重绘挂在「正在播放/加载中」条件上，等不到兜底（#384）。
+    /// 按住不放连续变化由系统按键重复驱动，不写自己的连发定时器。
+    pub fn adjust_volume(&mut self, delta: f32, cx: &mut Context<Self>) {
+        let target = (self.settings.volume + delta).clamp(0.0, 1.0);
+        self.set_volume(target);
+        cx.notify();
+    }
+
     /// 把窗口 x 换成滑条轨道上的 0~1 比例。轨道宽高由画布测量，拿不到就没法换算。
     ///
     /// `thumb` 是滑块直径：可移动行程是「轨道宽 − 直径」，分子也要先扣掉半个滑块，
@@ -5921,7 +5936,9 @@ impl Root {
         }
         let shortcuts_changed = old.shortcut_toggle != incoming.shortcut_toggle
             || old.shortcut_previous != incoming.shortcut_previous
-            || old.shortcut_next != incoming.shortcut_next;
+            || old.shortcut_next != incoming.shortcut_next
+            || old.shortcut_volume_up != incoming.shortcut_volume_up
+            || old.shortcut_volume_down != incoming.shortcut_volume_down;
         // 另算一份「音质变没变」不算第二张分类表：它只决定要不要按新意图重新预取，
         // 要不要重建会话由下面的 `session_inputs_differ` 统一判。
         let quality_changed =

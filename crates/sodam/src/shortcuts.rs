@@ -1,7 +1,10 @@
-//! 播放控制快捷键：`Space` 加一对「上一首 / 下一首」，可在设置页重绑。
+//! 播放控制与音量快捷键：`Space` 加一对「上一首 / 下一首」、一对「音量加 / 音量减」，
+//! 都可在设置页重绑。
 //!
 //! 默认值是分平台的（见 `sodam_core::config` 的注释）：macOS 用 `⌘←`/`⌘→`，
 //! 因为 `⌃←`/`⌃→` 被系统「切换桌面」抢先吃掉；其他平台用 `Ctrl+←`/`Ctrl+→`。
+//! 音量键与上一首/下一首成套：上/下箭头对左/右箭头，macOS `⌘↑`/`⌘↓`、其他平台
+//! `Ctrl+↑`/`Ctrl+↓`。
 //!
 //! 绑定写在 `!input && !capturing` 上下文上：
 //! * `input` —— 搜索框（见 `views::search`），打字时让路；
@@ -14,7 +17,10 @@ use gpui::{actions, Action, App, Entity, KeyBinding, Keystroke};
 use crate::app::Root;
 use sodam_core::Settings;
 
-actions!(sodam, [TogglePlayback, SongPrevious, SongNext]);
+actions!(
+    sodam,
+    [TogglePlayback, SongPrevious, SongNext, VolumeUp, VolumeDown]
+);
 
 /// 文本输入元素挂的 key context。
 pub const INPUT_CONTEXT: &str = "input";
@@ -39,16 +45,24 @@ pub(crate) const GLOBAL_CONTEXT: &str = "workspace && !input && !capturing";
 /// 所以要拦哪个键得先把它规范成具体写法，见下面的 `reserved_feature`。
 pub const FOCUS_SEARCH_SOURCE: &str = "secondary-f";
 
-/// 三个可重绑的播放动作。
+/// 五个可重绑的动作：三个播放控制 + 一对音量。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Slot {
     Toggle,
     Previous,
     Next,
+    VolumeUp,
+    VolumeDown,
 }
 
 impl Slot {
-    const ALL: [Self; 3] = [Self::Toggle, Self::Previous, Self::Next];
+    const ALL: [Self; 5] = [
+        Self::Toggle,
+        Self::Previous,
+        Self::Next,
+        Self::VolumeUp,
+        Self::VolumeDown,
+    ];
 }
 
 /// 录制候选键不能生效的原因。
@@ -68,6 +82,8 @@ pub fn keystroke_of(settings: &Settings, slot: Slot) -> &str {
         Slot::Toggle => settings.shortcut_toggle(),
         Slot::Previous => settings.shortcut_previous(),
         Slot::Next => settings.shortcut_next(),
+        Slot::VolumeUp => settings.shortcut_volume_up(),
+        Slot::VolumeDown => settings.shortcut_volume_down(),
     }
 }
 
@@ -77,6 +93,8 @@ pub fn configured_of(settings: &Settings, slot: Slot) -> &str {
         Slot::Toggle => &settings.shortcut_toggle,
         Slot::Previous => &settings.shortcut_previous,
         Slot::Next => &settings.shortcut_next,
+        Slot::VolumeUp => &settings.shortcut_volume_up,
+        Slot::VolumeDown => &settings.shortcut_volume_down,
     }
 }
 
@@ -90,6 +108,8 @@ pub fn set_keystroke(settings: &mut Settings, slot: Slot, keystroke: String) {
         Slot::Toggle => settings.shortcut_toggle = keystroke,
         Slot::Previous => settings.shortcut_previous = keystroke,
         Slot::Next => settings.shortcut_next = keystroke,
+        Slot::VolumeUp => settings.shortcut_volume_up = keystroke,
+        Slot::VolumeDown => settings.shortcut_volume_down = keystroke,
     }
 }
 
@@ -189,6 +209,22 @@ pub fn install(cx: &mut App, settings: &Settings, root: Entity<Root>) {
             root.update(cx, |root, cx| root.next_track(cx));
         }
     });
+    cx.on_action({
+        let root = root.clone();
+        move |_: &VolumeUp, cx: &mut App| {
+            root.update(cx, |root, cx| {
+                root.adjust_volume(sodam_core::config::VOLUME_STEP, cx)
+            });
+        }
+    });
+    cx.on_action({
+        let root = root.clone();
+        move |_: &VolumeDown, cx: &mut App| {
+            root.update(cx, |root, cx| {
+                root.adjust_volume(-sodam_core::config::VOLUME_STEP, cx)
+            });
+        }
+    });
 
     apply(cx, settings);
 }
@@ -207,15 +243,17 @@ pub fn apply(cx: &mut App, settings: &Settings) {
     cx.bind_keys(bindings(settings));
 }
 
-/// 按配置生成三个播放动作的绑定。
+/// 按配置生成五个动作的绑定。
 ///
-/// 坏值只丢它自己那一条，另外两条照常生效：`KeyBinding::new` 解析失败会 panic，
+/// 坏值只丢它自己那一条，另外几条照常生效：`KeyBinding::new` 解析失败会 panic，
 /// 而这个字符串来自用户可以手改的 `config.json`（设置页还给了「打开配置文件」入口）。
 fn bindings(settings: &Settings) -> Vec<KeyBinding> {
-    let mut bindings = Vec::with_capacity(3);
+    let mut bindings = Vec::with_capacity(5);
     push_binding(&mut bindings, settings.shortcut_toggle(), TogglePlayback);
     push_binding(&mut bindings, settings.shortcut_previous(), SongPrevious);
     push_binding(&mut bindings, settings.shortcut_next(), SongNext);
+    push_binding(&mut bindings, settings.shortcut_volume_up(), VolumeUp);
+    push_binding(&mut bindings, settings.shortcut_volume_down(), VolumeDown);
     bindings
 }
 
@@ -285,7 +323,7 @@ mod tests {
         assert!(is_bindable_source("secondary-left"));
     }
 
-    /// 一条坏值只作废它自己：另外两个动作照常绑上，且全程不 panic。
+    /// 一条坏值只作废它自己：另外四个动作照常绑上，且全程不 panic。
     #[test]
     fn one_bad_value_drops_only_its_own_binding() {
         let settings = Settings {
@@ -296,14 +334,16 @@ mod tests {
         };
         assert_eq!(
             bindings(&settings).len(),
-            2,
-            "坏掉的上一首被跳过，播放/暂停与下一首仍在"
+            4,
+            "坏掉的上一首被跳过，其余四个动作仍在"
         );
 
         let all_bad = Settings {
             shortcut_toggle: "⌘Q".into(),
             shortcut_previous: "^←".into(),
             shortcut_next: "⊞".into(),
+            shortcut_volume_up: "⌘←".into(),
+            shortcut_volume_down: "⌘→".into(),
             ..Default::default()
         };
         assert!(bindings(&all_bad).is_empty());
@@ -350,11 +390,41 @@ mod tests {
 
     #[test]
     fn same_slot_can_be_recorded_again() {
-        let settings = settings_with("ctrl-up", "");
+        // 用没人占用的键：默认音量加在非 macOS 上就是 ctrl-up，拿它测会撞上音量槽位。
+        let settings = settings_with("alt-k", "");
+        assert_eq!(shortcut_conflict(&settings, Slot::Previous, "alt-k"), None);
+    }
+
+    /// 音量键与播放键互相挡：默认配置下把音量加绑成「上一首」的键会被拒。
+    #[test]
+    fn volume_slots_reject_playback_shortcuts_and_vice_versa() {
+        let settings = Settings::default();
+        // 默认音量加 = ctrl-up / cmd-up；把它绑到上一首槽位上应当报冲突。
+        let volume_up_default = if cfg!(target_os = "macos") {
+            "cmd-up"
+        } else {
+            "ctrl-up"
+        };
         assert_eq!(
-            shortcut_conflict(&settings, Slot::Previous, "ctrl-up"),
-            None
+            shortcut_conflict(&settings, Slot::Previous, volume_up_default),
+            Some(ShortcutConflict::Playback(Slot::VolumeUp))
         );
+        assert_eq!(
+            shortcut_conflict(&settings, Slot::VolumeUp, "space"),
+            Some(ShortcutConflict::Playback(Slot::Toggle))
+        );
+        // 音量加与音量减之间同样互斥。
+        let volume_down_default = if cfg!(target_os = "macos") {
+            "cmd-down"
+        } else {
+            "ctrl-down"
+        };
+        assert_eq!(
+            shortcut_conflict(&settings, Slot::VolumeUp, volume_down_default),
+            Some(ShortcutConflict::Playback(Slot::VolumeDown))
+        );
+        // 没人占用的键照常可绑。
+        assert_eq!(shortcut_conflict(&settings, Slot::VolumeUp, "alt-k"), None);
     }
 
     #[cfg(target_os = "macos")]
