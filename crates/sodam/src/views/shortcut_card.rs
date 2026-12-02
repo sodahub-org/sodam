@@ -148,14 +148,23 @@ fn shortcut_row(root: &Root, slot: Slot, cx: &mut Context<Root>) -> AnyElement {
         display_keystroke(stored)
     };
     let customized = shortcuts::is_customized(&root.settings, slot);
-    // 提示长在出问题的这一行上（`status` 现在没有任何渲染出口，见 #40）：录制期的拒绝原因，
-    // 以及配置里已有的坏值（手改 config.json、或旧版本存下的符号形式）——后者不绑也不崩。
-    let note = match (capturing, root.shortcut_note) {
-        (true, Some(note)) => Some(root.tr(note)),
-        (false, _) if !shortcuts::is_bindable_source(stored) => {
-            Some(root.tr("这一行的按键无法解析，未生效"))
+    // 提示长在出问题的这一行上（`status` 现在没有任何渲染出口，见 #40）：录制期的拒绝原因、
+    // 配置里已有的坏值（手改 config.json、或旧版本存下的符号形式）——后者不绑也不崩；
+    // 以及加载时被撞车让路的键（键是哑巴，行上得说得出）。
+    let note: Option<String> = if capturing {
+        root.shortcut_note.map(|note| root.tr(note).to_string())
+    } else if !shortcuts::is_bindable_source(stored) {
+        Some(root.tr("这一行的按键无法解析，未生效").to_string())
+    } else if let Some(conflict) = shortcuts::shortcut_conflict(&root.settings, slot, stored) {
+        match conflict {
+            shortcuts::ShortcutConflict::Playback(other) => Some(root.localized(
+                "这个键已被「{}」占用，现在没生效",
+                &[slot_label(root, other).to_string()],
+            )),
+            _ => Some(root.tr("这一行的键被占用，现在没生效").to_string()),
         }
-        _ => None,
+    } else {
+        None
     };
 
     // 五行必须各有各的 id：gpui 的 `Div::id` 直接把传入值当 ElementId，不混父路径也不报错，
@@ -263,35 +272,32 @@ fn shortcut_row(root: &Root, slot: Slot, cx: &mut Context<Root>) -> AnyElement {
                         )
                         .on_click(cx.listener(
                             move |root, _event: &ClickEvent, _window, cx| {
-                                // 恢复默认也可能撞车：先前把别的动作绑到了这个默认键上
-                                // （比如音量加挪走后「下一首」占了 ctrl-up，再恢复默认就重叠）。
-                                // 先查再写，撞了就拒绝并提示。
-                                if let Some(conflict) = shortcuts::shortcut_conflict(
-                                    &root.settings,
-                                    slot,
-                                    shortcuts::default_of(slot),
-                                ) {
-                                    let message = conflict_message(root, conflict);
-                                    root.set_status_text(message.clone());
-                                    root.push_message_once(
-                                        crate::ui::message::MessageKind::Warning,
-                                        message,
-                                        Some(crate::ui::message::DEFAULT_DURATION),
-                                        "shortcut-conflict",
-                                    );
-                                    cx.notify();
-                                    return;
+                                // 恢复默认也可能撞车（先前把别的动作绑到了这个默认键上），
+                                // 撞了就拒绝并提示；没撞才清空字段。
+                                match shortcuts::reset_shortcut(&mut root.settings, slot) {
+                                    Err(conflict) => {
+                                        let message = conflict_message(root, conflict);
+                                        root.set_status_text(message.clone());
+                                        root.push_message_once(
+                                            crate::ui::message::MessageKind::Warning,
+                                            message,
+                                            Some(crate::ui::message::DEFAULT_DURATION),
+                                            "shortcut-conflict",
+                                        );
+                                        cx.notify();
+                                    }
+                                    Ok(()) => {
+                                        root.shortcuts_dirty.store(true, Ordering::Release);
+                                        root.save_settings();
+                                        let status = if root.language.is_zh() {
+                                            root.tr("快捷键已恢复默认").to_string()
+                                        } else {
+                                            root.tr("Shortcut reset to default").to_string()
+                                        };
+                                        root.set_status_text(status);
+                                        cx.notify();
+                                    }
                                 }
-                                shortcuts::set_keystroke(&mut root.settings, slot, String::new());
-                                root.shortcuts_dirty.store(true, Ordering::Release);
-                                root.save_settings();
-                                let status = if root.language.is_zh() {
-                                    root.tr("快捷键已恢复默认").to_string()
-                                } else {
-                                    root.tr("Shortcut reset to default").to_string()
-                                };
-                                root.set_status_text(status);
-                                cx.notify();
                             },
                         )),
                     )

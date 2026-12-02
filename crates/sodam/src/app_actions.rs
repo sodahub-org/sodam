@@ -8323,36 +8323,36 @@ mod queue_switch_callback_tests {
     }
 
     /// 音量快捷键：加一档夹在 1、减一档夹在 0，不环绕；静音前音量记忆不乱。
+    ///
+    /// 步长用 `shortcuts::VOLUME_STEP` 而不是字面量：改常量时这条用例跟着变。
     #[gpui::test]
     async fn adjust_volume_clamps_and_keeps_pre_mute(cx: &mut TestAppContext) {
+        let step = crate::shortcuts::VOLUME_STEP;
         let root = open_root(cx);
         cx.update_entity(&root, |root, cx| {
-            root.settings.set_volume(0.98);
-            root.adjust_volume(0.05, cx);
+            root.settings.set_volume(1.0 - step / 2.0);
+            root.adjust_volume(step, cx);
             assert!(
                 (root.settings.volume - 1.0).abs() < 1e-6,
-                "0.98 再加一档应停在 1，不环绕"
+                "再加一档应停在 1，不环绕"
             );
-            root.adjust_volume(-0.05, cx);
+            root.adjust_volume(-step, cx);
             assert!(
-                (root.settings.volume - 0.95).abs() < 1e-6,
-                "从 1 减一档是 0.95"
+                (root.settings.volume - (1.0 - step)).abs() < 1e-6,
+                "从 1 减一档是 1 减步长"
             );
             // 按到底：volume_before_mute 保留最后一个非零档，点喇叭回到它。
-            root.settings.set_volume(0.03);
-            root.adjust_volume(-0.05, cx);
+            root.settings.set_volume(step / 2.0);
+            root.adjust_volume(-step, cx);
+            assert!((root.settings.volume - 0.0).abs() < 1e-6, "再减一档夹在 0");
             assert!(
-                (root.settings.volume - 0.0).abs() < 1e-6,
-                "0.03 再减一档夹在 0"
-            );
-            assert!(
-                (root.settings.volume_before_mute - 0.03).abs() < 1e-6,
+                (root.settings.volume_before_mute - step / 2.0).abs() < 1e-6,
                 "按到 0 不更新静音前音量"
             );
-            root.adjust_volume(0.05, cx);
+            root.adjust_volume(step, cx);
             assert!(
-                (root.settings.volume - 0.05).abs() < 1e-6,
-                "从 0 加一档回到 0.05"
+                (root.settings.volume - step).abs() < 1e-6,
+                "从 0 加一档回到步长"
             );
         });
     }

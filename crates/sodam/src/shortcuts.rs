@@ -25,7 +25,7 @@ actions!(
 /// 音量快捷键每按一次的步长（0.05 = 5%），夹在 0~1 两端不环绕。
 ///
 /// 只约束键盘路径；拖滑条走的是连续比例，没有步长。调完都走 `set_volume`。
-const VOLUME_STEP: f32 = 0.05;
+pub const VOLUME_STEP: f32 = 0.05;
 
 /// 文本输入元素挂的 key context。
 pub const INPUT_CONTEXT: &str = "input";
@@ -250,10 +250,7 @@ pub fn apply(cx: &mut App, settings: &Settings) {
 /// 坏值只丢它自己那一条，另外几条照常生效：`KeyBinding::new` 解析失败会 panic，
 /// 而这个字符串来自用户可以手改的 `config.json`（设置页还给了「打开配置文件」入口）。
 ///
-/// 音量两条注册前过 [`volume_key_is_bindable`]：升级前自绑过「上一首 / 下一首」的用户
-/// 可能已把 `ctrl-up` / `ctrl-down` 用掉了（音量字段是老配置里没有的），不查的话同一
-/// 键位会有两条绑定、其中一个动作失灵。撞车时让路的是音量键——播放键是用户既有配置，
-/// 保留它；设置页里那行按「重绑」换个键即可恢复。
+/// 音量键撞上已有绑定就不注册，让路给播放键（用户既有配置优先）。
 fn bindings(settings: &Settings) -> Vec<KeyBinding> {
     let mut bindings = Vec::with_capacity(5);
     push_binding(&mut bindings, settings.shortcut_toggle(), TogglePlayback);
@@ -278,14 +275,17 @@ fn volume_key_is_bindable(settings: &Settings, slot: Slot) -> bool {
     is_bindable_source(source) && shortcut_conflict(settings, slot, source).is_none()
 }
 
-/// 某个动作的内置默认键（「恢复默认」按钮拿它做冲突检查）。
-pub fn default_of(slot: Slot) -> &'static str {
-    match slot {
-        Slot::Toggle => sodam_core::config::DEFAULT_SHORTCUT_TOGGLE,
-        Slot::Previous => sodam_core::config::DEFAULT_SHORTCUT_PREVIOUS,
-        Slot::Next => sodam_core::config::DEFAULT_SHORTCUT_NEXT,
-        Slot::VolumeUp => sodam_core::config::DEFAULT_SHORTCUT_VOLUME_UP,
-        Slot::VolumeDown => sodam_core::config::DEFAULT_SHORTCUT_VOLUME_DOWN,
+/// 「恢复默认」：先查默认键冲突，撞了就拒绝（Err）；没撞才清空字段。
+///
+/// 默认键就是「配置清空后的生效值」，直接拿 `Settings::default()` 问 `keystroke_of`。
+pub fn reset_shortcut(settings: &mut Settings, slot: Slot) -> Result<(), ShortcutConflict> {
+    let default = keystroke_of(&Settings::default(), slot);
+    match shortcut_conflict(settings, slot, default) {
+        Some(conflict) => Err(conflict),
+        None => {
+            set_keystroke(settings, slot, String::new());
+            Ok(())
+        }
     }
 }
 
@@ -458,29 +458,46 @@ mod tests {
         };
         assert!(!volume_key_is_bindable(&bad, Slot::VolumeUp));
         assert!(volume_key_is_bindable(&bad, Slot::VolumeDown));
-        // 升级场景：老配置把上一首自绑成 ctrl-up，音量默认也是 ctrl-up——音量加让路。
+        // 升级场景：老配置把上一首自绑成「音量加的默认键」，音量加让路（跨平台成立）。
         let upgraded = Settings {
-            shortcut_previous: "ctrl-up".into(),
+            shortcut_previous: settings.shortcut_volume_up().to_string(),
             ..Default::default()
         };
         assert!(
             !volume_key_is_bindable(&upgraded, Slot::VolumeUp),
-            "ctrl-up 已被上一首占用，音量加不注册"
+            "上一首占了音量加的默认键，音量加不注册"
         );
         assert!(volume_key_is_bindable(&upgraded, Slot::VolumeDown));
-        // 「恢复默认」要查冲突的那个键就是内置默认（分平台）。
+    }
+
+    /// 「恢复默认」：默认键被别的动作占着就拒绝（字段不动），没占才清空。
+    #[test]
+    fn reset_shortcut_rejects_when_default_is_taken() {
+        // 撞车：上一首占着音量加的默认键。
+        let mut taken = Settings {
+            shortcut_previous: Settings::default().shortcut_volume_up().to_string(),
+            ..Default::default()
+        };
         assert_eq!(
-            default_of(Slot::Toggle),
-            sodam_core::config::DEFAULT_SHORTCUT_TOGGLE
+            reset_shortcut(&mut taken, Slot::VolumeUp),
+            Err(ShortcutConflict::Playback(Slot::Previous))
         );
         assert_eq!(
-            default_of(Slot::VolumeUp),
-            sodam_core::config::DEFAULT_SHORTCUT_VOLUME_UP
+            taken.shortcut_volume_up, "",
+            "撞车时字段不能被清空（本来就是空串，恢复默认等于没变化）"
         );
         assert_eq!(
-            default_of(Slot::VolumeDown),
-            sodam_core::config::DEFAULT_SHORTCUT_VOLUME_DOWN
+            taken.shortcut_previous,
+            taken.shortcut_volume_up().to_string()
         );
+
+        // 不撞车：清空字段，恢复默认生效。
+        let mut free = Settings {
+            shortcut_volume_up: "alt-up".into(),
+            ..Default::default()
+        };
+        assert_eq!(reset_shortcut(&mut free, Slot::VolumeUp), Ok(()));
+        assert_eq!(free.shortcut_volume_up, "");
     }
 
     #[cfg(target_os = "macos")]
