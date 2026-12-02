@@ -25,7 +25,7 @@ actions!(
 /// 音量快捷键每按一次的步长（0.05 = 5%），夹在 0~1 两端不环绕。
 ///
 /// 只约束键盘路径；拖滑条走的是连续比例，没有步长。调完都走 `set_volume`。
-pub const VOLUME_STEP: f32 = 0.05;
+pub(crate) const VOLUME_STEP: f32 = 0.05;
 
 /// 文本输入元素挂的 key context。
 pub const INPUT_CONTEXT: &str = "input";
@@ -277,16 +277,27 @@ fn volume_key_is_bindable(settings: &Settings, slot: Slot) -> bool {
 
 /// 「恢复默认」：先查默认键冲突，撞了就拒绝（Err）；没撞才清空字段。
 ///
-/// 默认键就是「配置清空后的生效值」，直接拿 `Settings::default()` 问 `keystroke_of`。
+/// 默认键就是「配置清空后的生效值」。
 pub fn reset_shortcut(settings: &mut Settings, slot: Slot) -> Result<(), ShortcutConflict> {
-    // 默认键 = 配置清空后的生效值；先算成 owned 串再查，免得借用临时 Settings。
-    let default = keystroke_of(&Settings::default(), slot).to_string();
-    match shortcut_conflict(settings, slot, &default) {
+    let defaults = Settings::default();
+    let default_key = keystroke_of(&defaults, slot);
+    match shortcut_conflict(settings, slot, default_key) {
         Some(conflict) => Err(conflict),
         None => {
             set_keystroke(settings, slot, String::new());
             Ok(())
         }
+    }
+}
+
+/// 这个槽位的键现在是否真的注册着：音量键可能被撞车让路，其余恒 true。
+///
+/// 设置页拿它决定「被占用」提示只给真正会哑掉的行——播放键恒注册，
+/// 给它们提示等于指着没哑的那行让用户改错对象。
+pub(crate) fn is_active(settings: &Settings, slot: Slot) -> bool {
+    match slot {
+        Slot::VolumeUp | Slot::VolumeDown => volume_key_is_bindable(settings, slot),
+        _ => true,
     }
 }
 
@@ -474,22 +485,22 @@ mod tests {
     /// 「恢复默认」：默认键被别的动作占着就拒绝（字段不动），没占才清空。
     #[test]
     fn reset_shortcut_rejects_when_default_is_taken() {
-        // 撞车：上一首占着音量加的默认键。
+        // 撞车：上一首占着音量加的默认键；音量加字段先塞个非默认值，
+        // 拒绝后必须原样留着——不然这条用例抓不住「错着清空」。
         let mut taken = Settings {
             shortcut_previous: Settings::default().shortcut_volume_up().to_string(),
+            shortcut_volume_up: "alt-up".into(),
             ..Default::default()
         };
         assert_eq!(
             reset_shortcut(&mut taken, Slot::VolumeUp),
             Err(ShortcutConflict::Playback(Slot::Previous))
         );
-        assert_eq!(
-            taken.shortcut_volume_up, "",
-            "撞车时字段不能被清空（本来就是空串，恢复默认等于没变化）"
-        );
+        assert_eq!(taken.shortcut_volume_up, "alt-up", "撞车时字段不能被清");
         assert_eq!(
             taken.shortcut_previous,
-            taken.shortcut_volume_up().to_string()
+            Settings::default().shortcut_volume_up(),
+            "上一首没被动过"
         );
 
         // 不撞车：清空字段，恢复默认生效。

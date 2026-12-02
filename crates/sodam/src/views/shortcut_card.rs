@@ -149,22 +149,31 @@ fn shortcut_row(root: &Root, slot: Slot, cx: &mut Context<Root>) -> AnyElement {
     };
     let customized = shortcuts::is_customized(&root.settings, slot);
     // 提示长在出问题的这一行上（`status` 现在没有任何渲染出口，见 #40）：录制期的拒绝原因、
-    // 配置里已有的坏值（手改 config.json、或旧版本存下的符号形式）——后者不绑也不崩；
-    // 以及加载时被撞车让路的键（键是哑巴，行上得说得出）。
+    // 配置里已有的坏值——后者不绑也不崩；以及加载时被撞车让路的键（键是哑巴，行上得说得出）。
+    // 只有音量键可能被让路，播放键恒注册，提示只给前者，免得指着没哑的那行让用户改错对象。
     let note: Option<String> = if capturing {
         root.shortcut_note.map(|note| root.tr(note).to_string())
-    } else if !shortcuts::is_bindable_source(stored) {
-        Some(root.tr("这一行的按键无法解析，未生效").to_string())
-    } else if let Some(conflict) = shortcuts::shortcut_conflict(&root.settings, slot, stored) {
-        match conflict {
-            shortcuts::ShortcutConflict::Playback(other) => Some(root.localized(
-                "这个键已被「{}」占用，现在没生效",
-                &[slot_label(root, other).to_string()],
-            )),
-            _ => Some(root.tr("这一行的键被占用，现在没生效").to_string()),
-        }
     } else {
-        None
+        let conflict = if shortcuts::is_active(&root.settings, slot) {
+            None
+        } else {
+            shortcuts::shortcut_conflict(&root.settings, slot, stored)
+        };
+        match conflict {
+            // 复用录制路径的冲突文案，只加「现在没生效」后缀，不另起词条。
+            Some(conflict) => {
+                let taken = conflict_message(root, conflict);
+                if root.language.is_zh() {
+                    Some(format!("{taken}，现在没生效"))
+                } else {
+                    Some(format!("{taken} and is not active"))
+                }
+            }
+            None if !shortcuts::is_bindable_source(stored) => {
+                Some(root.tr("这一行的按键无法解析，未生效").to_string())
+            }
+            None => None,
+        }
     };
 
     // 五行必须各有各的 id：gpui 的 `Div::id` 直接把传入值当 ElementId，不混父路径也不报错，
