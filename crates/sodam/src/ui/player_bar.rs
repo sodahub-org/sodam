@@ -13,7 +13,7 @@ use crate::app::Root;
 use crate::ui::artwork::{cover, icon_button};
 use crate::ui::{icons, theme};
 
-/// 内联音量条宽度与滑块直径。
+/// 内联音量条宽度。
 const VOLUME_TRACK_W: f32 = 96.0;
 /// 滑块直径。动作层算「指针 x → 音量」时也要用它扣掉半个滑块，所以对外可见。
 pub(crate) const VOLUME_THUMB: f32 = 11.0;

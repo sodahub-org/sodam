@@ -7693,7 +7693,8 @@ mod tests {
             origin: Point { x: px(x), y: px(y) },
             size: size(px(w), px(h)),
         };
-        let volume = Some(bounds(0.0, 0.0, 96.0, 16.0));
+        // 音量条实际命中带是 96×32（#377），这里照实际尺寸来，别再用旧的 16。
+        let volume = Some(bounds(0.0, 0.0, 96.0, 32.0));
         let progress = Some(bounds(200.0, 0.0, 300.0, 14.0));
         let on_volume = Point {
             x: px(50.0),
@@ -8275,11 +8276,12 @@ mod queue_switch_callback_tests {
         cx.update_entity(&root, |root, _cx| {
             default_slider_tracks(root);
             // 轨道宽 96、滑块 11：滑块中心从 5.5 走到 90.5，行程 85。
-            // 音量 0.5 时滑块中心在 5.5 + 85 * 0.5 = 48。
-            root.settings.set_volume(0.5);
-            root.begin_volume_drag(48.0);
+            // 特意用 0.25 这种偏轴音量：旧公式（忘了扣半个滑块）会把 26.75 算成 26.75/96≈0.279
+            // 而跳一下；新公式按在滑块中心 5.5 + 85 * 0.25 = 26.75 应原样回到 0.25。
+            root.settings.set_volume(0.25);
+            root.begin_volume_drag(26.75);
             assert!(
-                (root.settings.volume - 0.5).abs() < 1e-6,
+                (root.settings.volume - 0.25).abs() < 1e-6,
                 "按在滑块中心，音量不该变"
             );
             // 按到 60% 的滑块中心（5.5 + 85 * 0.6 = 56.5），音量应变成 0.6。
