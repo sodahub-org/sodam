@@ -1,6 +1,6 @@
 cask "sodam" do
   version "0.4.2"
-  sha256 "5ca6dde182d04414e20184e5c44100a467fea0e5f3e5f1e775b38c41d0ede56d"
+  sha256 "4db134e4a1bb9f697ec38a322debe7b8f251747a3b8fee53cd8fcd006bf615f1"
 
   url "https://github.com/sodahub-org/sodam/releases/download/v#{version}/sodam-#{version}-macos-aarch64.zip"
   name "SodaM"
