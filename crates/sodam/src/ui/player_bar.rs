@@ -19,8 +19,8 @@ pub(crate) const VOLUME_TRACK_W: f32 = 96.0;
 pub(crate) const VOLUME_THUMB: f32 = 11.0;
 /// 音量条轨道粗细。
 const VOLUME_TRACK_H: f32 = 3.0;
-/// 音量条命中带高度：按下去好按的那段可点范围。数值跟主题小控件尺寸走，但用途单列，
-/// 免得以后调图标按钮尺寸把命中带一起带跑。测试也按它造 bounds。
+/// 音量条命中带高度：按下去好按的那段可点范围。
+/// 直接取主题小控件尺寸（和旁边的音量图标按钮齐平）；要单独调命中带就改这一处。
 pub(crate) const VOLUME_HIT_H: f32 = theme::size::CONTROL_SM;
 /// 档位菜单宽度：最宽的一项是「自动」加它的说明，200 足够且不挤压播放条。
 const QUALITY_MENU_W: f32 = 200.0;

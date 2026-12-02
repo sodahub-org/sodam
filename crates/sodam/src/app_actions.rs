@@ -8207,6 +8207,9 @@ mod queue_switch_callback_tests {
     }
 
     /// 两条滑条都按默认尺寸量好（音量宽度/命中带取 widget 常量、进度 300×14），省得每条用例各抄两行。
+    ///
+    /// 注意：命中带高度是布局常量（widget 里 `.h(px(hit))`），这里只按同一常量造 bounds，
+    /// 并没有用例守着它真实渲染出来是多少；命中带手感靠真机验收，别以为这里覆盖到了。
     fn default_slider_tracks(root: &Root) {
         slider_test_bounds(
             &root.volume_track_bounds,
