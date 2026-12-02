@@ -504,7 +504,11 @@ pub(crate) fn lyrics_view(root: &Root, window: &Window, cx: &mut Context<Root>) 
     };
 
     let original_cover_path = root.cover_store.original_path(&track.cover);
-    let original_cover_ready = original_cover_path.is_some();
+    // 重试按钮只看原图是否已失败，不看「没就绪」：原图还在下载/排队时
+    // 封面里转圈就行，不该挂按钮。
+    let original_cover_failed = root.cover_store.original_failed(&track.cover);
+    // 原图还在下载/排队时叠一层转圈，告诉用户原图在取。
+    let original_cover_pending = root.cover_store.original_pending(&track.cover);
     let cover_path = original_cover_path.or_else(|| root.cover_of(&track.cover));
     // 切曲后的前 200ms 强制显示加载态（即便图在缓存里）。
     let cover_loading_gate = root
@@ -513,6 +517,8 @@ pub(crate) fn lyrics_view(root: &Root, window: &Window, cx: &mut Context<Root>) 
         .map(|(id, at)| id == &track.id && at.elapsed() < std::time::Duration::from_millis(200))
         .unwrap_or(false);
     let cover_path = if cover_loading_gate { None } else { cover_path };
+    // cover_path 之后会被 move 进 cover_loading，先把「有没有缩略图」记下来。
+    let has_thumbnail = cover_path.is_some();
     let like_button = div()
         .id("playback-like")
         .flex_none()
@@ -707,10 +713,18 @@ pub(crate) fn lyrics_view(root: &Root, window: &Window, cx: &mut Context<Root>) 
                                             cover_size,
                                             theme::radius::CARD,
                                         ))
+                                        // 没缩略图时 cover_loading(None) 已经画过
+                                        // 转圈占位，不用再叠。
+                                        .when(original_cover_pending && has_thumbnail, |this| {
+                                            this.child(crate::ui::artwork::cover_scrim(
+                                                cover_size,
+                                                theme::radius::CARD,
+                                            ))
+                                        })
                                         // 原图加载失败：把重试按钮放进封面内（底部居中），
                                         // 不再占封面下方一行。
                                         .when(
-                                            !original_cover_ready && !cover_loading_gate,
+                                            original_cover_failed && !cover_loading_gate,
                                             |this| {
                                                 this.child(
                                                     div()
