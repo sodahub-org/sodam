@@ -720,12 +720,10 @@ pub(crate) fn lyrics_view(root: &Root, window: &Window, cx: &mut Context<Root>) 
                                                 && !cover_loading_gate
                                                 && cover_path.is_some(),
                                             |this| {
-                                                this.child(
-                                                    crate::ui::artwork::cover_scrim(
-                                                        cover_size,
-                                                        theme::radius::CARD,
-                                                    ),
-                                                )
+                                                this.child(crate::ui::artwork::cover_scrim(
+                                                    cover_size,
+                                                    theme::radius::CARD,
+                                                ))
                                             },
                                         )
                                         // 原图加载失败：把重试按钮放进封面内（底部居中），

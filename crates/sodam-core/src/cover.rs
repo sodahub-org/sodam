@@ -764,10 +764,7 @@ impl CoverStore {
     pub fn original_pending(&self, url: &str) -> bool {
         self.records
             .get(url.trim())
-            .is_some_and(|record| matches!(
-                record.original.state,
-                State::Queued | State::Inflight
-            ))
+            .is_some_and(|record| matches!(record.original.state, State::Queued | State::Inflight))
     }
 
     /// 氛围色：只查内存。
