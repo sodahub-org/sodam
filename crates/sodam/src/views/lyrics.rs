@@ -715,17 +715,12 @@ pub(crate) fn lyrics_view(root: &Root, window: &Window, cx: &mut Context<Root>) 
                                         ))
                                         // 没缩略图时 cover_loading(None) 已经画过
                                         // 转圈占位，不用再叠。
-                                        .when(
-                                            original_cover_pending
-                                                && !cover_loading_gate
-                                                && has_thumbnail,
-                                            |this| {
-                                                this.child(crate::ui::artwork::cover_scrim(
-                                                    cover_size,
-                                                    theme::radius::CARD,
-                                                ))
-                                            },
-                                        )
+                                        .when(original_cover_pending && has_thumbnail, |this| {
+                                            this.child(crate::ui::artwork::cover_scrim(
+                                                cover_size,
+                                                theme::radius::CARD,
+                                            ))
+                                        })
                                         // 原图加载失败：把重试按钮放进封面内（底部居中），
                                         // 不再占封面下方一行。
                                         .when(
