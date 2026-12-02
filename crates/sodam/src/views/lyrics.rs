@@ -517,6 +517,8 @@ pub(crate) fn lyrics_view(root: &Root, window: &Window, cx: &mut Context<Root>) 
         .map(|(id, at)| id == &track.id && at.elapsed() < std::time::Duration::from_millis(200))
         .unwrap_or(false);
     let cover_path = if cover_loading_gate { None } else { cover_path };
+    // cover_path 之后会被 move 进 cover_loading，先把「有没有缩略图」记下来。
+    let has_thumbnail = cover_path.is_some();
     let like_button = div()
         .id("playback-like")
         .flex_none()
@@ -718,7 +720,7 @@ pub(crate) fn lyrics_view(root: &Root, window: &Window, cx: &mut Context<Root>) 
                                         .when(
                                             original_cover_pending
                                                 && !cover_loading_gate
-                                                && cover_path.is_some(),
+                                                && has_thumbnail,
                                             |this| {
                                                 this.child(crate::ui::artwork::cover_scrim(
                                                     cover_size,
