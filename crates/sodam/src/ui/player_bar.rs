@@ -51,7 +51,7 @@ fn transport_button(
 /// 拖动会话的开与收都在根元素上：`on_mouse_down` 只负责「这次按压从滑条开始」，
 /// 之后的移动由根元素按窗口坐标续跟，松手（含落在滑条外）也在根上收尾（#379）。
 ///
-/// 外层高度是命中带 [`VOLUME_HIT_H`]（数值跟主题小控件尺寸走），轨道和滑块按它居中，
+/// 外层高度是命中带 [`VOLUME_HIT_H`]，轨道和滑块按它居中，
 /// 视觉位置与改前一致；只是上下多出来的留白也算可点区，按下去更好按。
 fn volume_slider(root: &Root, cx: &mut Context<Root>) -> impl IntoElement {
     let volume = root.settings.volume;
