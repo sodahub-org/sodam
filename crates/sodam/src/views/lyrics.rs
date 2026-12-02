@@ -507,6 +507,8 @@ pub(crate) fn lyrics_view(root: &Root, window: &Window, cx: &mut Context<Root>) 
     // 重试按钮只看原图是否已失败，不看「没就绪」：原图还在下载/排队时
     // 封面里转圈就行，不该挂按钮（#385）。
     let original_cover_failed = root.cover_store.original_failed(&track.cover);
+    // 原图还在下载/排队时叠一层转圈，告诉用户原图在取。
+    let original_cover_pending = root.cover_store.original_pending(&track.cover);
     let cover_path = original_cover_path.or_else(|| root.cover_of(&track.cover));
     // 切曲后的前 200ms 强制显示加载态（即便图在缓存里）。
     let cover_loading_gate = root
@@ -709,6 +711,25 @@ pub(crate) fn lyrics_view(root: &Root, window: &Window, cx: &mut Context<Root>) 
                                             cover_size,
                                             theme::radius::CARD,
                                         ))
+                                        // 原图还在下载/排队：叠一层转圈，
+                                        // 缩略图在底下、转圈在上面（#385）。
+                                        .when(
+                                            original_cover_pending && !cover_loading_gate,
+                                            |this| {
+                                                this.child(
+                                                    div()
+                                                        .absolute()
+                                                        .left_0()
+                                                        .top_0()
+                                                        .w(px(cover_size))
+                                                        .h(px(cover_size))
+                                                        .child(crate::ui::artwork::loading_placeholder(
+                                                            cover_size,
+                                                            theme::radius::CARD,
+                                                        )),
+                                                )
+                                            },
+                                        )
                                         // 原图加载失败：把重试按钮放进封面内（底部居中），
                                         // 不再占封面下方一行。
                                         .when(

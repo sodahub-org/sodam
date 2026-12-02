@@ -46,7 +46,7 @@ fn cover_placeholder(size: f32, radius: f32) -> AnyElement {
 }
 
 /// 大尺寸封面加载态：背景占位 + 旋转圆圈。
-fn loading_placeholder(size: f32, radius: f32) -> AnyElement {
+pub fn loading_placeholder(size: f32, radius: f32) -> AnyElement {
     div()
         .relative()
         .w(px(size))

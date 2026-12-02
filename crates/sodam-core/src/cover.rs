@@ -760,6 +760,16 @@ impl CoverStore {
         self.original_paths.is_failed(url)
     }
 
+    /// 原图是否还在下载或排队（还没拿到结果）。
+    pub fn original_pending(&self, url: &str) -> bool {
+        self.records
+            .get(url.trim())
+            .is_some_and(|record| matches!(
+                record.original.state,
+                State::Queued | State::Inflight
+            ))
+    }
+
     /// 氛围色：只查内存。
     pub fn color(&self, url: &str) -> Option<CoverRgb> {
         self.colors.get(url.trim()).copied()
