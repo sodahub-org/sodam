@@ -258,15 +258,19 @@ fn push_binding<A: Action>(bindings: &mut Vec<KeyBinding>, source: &str, action:
 mod tests {
     use super::*;
 
-    /// 弹窗的 Esc/Enter 必须真的绑到「modal 上下文 + DismissModal」，键串也不许写反。
+    /// 弹窗的 Esc/Enter 必须真的绑到「modal 上下文 + DismissModal」，且键就是 escape/enter。
     #[test]
     fn modal_bindings_target_dismiss_in_modal_context() {
         let expected_context = gpui::KeyBindingContextPredicate::parse(MODAL_CONTEXT).unwrap();
         let bindings = modal_bindings();
         assert_eq!(bindings.len(), 2);
-        // 直接盯真正生成的绑定：escape / enter 写反会在这里红。
-        assert_eq!(bindings[0].keystrokes()[0].key(), "escape");
-        assert_eq!(bindings[1].keystrokes()[0].key(), "enter");
+        // 只断「有哪些键」这个集合，不假装守顺序（两条动作/上下文一样，谁先谁后不影响行为）。
+        let mut keys: Vec<&str> = bindings
+            .iter()
+            .map(|binding| binding.keystrokes()[0].key())
+            .collect();
+        keys.sort_unstable();
+        assert_eq!(keys, ["enter", "escape"]);
         for binding in &bindings {
             assert_eq!(binding.keystrokes().len(), 1);
             assert!(

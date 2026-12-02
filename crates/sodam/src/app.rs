@@ -388,14 +388,6 @@ pub(crate) fn modal_dismiss_target(
     }
 }
 
-/// 渲染时：弹窗开着且还有「待收焦点」标记，就收一次并清掉；返回这次要不要收焦点。
-///
-/// 收过一次之后标记就没了，之后焦点在弹窗内部怎么切都不会被抢回来（`modal_open`
-/// 为 false 时短路，标记原样保留）。
-pub(crate) fn take_modal_focus(pending: &mut bool, modal_open: bool) -> bool {
-    modal_open && std::mem::take(pending)
-}
-
 /// 根视图状态。
 pub struct Root {
     pub nav: Nav,
@@ -2352,7 +2344,7 @@ impl Render for Root {
         // 句柄上，否则带谓词的快捷键会整片失效（gpui 的空上下文栈恒为 false）。
         let modal_open = self.close_prompt.is_some() || self.login_modal_visible();
         if modal_open {
-            if take_modal_focus(&mut self.modal_focus_pending, modal_open) {
+            if std::mem::take(&mut self.modal_focus_pending) {
                 window.focus(&self.modal_focus, cx);
             }
         } else if window.focused(cx).is_none() || self.modal_focus.is_focused(window) {
@@ -2678,25 +2670,9 @@ impl Render for Root {
 #[cfg(test)]
 mod tests {
     use super::{
-        apply_verify_window_result, modal_dismiss_target, take_modal_focus, verify_window_step,
-        CoverMailbox, ModalDismissTarget, VerifyWindowState, VerifyWindowStep,
-        COVER_MAILBOX_CAPACITY,
+        apply_verify_window_result, modal_dismiss_target, verify_window_step, CoverMailbox,
+        ModalDismissTarget, VerifyWindowState, VerifyWindowStep, COVER_MAILBOX_CAPACITY,
     };
-
-    /// 焦点只收一次：收过之后再渲染也不抢回来；弹窗关着时不收、也不动标记。
-    #[test]
-    fn modal_focus_is_taken_once_and_not_reclaimed() {
-        let mut pending = true;
-        assert!(take_modal_focus(&mut pending, true), "打开后第一次要收焦点");
-        assert!(!pending, "收过就清掉");
-        // 焦点被挪到别处（或弹窗里换了可聚焦元素）后，再渲染也不抢回来。
-        assert!(!take_modal_focus(&mut pending, true));
-        assert!(!take_modal_focus(&mut pending, true));
-        // 弹窗关着时短路：不收，也不改动标记。
-        let mut p2 = true;
-        assert!(!take_modal_focus(&mut p2, false));
-        assert!(p2, "弹窗没开时不动 pending");
-    }
 
     /// 两个弹窗都开着时，Esc/Enter 先收关窗询问；只剩登录弹窗才收登录。
     #[test]

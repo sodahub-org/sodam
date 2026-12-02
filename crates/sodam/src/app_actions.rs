@@ -8172,6 +8172,33 @@ mod queue_switch_callback_tests {
         root
     }
 
+    /// 一次性弹窗焦点标记：打开置位、取消/关闭复位；漏一处就会出现「弹窗开着但 Esc 收不到」。
+    #[gpui::test]
+    async fn modal_focus_pending_lifecycle(cx: &mut TestAppContext) {
+        let root = open_root(cx);
+        cx.update_entity(&root, |root, cx| {
+            // 走真实的 Ask 分支打开关窗询问：应置位「待收焦点」。
+            root.settings.close_action = "ask".to_string();
+            assert!(!root.handle_close_request(cx), "每次询问要拦下关窗");
+            assert!(root.close_prompt.is_some(), "要弹出询问");
+            assert!(root.modal_focus_pending, "打开弹窗要置位待收焦点");
+            root.cancel_close_prompt(cx);
+            assert!(!root.modal_focus_pending, "取消关窗询问后要复位");
+
+            // 关闭登录弹窗：复位。
+            root.login_modal_open = true;
+            root.modal_focus_pending = true;
+            root.close_login_modal(cx);
+            assert!(!root.login_modal_open, "关闭后登录弹窗要收起");
+            assert!(!root.modal_focus_pending, "关闭登录弹窗后要复位");
+
+            // 重开登录：弹窗刚打开，要重新置位。
+            root.modal_focus_pending = false;
+            root.restart_login(cx);
+            assert!(root.modal_focus_pending, "重开登录后要置位");
+        });
+    }
+
     fn track(id: &str) -> TrackItem {
         TrackItem {
             id: id.to_string(),
