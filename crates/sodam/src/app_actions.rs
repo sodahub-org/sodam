@@ -1252,6 +1252,7 @@ impl Root {
     ///
     /// 走 `set_volume`（引擎输出、配置落盘、静音前音量记忆都在那条路径里）；
     /// 越界和 NaN 由 `Settings::set_volume` 自己夹，这里不再手算一遍。
+    /// 连发由系统按键重复驱动，不做节流，冲到端点就停。
     /// 补一次 notify 是因为暂停时心跳不重绘。
     pub fn adjust_volume(&mut self, delta: f32, cx: &mut Context<Self>) {
         self.set_volume(self.settings.volume + delta);
@@ -8348,7 +8349,7 @@ mod queue_switch_callback_tests {
             // 直接加一档两边恰好又相等，断言会变成空转；先制造差距才测得出有没有真调引擎。
             root.set_volume(0.5);
             assert!(engine_volume_follows_settings(root), "基线音量要同步到引擎");
-            root.settings.set_volume(1.0 - step / 2.0);
+            root.set_volume(1.0 - step / 2.0);
             root.adjust_volume(step, cx);
             assert!(
                 (root.settings.volume - 1.0).abs() < 1e-6,
@@ -8370,7 +8371,7 @@ mod queue_switch_callback_tests {
             );
             // 按到底：volume_before_mute 保留最后一个非零档，点喇叭回到它。
             // 这条靠 `Settings::set_volume` 里的 `volume > 0.0` 判断保着，adjust_volume 不另写。
-            root.settings.set_volume(step / 2.0);
+            root.set_volume(step / 2.0);
             root.adjust_volume(-step, cx);
             assert!((root.settings.volume - 0.0).abs() < 1e-6, "再减一档夹在 0");
             assert!(

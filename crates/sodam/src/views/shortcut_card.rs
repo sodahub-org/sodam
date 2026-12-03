@@ -113,26 +113,12 @@ fn slot_label(root: &Root, slot: Slot) -> &'static str {
     }
 }
 
-/// 冲突提示的语气：录制/恢复默认被拒绝 vs 加载时被让路（键是哑巴）。
-enum Tone {
-    /// 键还没注册，被拒绝。
-    Rejected,
-    /// 键被让路，没生效。
-    Inactive,
-}
-
-/// 冲突提示文案：录制新键与恢复默认（Rejected）/ 加载时被让路（Inactive）共用。
-/// Playback 按语气选词条；MacosMenu/Fixed 不分语气。全部走 localized，i18n 词典是唯一文案源。
-fn conflict_message(root: &Root, conflict: shortcuts::ShortcutConflict, tone: Tone) -> String {
+/// 录制新键 / 恢复默认被拒时的冲突文案（见 [`inactive_message`] 加载期版本）。
+fn conflict_message(root: &Root, conflict: shortcuts::ShortcutConflict) -> String {
     match conflict {
         shortcuts::ShortcutConflict::Playback(other) => {
             let label = slot_label(root, other);
-            match tone {
-                Tone::Rejected => root.localized("该组合键已被「{}」占用", &[label.to_string()]),
-                Tone::Inactive => {
-                    root.localized("该组合键已被「{}」占用，现在没生效", &[label.to_string()])
-                }
-            }
+            root.localized("该组合键已被「{}」占用", &[label.to_string()])
         }
         shortcuts::ShortcutConflict::MacosMenu => {
             root.localized("该组合键由 macOS 菜单保留，不能绑定", &[])
@@ -141,6 +127,18 @@ fn conflict_message(root: &Root, conflict: shortcuts::ShortcutConflict, tone: To
             let label = root.tr(feature).to_string();
             root.localized("该组合键已用于「{}」，不能绑定", &[label])
         }
+    }
+}
+
+/// 加载时被让路的键的行内文案：比 [`conflict_message`] 多说一句「现在没生效」，
+/// 让用户看得出这一行是哑的。
+fn inactive_message(root: &Root, conflict: shortcuts::ShortcutConflict) -> String {
+    match conflict {
+        shortcuts::ShortcutConflict::Playback(other) => {
+            let label = slot_label(root, other);
+            root.localized("该组合键已被「{}」占用，现在没生效", &[label.to_string()])
+        }
+        _ => conflict_message(root, conflict),
     }
 }
 
@@ -169,9 +167,7 @@ fn shortcut_row(root: &Root, slot: Slot, cx: &mut Context<Root>) -> AnyElement {
         Some(root.tr("这一行的按键无法解析，未生效").to_string())
     } else {
         injected.or_else(|| match state {
-            shortcuts::SlotState::Inactive(conflict) => {
-                Some(conflict_message(root, conflict, Tone::Inactive))
-            }
+            shortcuts::SlotState::Inactive(conflict) => Some(inactive_message(root, conflict)),
             _ => None,
         })
     };
@@ -285,8 +281,7 @@ fn shortcut_row(root: &Root, slot: Slot, cx: &mut Context<Root>) -> AnyElement {
                                     Err(conflict) => {
                                         // 行上必须点明是「恢复默认」失败：这一行本身往往是好的，
                                         // 只说「被占用」会被读成「这行有问题」，而且提示会一直挂着。
-                                        let message =
-                                            conflict_message(root, conflict, Tone::Rejected);
+                                        let message = conflict_message(root, conflict);
                                         let note = root.localized("恢复默认没成功：{}", &[message]);
                                         root.shortcut_note = Some((slot, note.clone()));
                                         root.set_status_text(note.clone());
@@ -375,7 +370,10 @@ pub(crate) fn section(root: &Root, cx: &mut Context<Root>) -> AnyElement {
                         // Windows / Linux 的徽标键归系统（Win+← 是贴边快捷键、Win+↑ 是最小化），
                         // 应用拿不到干净的按键事件，绑上去只会是个永不触发的死键，所以直接拒。
                         let note = root.tr("徽标键由系统占用，请换个组合键").to_string();
-                        root.shortcut_note = Some((slot, note));
+                        // 三种拒绝共用同一套写法：行提示 + 状态行，用户连按两个不同原因的键
+                        // 也能对上。
+                        root.shortcut_note = Some((slot, note.clone()));
+                        root.set_status_text(note);
                         cx.stop_propagation();
                         cx.notify();
                         return;
@@ -384,8 +382,8 @@ pub(crate) fn section(root: &Root, cx: &mut Context<Root>) -> AnyElement {
                     if let Some(conflict) =
                         shortcuts::shortcut_conflict(&root.settings, slot, &stored)
                     {
-                        let message = conflict_message(root, conflict, Tone::Rejected);
-                        // 行上也要说，不然用户只看到一条几秒后消失的提示就忘了原因。
+                        let message = conflict_message(root, conflict);
+                        // 冲突比另外两种拒绝多一层全局 message：它是唯一需要用户立刻换个键的场景。
                         root.shortcut_note = Some((slot, message.clone()));
                         root.set_status_text(message.clone());
                         root.push_message_once(
@@ -401,7 +399,8 @@ pub(crate) fn section(root: &Root, cx: &mut Context<Root>) -> AnyElement {
                     // 规范串 #39 已经在 PR #42 中生成和过滤；这里只做绑定与提示。
                     if !shortcuts::is_bindable_source(&stored) {
                         let note = root.tr("这个键无法作为快捷键，请换个组合键").to_string();
-                        root.shortcut_note = Some((slot, note));
+                        root.shortcut_note = Some((slot, note.clone()));
+                        root.set_status_text(note);
                         cx.stop_propagation();
                         cx.notify();
                         return;

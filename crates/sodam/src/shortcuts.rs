@@ -165,9 +165,6 @@ fn reserved_feature(candidate: &str) -> Option<&'static str> {
 }
 
 /// 一定会注册的占用方：系统菜单、应用内固定功能、三个播放动作。
-///
-/// 只有它们算「这个键真被占着」。音量键自己撞车时会让路（见 [`slot_state`]），
-/// 拿一个根本没注册的键去挡别人，只会让用户撞见莫名其妙的拒绝。
 fn hard_conflict(settings: &Settings, slot: Slot, candidate: &str) -> Option<ShortcutConflict> {
     let candidate = candidate.trim();
     if cfg!(target_os = "macos")
@@ -191,32 +188,30 @@ fn hard_conflict(settings: &Settings, slot: Slot, candidate: &str) -> Option<Sho
         .map(ShortcutConflict::Playback)
 }
 
-/// 另一个音量键的键现在真的注册着吗：能解析，没被系统菜单/固定功能/播放动作挤掉，
-/// 也没输给排在前面的音量槽位。
+/// 音量槽位的键现在真的注册着吗。
 ///
-/// 不回头调 `shortcut_conflict`/`slot_state`，避免两个槽位互查递归。
+/// 只查硬冲突（系统菜单、固定功能、播放键）和同键让路，不回头调
+/// `shortcut_conflict`/`slot_state`，避免两个槽位互查递归。
 fn volume_registered(settings: &Settings, slot: Slot) -> bool {
     let source = keystroke_of(settings, slot);
     if !is_bindable_source(source) || hard_conflict(settings, slot, source).is_some() {
         return false;
     }
     match slot {
-        // 两个音量键同键时，按 `Slot::ALL` 顺序靠前的音量加拿走，音量减让路。
-        // 不用再比音量加有没有被硬占用：两个槽位比的是同一个串、同一批播放键，
-        // 它被挡住的话这个串一样不能用，轮不到让给音量减。
+        // 音量减和音量加同键时，音量减让路。
         Slot::VolumeDown => !keystroke_of(settings, Slot::VolumeUp).eq_ignore_ascii_case(source),
         Slot::VolumeUp => true,
-        // 播放槽位不走这里。
         _ => false,
     }
 }
 
 /// 检查候选组合键能否绑定到 `slot`。
 ///
-/// 比较的是生效值而不是配置原文：空串代表内置默认，手改配置造成的重复
-/// 也应在下次录制时被发现。按键写法忽略大小写和前后空白。
+/// `slot` 在这里有两种角色：是播放槽位时，是「我想把这个键绑上去」（录制、
+/// 恢复默认）；是音量槽位时，是「我在查自己有没有撞车让路」（见 [`slot_state`]）。
+/// 让路的音量键不算占用——没注册的键不能反过来挡住别人的重绑。
 ///
-/// 让路的音量键不算占用：它本来就没注册，不能反过来挡住播放键的重绑/恢复默认。
+/// 比较的是生效值而不是配置原文：空串代表内置默认。按键写法忽略大小写和前后空白。
 pub fn shortcut_conflict(
     settings: &Settings,
     slot: Slot,
@@ -296,7 +291,7 @@ pub fn apply(cx: &mut App, settings: &Settings) {
 fn bindings(settings: &Settings) -> Vec<KeyBinding> {
     let mut bindings = Vec::with_capacity(Slot::ALL.len());
     for slot in Slot::ALL {
-        if !is_active(settings, slot) {
+        if !matches!(slot_state(settings, slot), SlotState::Active) {
             continue;
         }
         let source = keystroke_of(settings, slot);
@@ -356,15 +351,6 @@ pub fn reset_shortcut(settings: &mut Settings, slot: Slot) -> Result<(), Shortcu
         }
     }
 }
-
-/// 这个槽位的键现在是否真的注册着（见 [`slot_state`]）。
-///
-/// 设置页拿它决定「被占用」提示只给真正会哑掉的行——播放键恒注册，
-/// 给它们提示等于指着没哑的那行让用户改错对象。
-pub(crate) fn is_active(settings: &Settings, slot: Slot) -> bool {
-    matches!(slot_state(settings, slot), SlotState::Active)
-}
-
 fn push_binding<A: Action>(bindings: &mut Vec<KeyBinding>, source: &str, action: A) {
     if !is_bindable_source(source) {
         return;
@@ -445,18 +431,33 @@ mod tests {
             4,
             "坏掉的上一首被跳过，其余四个动作仍在"
         );
+    }
 
-        let all_bad = Settings {
-            shortcut_toggle: "⌘Q".into(),
+    /// 坏值、撞车、正常三种槽位共存：坏值不绑、撞车的让路、好的照常注册。
+    #[test]
+    fn bindings_skip_bad_conflicted_and_keep_the_rest() {
+        // 播放/暂停用默认 space；音量加填成 space 撞它；另外三个填坏值。
+        let mixed = Settings {
             shortcut_previous: "^←".into(),
             shortcut_next: "⊞".into(),
-            // 每个坏值都不重样：不然音量键和上一首可能撞成同一个串，测到的就成了坏值去重，
-            // 而不是「坏值 + 冲突都跳过」这两条路径。
-            shortcut_volume_up: "⌘↑".into(),
+            shortcut_volume_up: "space".into(),
             shortcut_volume_down: "⌘↓".into(),
             ..Default::default()
         };
-        assert!(bindings(&all_bad).is_empty());
+        assert_eq!(
+            bindings(&mixed).len(),
+            1,
+            "只绑了撞不上车的那个（播放/暂停）"
+        );
+        assert_eq!(
+            slot_state(&mixed, Slot::VolumeUp),
+            SlotState::Inactive(ShortcutConflict::Playback(Slot::Toggle)),
+            "音量加撞的是默认 space，走的是撞车路径不是坏值路径"
+        );
+        assert!(matches!(
+            slot_state(&mixed, Slot::VolumeDown),
+            SlotState::BadValue
+        ));
     }
 
     fn settings_with(previous: &str, next: &str) -> Settings {
@@ -528,25 +529,40 @@ mod tests {
         );
         // 没人占用的键照常可绑。
         assert_eq!(shortcut_conflict(&settings, Slot::VolumeUp, "alt-k"), None);
-        assert!(is_active(&settings, Slot::VolumeUp));
-        assert!(is_active(&settings, Slot::VolumeDown));
+        assert!(matches!(
+            slot_state(&settings, Slot::VolumeUp),
+            SlotState::Active
+        ));
+        assert!(matches!(
+            slot_state(&settings, Slot::VolumeDown),
+            SlotState::Active
+        ));
         // 坏值（符号形式）不算可注册。
         let bad = Settings {
             shortcut_volume_up: "⌘↑".into(),
             ..Default::default()
         };
-        assert!(!is_active(&bad, Slot::VolumeUp));
-        assert!(is_active(&bad, Slot::VolumeDown));
+        assert!(!matches!(
+            slot_state(&bad, Slot::VolumeUp),
+            SlotState::Active
+        ));
+        assert!(matches!(
+            slot_state(&bad, Slot::VolumeDown),
+            SlotState::Active
+        ));
         // 升级场景：老配置把上一首自绑成「音量加的默认键」，音量加让路（跨平台成立）。
         let upgraded = Settings {
             shortcut_previous: settings.shortcut_volume_up().to_string(),
             ..Default::default()
         };
         assert!(
-            !is_active(&upgraded, Slot::VolumeUp),
+            !matches!(slot_state(&upgraded, Slot::VolumeUp), SlotState::Active),
             "上一首占了音量加的默认键，音量加不注册"
         );
-        assert!(is_active(&upgraded, Slot::VolumeDown));
+        assert!(matches!(
+            slot_state(&upgraded, Slot::VolumeDown),
+            SlotState::Active
+        ));
     }
 
     /// 撞车时让路的永远是音量键：播放键保留在 keymap 里，音量键不进。
@@ -557,8 +573,14 @@ mod tests {
             shortcut_previous: defaults.shortcut_volume_up().to_string(),
             ..Default::default()
         };
-        assert!(is_active(&settings, Slot::Previous));
-        assert!(!is_active(&settings, Slot::VolumeUp));
+        assert!(matches!(
+            slot_state(&settings, Slot::Previous),
+            SlotState::Active
+        ));
+        assert!(!matches!(
+            slot_state(&settings, Slot::VolumeUp),
+            SlotState::Active
+        ));
         assert_eq!(
             bindings(&settings).len(),
             Slot::ALL.len() - 1,
@@ -576,8 +598,14 @@ mod tests {
             shortcut_volume_down: shared.clone(),
             ..Default::default()
         };
-        assert!(is_active(&settings, Slot::VolumeUp));
-        assert!(!is_active(&settings, Slot::VolumeDown));
+        assert!(matches!(
+            slot_state(&settings, Slot::VolumeUp),
+            SlotState::Active
+        ));
+        assert!(!matches!(
+            slot_state(&settings, Slot::VolumeDown),
+            SlotState::Active
+        ));
         assert_eq!(
             bindings(&settings).len(),
             Slot::ALL.len() - 1,
@@ -590,7 +618,8 @@ mod tests {
         );
     }
 
-    /// 让路的音量键不算占用，不该挡住播放键的恢复默认。
+    /// 让路的音量键不算占用，不该挡住播放键的恢复默认；音量减让路时，
+    /// 拿它的键去查音量加，报的也是占住它的播放键，不是让路的音量减。
     #[test]
     fn shadowed_volume_key_does_not_block_playback_reset() {
         let defaults = Settings::default();
@@ -601,7 +630,21 @@ mod tests {
         assert_eq!(reset_shortcut(&mut settings, Slot::Previous), Ok(()));
         assert_eq!(settings.shortcut_previous, "");
         // 上一首回到默认后，音量加的键腾出来了，自然重新生效。
-        assert!(is_active(&settings, Slot::VolumeUp));
+        assert!(matches!(
+            slot_state(&settings, Slot::VolumeUp),
+            SlotState::Active
+        ));
+
+        // 音量减的默认键被上一首占住（音量减让路）：拿这个键查音量加，
+        // 报的是上一首，而不是拿让路的音量减去挡。
+        let shadowed = Settings {
+            shortcut_previous: defaults.shortcut_volume_down().to_string(),
+            ..Default::default()
+        };
+        assert_eq!(
+            shortcut_conflict(&shadowed, Slot::VolumeUp, defaults.shortcut_volume_down()),
+            Some(ShortcutConflict::Playback(Slot::Previous))
+        );
     }
 
     /// 「恢复默认」：默认键被别的动作占着就拒绝（字段不动），没占才清空。

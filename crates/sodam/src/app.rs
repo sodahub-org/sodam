@@ -514,8 +514,10 @@ pub struct Root {
     /// 存的是已经翻好的文案：撞车提示带占位符参数，`&'static str` 装不下；
     /// 切语言时 `apply_language_state` 会清掉，免得旧语言的句子留在行上。
     ///
-    /// 不走状态行（`status_line`）的原因：那边几秒后自己收走，用户回头看设置页时
-    /// 已经不知道刚才为什么没生效；行内提示要一直挂到下一次操作。
+    /// 清理时机：录制中每次按键先清再按需写（成功、Esc 都落在这一次清空里）、
+    /// 卡片上两个按钮的点击、离开设置页（`set_nav`）、切语言（`apply_language_state`，
+    /// 设置页「跟随系统」分支另补一次，它不走那条路）。不走状态行的原因：那边几秒后
+    /// 自己收走，行内提示要一直挂到下一次操作。
     pub shortcut_note: Option<(crate::shortcuts::Slot, String)>,
     /// 快捷键配置有改动，需要重新注册 keymap（由 main 的托盘循环统一应用）。
     pub shortcuts_dirty: Arc<AtomicBool>,
