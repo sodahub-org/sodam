@@ -273,6 +273,9 @@ impl Language {
                 "This row's key can't be parsed, so it is not bound"
             }
             "该组合键已被「{}」占用" => "Shortcut already used by \"{}\"",
+            "该组合键已被「{}」占用，现在没生效" => {
+                "Shortcut already used by \"{}\", and is not active"
+            }
             "该组合键由 macOS 菜单保留，不能绑定" => "Reserved by the macOS menu",
             "未在播放" => "Nothing playing",
             "「{}」共 {} 条结果" => "{}: {} results",

@@ -250,16 +250,16 @@ pub fn apply(cx: &mut App, settings: &Settings) {
 /// 坏值只丢它自己那一条，另外几条照常生效：`KeyBinding::new` 解析失败会 panic，
 /// 而这个字符串来自用户可以手改的 `config.json`（设置页还给了「打开配置文件」入口）。
 ///
-/// 音量键撞上已有绑定就不注册，让路给播放键（用户既有配置优先）。
+/// 注册与否由 [`is_active`] 统一判定：音量键撞上已有绑定就不注册，让路给播放键。
 fn bindings(settings: &Settings) -> Vec<KeyBinding> {
     let mut bindings = Vec::with_capacity(5);
     push_binding(&mut bindings, settings.shortcut_toggle(), TogglePlayback);
     push_binding(&mut bindings, settings.shortcut_previous(), SongPrevious);
     push_binding(&mut bindings, settings.shortcut_next(), SongNext);
-    if volume_key_is_bindable(settings, Slot::VolumeUp) {
+    if is_active(settings, Slot::VolumeUp) {
         push_binding(&mut bindings, settings.shortcut_volume_up(), VolumeUp);
     }
-    if volume_key_is_bindable(settings, Slot::VolumeDown) {
+    if is_active(settings, Slot::VolumeDown) {
         push_binding(&mut bindings, settings.shortcut_volume_down(), VolumeDown);
     }
     bindings
