@@ -1086,12 +1086,14 @@ impl Root {
                             .is_some_and(|line| {
                                 line_undergoing_reveal(line, root.lyrics_position_seconds)
                             });
-                        // 判定用**快照**位置，不用渲染侧存的位置：后者可能停在行尾之前，
-                        // 拿它判会漏掉"下一句已经开始"，那一句就得等主心跳才点亮。
-                        let current = root
-                            .lyrics
-                            .iter()
-                            .rposition(|line| snapshot.position_seconds >= line.start_seconds());
+                        // 下面这条"当前行"判定用**快照**位置，不用渲染侧存的位置：后者可能
+                        // 停在行尾之前，拿它判会漏掉"下一句已经开始"，那一句就得等主心跳
+                        // 才点亮。行号与渲染侧共用 `active_line_index`，前奏的退让兜底才
+                        // 不会分叉（分叉就会让前奏每拍都误判"行变了"）。
+                        let current = sodam_core::models::active_line_index(
+                            &root.lyrics,
+                            snapshot.position_seconds,
+                        );
                         let active_line_changed = current != root.lyrics_active;
                         let next_start = root
                             .lyrics
@@ -7632,9 +7634,6 @@ mod playback_budget_tests {
     }
 }
 
-/// 歌词 ticker 不叫醒渲染时睡多久。
-const LYRICS_TICK_IDLE: std::time::Duration = std::time::Duration::from_millis(120);
-
 /// ticker 一拍的决定：睡多久、要不要叫醒渲染。
 ///
 /// 走字期间的重绘由帧回调续（见 `app.rs` 里逐字高亮那段），这里不 notify；
@@ -7675,14 +7674,19 @@ pub(crate) fn line_undergoing_reveal(line: &LyricLine, position: f64) -> bool {
 /// 空闲时"提前量"：在下一句开始前这么久就醒，留出渲染与状态更新的余量。
 const LYRIC_IDLE_SAFETY: f64 = 0.1;
 
+/// 歌词 ticker 不需要按帧续的时候睡多久。
+///
+/// 也是空闲等待的上限：再久就得等主心跳，状态变化会被看到得过于迟钝。
+const LYRICS_TICK_IDLE: std::time::Duration = std::time::Duration::from_millis(120);
+
 fn lyrics_idle_wait(position: f64, next_start: Option<f64>) -> std::time::Duration {
     const MIN: f64 = 0.008;
-    const MAX: f64 = 0.12;
+    let max = LYRICS_TICK_IDLE.as_secs_f64();
     match next_start {
         Some(next) if next > position => std::time::Duration::from_secs_f64(
-            (next - position - LYRIC_IDLE_SAFETY).clamp(MIN, MAX),
+            (next - position - LYRIC_IDLE_SAFETY).clamp(MIN, max),
         ),
-        _ => std::time::Duration::from_millis(120),
+        _ => LYRICS_TICK_IDLE,
     }
 }
 
@@ -7963,6 +7967,29 @@ mod tests {
     fn ticker_notifies_when_a_line_started_without_render() {
         let (_, notify) = lyrics_tick_plan(false, 10.2, None, true);
         assert!(notify, "下一句已经开始却没人重绘，要叫醒");
+    }
+
+    /// 前奏阶段（第一句还没开始）不能白叫醒。
+    ///
+    /// 渲染侧在前奏存的是第一行（退让兜底）；ticker 拿快照位置算出来必须是同一个值，
+    /// 否则每一拍都会判成"行变了"，整个前奏都在空 notify。
+    #[test]
+    fn ticker_stays_quiet_during_the_intro() {
+        let lines = vec![line(10.0, 12.0, true), line(12.0, 14.0, true)];
+        let position = 5.0;
+        let render_active = Some(0);
+        let snapshot_active = sodam_core::models::active_line_index(&lines, position);
+        assert_eq!(
+            snapshot_active, render_active,
+            "ticker 与渲染侧对前奏的判定必须一致"
+        );
+        let (_, notify) = lyrics_tick_plan(
+            false,
+            position,
+            Some(10.0),
+            snapshot_active != render_active,
+        );
+        assert!(!notify, "前奏阶段行号没变，不该叫醒重绘");
     }
 
     /// 没走字也不缺行时按"下一句还有多远"睡，贴着下一句要提前醒。

@@ -473,6 +473,18 @@ impl LyricLine {
     }
 }
 
+/// 当前播放位置命中的行号：已经过的最后一行；还没到第一行时退回第一行。
+///
+/// 渲染侧（点亮/滚动跟随）和歌词 ticker（判断"行变了没有"）必须走同一个判定。
+/// 两边分叉过一次：ticker 少了前奏的退让兜底，算出来是 `None`，而渲染侧存的是
+/// `Some(0)`，于是**整个前奏期间**每一拍都被判成"行变了"，白叫醒重绘（#389）。
+pub fn active_line_index(lines: &[LyricLine], position_seconds: f64) -> Option<usize> {
+    lines
+        .iter()
+        .rposition(|line| position_seconds >= line.start_seconds())
+        .or_else(|| (!lines.is_empty()).then_some(0))
+}
+
 /// 在两次进度快照之间做线性外推，让逐字高亮连续推进（#80）。
 ///
 /// 背景：音频线程每 100ms 才把播放位置写进快照一次（那是为了省电，不该为歌词改），
@@ -1265,5 +1277,25 @@ mod tests {
         assert_eq!(track.duration_label(), "03:56");
         track.duration_seconds = 0;
         assert_eq!(track.duration_label(), "--:--");
+    }
+
+    /// 当前行号：前奏退回第一行，唱到哪句算哪句，唱完停在最后一句。
+    #[test]
+    fn active_line_falls_back_to_the_first_line_and_sticks_to_the_last() {
+        let lines = parse_lrc("[00:10.00]一\n[00:20.00]二\n[00:30.00]三");
+        assert_eq!(active_line_index(&[], 5.0), None, "没有歌词就没有当前句");
+        assert_eq!(
+            active_line_index(&lines, 5.0),
+            Some(0),
+            "前奏阶段渲染侧要停在第一句上"
+        );
+        assert_eq!(active_line_index(&lines, 10.0), Some(0), "行首当刻就算这句");
+        assert_eq!(active_line_index(&lines, 19.9), Some(0));
+        assert_eq!(active_line_index(&lines, 20.0), Some(1));
+        assert_eq!(
+            active_line_index(&lines, 99.0),
+            Some(2),
+            "最后一句唱完不回退"
+        );
     }
 }

@@ -2493,11 +2493,7 @@ impl Render for Root {
             //
             // 提前量会让上一句在还差几百毫秒时就被标成"已唱过"，于是它最后几个字
             // 还没走完就被整行点亮（#80 实测："最后一个字一下亮了，然后立刻换下一句"）。
-            let active = self
-                .lyrics
-                .iter()
-                .rposition(|line| position >= line.start_seconds())
-                .or_else(|| (!self.lyrics.is_empty()).then_some(0));
+            let active = sodam_core::models::active_line_index(&self.lyrics, position);
             self.lyrics_active = active;
             // 用户刚手动滚过就让位，别把视图拽回去（官方同样是滚轮后 5 秒内不跟随）。
             let user_scrolling = self
