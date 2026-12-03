@@ -475,9 +475,8 @@ impl LyricLine {
 
 /// 当前播放位置命中的行号：已经过的最后一行；还没到第一行时退回第一行。
 ///
-/// 渲染侧（点亮/滚动跟随）和歌词 ticker（判断"行变了没有"）必须走同一个判定。
-/// 两边分叉过一次：ticker 少了前奏的退让兜底，算出来是 `None`，而渲染侧存的是
-/// `Some(0)`，于是**整个前奏期间**每一拍都被判成"行变了"，白叫醒重绘（#389）。
+/// 渲染侧与歌词 ticker 必须共用它：两边各写一份就会分叉，前奏期间 ticker 会一直
+/// 误判"行变了"，每拍空叫醒一次重绘。
 pub fn active_line_index(lines: &[LyricLine], position_seconds: f64) -> Option<usize> {
     lines
         .iter()

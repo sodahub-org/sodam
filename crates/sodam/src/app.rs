@@ -1324,10 +1324,7 @@ impl Root {
             root.lyrics = Arc::new(demo);
             root.lyrics_position_seconds = position;
             root.lyrics_demo_position = Some(position);
-            root.lyrics_active = root
-                .lyrics
-                .iter()
-                .rposition(|line| position >= line.start_seconds());
+            root.lyrics_active = sodam_core::models::active_line_index(&root.lyrics, position);
             root.nav = Nav::Lyrics;
             cx.notify();
         }
