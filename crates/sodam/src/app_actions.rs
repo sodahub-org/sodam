@@ -1798,6 +1798,8 @@ impl Root {
     pub fn restart_login(&mut self, cx: &mut Context<Self>) {
         self.login_renewals = 0;
         self.login_refreshed_at = None;
+        // 弹窗刚打开：让渲染把焦点收进弹窗一次（见 Root::render 的 modal_focus_pending）。
+        self.modal_focus_pending = true;
         self.start_login(cx);
     }
 
@@ -2043,6 +2045,7 @@ impl Root {
                         }
                         root.login = LoginState::Idle;
                         root.login_modal_open = false;
+                        root.reset_modal_focus_state();
                         cx.notify();
                     });
                     let _ = this.update(cx, |root, cx| {
@@ -3926,6 +3929,7 @@ impl Root {
         }
         self.login = LoginState::Idle;
         self.login_modal_open = false;
+        self.reset_modal_focus_state();
         self.results = Arc::new(Vec::new());
         self.searching = false;
         self.playlists.clear();
@@ -7321,6 +7325,25 @@ mod view_takeover_tests {
         assert!(checked >= 8, "start_login 的回写点不该少于 8 处");
     }
 
+    /// 关窗询问收尾（resolve_close_prompt）要复位「待收焦点」。这条路径要 `&mut Window`，
+    /// 用源码守卫锁住那段：复位必须落在取出 prompt 之后、真正按动作分派之前。
+    #[test]
+    fn resolve_close_prompt_resets_modal_focus_pending() {
+        let body = body_of(include_str!("app.rs"), "fn resolve_close_prompt");
+        let after_take = body
+            .split("let Some(prompt) = self.close_prompt.take()")
+            .nth(1)
+            .expect("resolve_close_prompt 要先取出 prompt");
+        let before_dispatch = after_take
+            .split("match action")
+            .next()
+            .expect("按动作分派之前");
+        assert!(
+            before_dispatch.contains("self.reset_modal_focus_state();"),
+            "关窗询问收尾要在取出 prompt 之后、分派动作之前重置弹窗焦点状态"
+        );
+    }
+
     /// 换码额度是 3 张：前 3 次拿得走，第 4 次起返回 `None`。
     ///
     /// 上限写死 3：改常数这条会红。
@@ -8168,6 +8191,48 @@ mod queue_switch_callback_tests {
         // 撞上被改掉的全局。
         theme::set_theme(ThemeKind::Dark);
         root
+    }
+
+    /// 一次性弹窗焦点标记：打开置位、取消/关闭复位；漏一处就会出现「弹窗开着但 Esc 收不到」。
+    #[gpui::test]
+    async fn modal_focus_pending_lifecycle(cx: &mut TestAppContext) {
+        let root = open_root(cx);
+        cx.update_entity(&root, |root, cx| {
+            // 走真实的 Ask 分支打开关窗询问：应置位「待收焦点」。
+            root.settings.close_action = "ask".to_string();
+            assert!(!root.handle_close_request(cx), "每次询问要拦下关窗");
+            assert!(root.close_prompt.is_some(), "要弹出询问");
+            assert!(root.modal_focus_pending, "打开弹窗要置位待收焦点");
+            root.search_focus_pending = true;
+            root.cancel_close_prompt(cx);
+            assert!(!root.modal_focus_pending, "取消关窗询问后要复位");
+            assert!(
+                !root.search_focus_pending,
+                "取消关窗询问后要丢掉待聚焦搜索框"
+            );
+
+            // 重开登录：弹窗刚打开，要重新置位。
+            root.restart_login(cx);
+            assert!(root.modal_focus_pending, "重开登录后要置位");
+
+            // 关闭登录弹窗：一次断三样——弹窗收起、标记复位、代际 +1（在飞的轮询下一拍自退）。
+            // close_login_modal 只在弹窗开着时才生效，所以先把开关打开。
+            root.login_modal_open = true;
+            root.search_focus_pending = true;
+            let epoch_before = root.login_epoch;
+            root.close_login_modal(cx);
+            assert!(!root.login_modal_open, "关闭后登录弹窗要收起");
+            assert!(!root.modal_focus_pending, "关闭登录弹窗后要复位");
+            assert!(
+                !root.search_focus_pending,
+                "关闭登录弹窗后要丢掉待聚焦搜索框"
+            );
+            assert_eq!(
+                root.login_epoch,
+                epoch_before.wrapping_add(1),
+                "关闭登录弹窗要换代，作废在飞的轮询"
+            );
+        });
     }
 
     fn track(id: &str) -> TrackItem {
