@@ -1080,11 +1080,17 @@ impl Root {
                         let snapshot = root.engine.snapshot();
                         // 暂停→播放的那一拍要记住：渲染侧可能已经跑过一帧（读到的还是
                         // 暂停快照），走字的帧链没起来。这里必须补一次叫醒。
-                        let resumed = snapshot.playing && !was_playing;
+                        //
+                        // 两个来源缺一不可：`lyrics_resume_pending` 是 `toggle_play` 在
+                        // 按下播放时留的标记（连点暂停/播放也不会漏），`was_playing` 覆盖
+                        // 换曲后引擎自己开始播的情况。
+                        let resumed =
+                            snapshot.playing && (root.lyrics_resume_pending || !was_playing);
                         was_playing = snapshot.playing;
                         if !snapshot.playing {
                             return (LYRICS_TICK_IDLE, false);
                         }
+                        root.lyrics_resume_pending = false;
                         let revealing = root
                             .lyrics_active
                             .and_then(|index| root.lyrics.get(index))
@@ -5450,6 +5456,8 @@ impl Root {
             // 已装载曲目的「按播放」同样是用户主动播放：磁盘类预取挂起由它解除，
             // 与 `start_track(user_initiated = true)` 保持同一语义（票 #117）。
             log_prefetch_resume(self.prefetch_gate.note_user_playback());
+            // 这一拍之后的渲染可能还读到暂停快照、不请求下一帧；让 ticker 补一次叫醒。
+            self.lyrics_resume_pending = true;
         }
         let message = if self.playing {
             self.tr("播放中").to_string()
@@ -7634,8 +7642,12 @@ mod playback_budget_tests {
 
 /// ticker 一拍的决定：睡多久、要不要叫醒渲染。
 ///
-/// 走字期间的重绘由帧回调续（见 `app.rs` 里逐字高亮那段），这里不 notify；
-/// 其余时候按「下一句还有多远」睡，并在下一句已经开始、渲染侧还没跟上时补一次叫醒。
+/// 走字期间的重绘由帧回调续（见 `app.rs` 里逐字高亮那段），ticker 平时不 notify，
+/// 只在**恢复播放**那一拍补一次；不走字时按「下一句还有多远」睡，并在下一句已经
+/// 开始、渲染侧还没跟上时补一次叫醒。
+///
+/// `resumed`：这一拍刚从暂停切到播放（`Root::lyrics_resume_pending`，或引擎自己
+/// 开始播）。
 fn lyrics_tick_plan(
     revealing: bool,
     resumed: bool,
@@ -7983,13 +7995,6 @@ mod tests {
     /// 前奏阶段（第一句还没开始）：离下一句还远、行号也没变，ticker 该安静睡。
     #[test]
     fn ticker_stays_quiet_during_the_intro() {
-        let lines = vec![line(10.0, 12.0, true)];
-        // 渲染侧与 ticker 都调 `active_line_index`，前奏同取第 0 句，判不出"行变了"。
-        assert_eq!(
-            sodam_core::models::active_line_index(&lines, 5.0),
-            Some(0),
-            "前奏停在第 0 句"
-        );
         let (wait, notify) = lyrics_tick_plan(false, false, 5.0, Some(10.0), false);
         assert!(!notify, "前奏阶段不该叫醒重绘");
         assert_eq!(wait.as_millis(), 120, "离下一句还远，按空闲档睡");

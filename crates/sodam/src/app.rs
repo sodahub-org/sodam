@@ -500,6 +500,11 @@ pub struct Root {
     /// 逐字高亮样张模式：设置后 `render` 每帧把播放位置固定在这个秒数（#80 的视觉验证）。
     /// 生产环境恒为 `None`。
     pub(crate) lyrics_demo_position: Option<f64>,
+    /// 刚恢复播放、还没补过那一拍。`toggle_play` 置位，歌词 ticker 消费。
+    ///
+    /// 不能靠 ticker 轮询 `snapshot.playing` 推出来：连点暂停/播放时，
+    /// 两次按下可能落在同一拍之间，ticker 采不到中间那个"暂停"。
+    pub(crate) lyrics_resume_pending: bool,
     /// 歌词区自己管滚动（外层是普通滚动容器，不是虚拟列表），
     /// 这样长句折行后行高不一致也能正确定位。
     pub lyrics_scroll: gpui::ScrollHandle,
@@ -1036,6 +1041,7 @@ impl Root {
             lyrics_position_seconds: 0.0,
             lyrics_position_anchor: None,
             lyrics_demo_position: None,
+            lyrics_resume_pending: false,
             settings_scroll: gpui::ScrollHandle::new(),
             search_groups_scroll: gpui::ScrollHandle::new(),
             search_tracks_scroll: gpui::UniformListScrollHandle::new(),
