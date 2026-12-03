@@ -1084,8 +1084,11 @@ impl Root {
                         // 两个来源缺一不可：`lyrics_resume_pending` 是 `toggle_play` 在
                         // 按下播放时留的标记（连点暂停/播放也不会漏），`was_playing` 覆盖
                         // 换曲后引擎自己开始播的情况。
-                        let resumed =
-                            snapshot.playing && (root.lyrics_resume_pending || !was_playing);
+                        let resumed = lyrics_resumed(
+                            snapshot.playing,
+                            root.lyrics_resume_pending,
+                            was_playing,
+                        );
                         was_playing = snapshot.playing;
                         if !snapshot.playing {
                             return (LYRICS_TICK_IDLE, false);
@@ -3927,6 +3930,8 @@ impl Root {
         self.playback_halted = false;
         self.consecutive_failures = 0;
         self.pending_track = None;
+        // 旧账号留下的「刚恢复播放」标记不能叫醒新账号的重绘。
+        self.lyrics_resume_pending = false;
         self.play_seq = self.play_seq.wrapping_add(1);
         self.abandon_queue_switch();
     }
@@ -7250,6 +7255,10 @@ mod view_takeover_tests {
             ),
             ("self.playing=false;", "界面不能还显示在播"),
             (
+                "self.lyrics_resume_pending=false;",
+                "旧账号留下的恢复标记不能叫醒新账号的重绘",
+            ),
+            (
                 "self.pending_track=None;",
                 "在途点播不清会吞掉新账号的播放点击",
             ),
@@ -7640,6 +7649,14 @@ mod playback_budget_tests {
     }
 }
 
+/// 这一拍是否刚从暂停切到播放。
+///
+/// 两个来源缺一不可：`pending` 是 `toggle_play` 按下播放时留的标记（连点暂停/播放
+/// 也不会漏），`was_playing` 覆盖换曲后引擎自己开始播的情况。
+fn lyrics_resumed(playing: bool, pending: bool, was_playing: bool) -> bool {
+    playing && (pending || !was_playing)
+}
+
 /// ticker 一拍的决定：睡多久、要不要叫醒渲染。
 ///
 /// 走字期间的重绘由帧回调续（见 `app.rs` 里逐字高亮那段），ticker 平时不 notify，
@@ -7756,8 +7773,8 @@ fn cubic_bezier_ease_out(x: f32) -> f32 {
 mod tests {
     use super::{
         cache_upgrade_log_parts, current_cover_url, line_undergoing_reveal, lyrics_idle_wait,
-        lyrics_near_next_line, lyrics_scroll_ease, lyrics_tick_plan, retry_current_original_cover,
-        settle_original_cover, LYRICS_TICK_IDLE,
+        lyrics_near_next_line, lyrics_resumed, lyrics_scroll_ease, lyrics_tick_plan,
+        retry_current_original_cover, settle_original_cover, LYRICS_TICK_IDLE,
     };
     use sodam_core::cover::CoverOutcome;
     use sodam_core::models::{LyricLine, LyricWord, TrackItem};
@@ -7972,6 +7989,19 @@ mod tests {
             (LYRICS_TICK_IDLE, false),
             "走字期间帧回调自己续，ticker 不该再 notify"
         );
+    }
+
+    /// 恢复判定的三个来源：连点靠标记，换曲靠 `was_playing` 翻转，稳定播放不重复。
+    #[test]
+    fn resume_detection_covers_the_missed_pause_tick() {
+        // 连点暂停/播放：ticker 没采到暂停那一拍，`was_playing` 仍是 true，靠标记补上。
+        assert!(lyrics_resumed(true, true, true), "标记要在这种情况下生效");
+        // 换曲后引擎自己开始播：没有标记，靠 was_playing 翻转。
+        assert!(lyrics_resumed(true, false, false), "从暂停转成在播要算恢复");
+        // 稳定播放：不能每拍都叫醒。
+        assert!(!lyrics_resumed(true, false, true), "一直播着不算恢复");
+        // 暂停中：标记先留着，等快照翻过来那一拍才生效。
+        assert!(!lyrics_resumed(false, true, true), "还在暂停不算恢复");
     }
 
     /// 暂停→播放那一拍要补一次叫醒。

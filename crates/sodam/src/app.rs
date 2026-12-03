@@ -500,10 +500,12 @@ pub struct Root {
     /// 逐字高亮样张模式：设置后 `render` 每帧把播放位置固定在这个秒数（#80 的视觉验证）。
     /// 生产环境恒为 `None`。
     pub(crate) lyrics_demo_position: Option<f64>,
-    /// 刚恢复播放、还没补过那一拍。`toggle_play` 置位，歌词 ticker 消费。
+    /// 刚恢复播放、还没补过那一拍。`toggle_play` 置位，歌词 ticker 消费，换身份时清掉。
     ///
     /// 不能靠 ticker 轮询 `snapshot.playing` 推出来：连点暂停/播放时，
     /// 两次按下可能落在同一拍之间，ticker 采不到中间那个"暂停"。
+    ///
+    /// 离开歌词页时不清：标记最坏挂到下一次真恢复播放，多一次 notify。
     pub(crate) lyrics_resume_pending: bool,
     /// 歌词区自己管滚动（外层是普通滚动容器，不是虚拟列表），
     /// 这样长句折行后行高不一致也能正确定位。
