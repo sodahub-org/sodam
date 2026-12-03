@@ -1052,11 +1052,11 @@ impl Root {
         .detach();
     }
 
-    /// 歌词逐字高亮节拍：走字时 16ms，空闲时按需睡，没有窗口时睡 1s。
+    /// 歌词逐字高亮节拍：demo 样张 16ms；走字由帧回调驱动，这里只排下一次叫醒；
+    /// 空闲时按需睡，没有窗口时睡 1s。
     pub(crate) fn start_lyrics_ticker(cx: &mut Context<Self>) {
         cx.spawn(async move |this, cx| {
             const HOT: std::time::Duration = std::time::Duration::from_millis(16);
-            const IDLE: std::time::Duration = std::time::Duration::from_millis(120);
             const NO_WINDOW: std::time::Duration = std::time::Duration::from_secs(1);
             let mut probe = LoopProbe::new("lyrics");
             loop {
@@ -1067,18 +1067,18 @@ impl Root {
                     match this.update(cx, |root, _cx| {
                         probe.app_entry();
                         if root.nav != Nav::Lyrics {
-                            return (IDLE, false);
+                            return (LYRICS_TICK_IDLE, false);
                         }
                         if root.lyrics_demo_position.is_some() {
                             return (HOT, true);
                         }
                         if root.lyrics_scroll_animating() {
-                            return (IDLE, false);
+                            return (LYRICS_TICK_IDLE, false);
                         }
                         probe.engine_snapshot();
                         let snapshot = root.engine.snapshot();
                         if !snapshot.playing {
-                            return (IDLE, false);
+                            return (LYRICS_TICK_IDLE, false);
                         }
                         let revealing = root
                             .lyrics_active
@@ -1086,11 +1086,13 @@ impl Root {
                             .is_some_and(|line| {
                                 line_undergoing_reveal(line, root.lyrics_position_seconds)
                             });
-                        // 走字期间的重绘由帧回调驱动（见 `app.rs` 里逐字高亮那段），
-                        // 这里只负责排下一句的叫醒时间，不再靠 timer 拍子出帧。
-                        if revealing {
-                            return (IDLE, false);
-                        }
+                        // 判定用**快照**位置，不用渲染侧存的位置：后者可能停在行尾之前，
+                        // 拿它判会漏掉"下一句已经开始"，那一句就得等主心跳才点亮。
+                        let current = root
+                            .lyrics
+                            .iter()
+                            .rposition(|line| snapshot.position_seconds >= line.start_seconds());
+                        let active_line_changed = current != root.lyrics_active;
                         let next_start = root
                             .lyrics
                             .iter()
@@ -1098,10 +1100,11 @@ impl Root {
                             .filter(|start| *start > snapshot.position_seconds)
                             .fold(f64::INFINITY, f64::min);
                         let next_start = next_start.is_finite().then_some(next_start);
-                        let near = lyrics_near_next_line(snapshot.position_seconds, next_start);
-                        (
-                            lyrics_idle_wait(snapshot.position_seconds, next_start),
-                            near,
+                        lyrics_tick_plan(
+                            revealing,
+                            snapshot.position_seconds,
+                            next_start,
+                            active_line_changed,
                         )
                     }) {
                         Ok(value) => value,
@@ -7629,6 +7632,28 @@ mod playback_budget_tests {
     }
 }
 
+/// 歌词 ticker 不叫醒渲染时睡多久。
+const LYRICS_TICK_IDLE: std::time::Duration = std::time::Duration::from_millis(120);
+
+/// ticker 一拍的决定：睡多久、要不要叫醒渲染。
+///
+/// 走字期间的重绘由帧回调续（见 `app.rs` 里逐字高亮那段），这里不 notify；
+/// 其余时候按「下一句还有多远」睡，并在下一句已经开始、渲染侧还没跟上时补一次叫醒。
+fn lyrics_tick_plan(
+    revealing: bool,
+    position: f64,
+    next_start: Option<f64>,
+    active_line_changed: bool,
+) -> (std::time::Duration, bool) {
+    if revealing {
+        return (LYRICS_TICK_IDLE, false);
+    }
+    (
+        lyrics_idle_wait(position, next_start),
+        lyrics_near_next_line(position, next_start) || active_line_changed,
+    )
+}
+
 /// 这一行此刻是否"正在走字"（亮光还在推进）。
 ///
 /// 只有同时满足两个条件才算：有逐字时间轴（否则整行瞬间全亮、没有动画），
@@ -7714,8 +7739,8 @@ fn cubic_bezier_ease_out(x: f32) -> f32 {
 mod tests {
     use super::{
         cache_upgrade_log_parts, current_cover_url, line_undergoing_reveal, lyrics_idle_wait,
-        lyrics_near_next_line, lyrics_scroll_ease, retry_current_original_cover,
-        settle_original_cover,
+        lyrics_near_next_line, lyrics_scroll_ease, lyrics_tick_plan, retry_current_original_cover,
+        settle_original_cover, LYRICS_TICK_IDLE,
     };
     use sodam_core::cover::CoverOutcome;
     use sodam_core::models::{LyricLine, LyricWord, TrackItem};
@@ -7920,6 +7945,35 @@ mod tests {
             }],
             has_word_timeline,
         )
+    }
+
+    /// 走字期间 ticker 不再靠 timer 出帧：不 notify，只睡空闲档。
+    #[test]
+    fn ticker_leaves_reveal_frames_to_the_frame_loop() {
+        assert_eq!(
+            lyrics_tick_plan(true, 10.5, Some(11.0), false),
+            (LYRICS_TICK_IDLE, false),
+            "走字期间帧回调自己续，ticker 不该再 notify"
+        );
+    }
+
+    /// 下一句已经开始、渲染侧还停在上一句时要补一次叫醒，
+    /// 否则那一句要等主心跳（最长 120ms）才点亮。
+    #[test]
+    fn ticker_notifies_when_a_line_started_without_render() {
+        let (_, notify) = lyrics_tick_plan(false, 10.2, None, true);
+        assert!(notify, "下一句已经开始却没人重绘，要叫醒");
+    }
+
+    /// 没走字也不缺行时按"下一句还有多远"睡，贴着下一句要提前醒。
+    #[test]
+    fn ticker_sleeps_toward_the_next_line() {
+        let (wait, notify) = lyrics_tick_plan(false, 10.0, Some(10.04), false);
+        assert!(notify, "进入下一句窗口要叫醒");
+        assert!(
+            wait <= std::time::Duration::from_millis(8),
+            "贴着下一句时最多睡 8ms"
+        );
     }
 
     /// 只有"有逐字轴且还没走到行尾"才算需要 60fps。

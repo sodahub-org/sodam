@@ -2453,8 +2453,9 @@ impl Render for Root {
             }
         }
         if self.nav == Nav::Lyrics {
-            let snapshot = self.engine.snapshot();
-            let playing = snapshot.playing && snapshot.duration_seconds > 0.0;
+            // 续帧只看「在播」；外推位置还要求时长已知（`duration > 0`）。
+            // 两个判定分开：接口没给时长的曲目也要让逐字亮光按帧推进，只是位置不外推。
+            let mut playing = false;
             let position = if let Some(demo) = self.lyrics_demo_position {
                 demo
             } else {
@@ -2465,9 +2466,11 @@ impl Render for Root {
                 // 只在**播放中**外推：暂停时位置本就不该变。
                 // “不回退”由 `extrapolate_position` 保证：`Instant` 单调，
                 // 且快照值变化时会重新锚定，不会把旧外推叠加上去。
+                let snapshot = self.engine.snapshot();
                 let raw = snapshot.position_seconds;
                 let now = std::time::Instant::now();
-                if playing {
+                playing = snapshot.playing;
+                if snapshot.playing && snapshot.duration_seconds > 0.0 {
                     let anchor = self.lyrics_position_anchor.unwrap_or((now, raw));
                     let (position, anchor) = sodam_core::models::extrapolate_position(
                         anchor,
