@@ -1,9 +1,10 @@
-//! 设置页的快捷键卡片：展示三个播放动作的绑定，支持录制新组合键与恢复默认。
+//! 设置页的快捷键卡片：展示五个动作的绑定，支持录制新组合键与恢复默认。
 //!
 //! 录制期间卡片自己带上 `capturing` 上下文（见 `shortcuts`），
 //! 这样按下新组合键时不会顺带触发一次播放动作。
 
 use super::*;
+use crate::app::ShortcutNote;
 use crate::shortcuts::{self, Slot};
 use std::sync::atomic::Ordering;
 
@@ -108,6 +109,109 @@ fn slot_label(root: &Root, slot: Slot) -> &'static str {
         Slot::Toggle => root.tr("播放 / 暂停"),
         Slot::Previous => root.tr("上一首"),
         Slot::Next => root.tr("下一首"),
+        Slot::VolumeUp => root.tr("音量加"),
+        Slot::VolumeDown => root.tr("音量减"),
+    }
+}
+
+/// 录制新键 / 恢复默认被拒时的冲突文案（见 [`inactive_message`] 加载期版本）。
+fn conflict_message(root: &Root, conflict: shortcuts::ShortcutConflict) -> String {
+    match conflict {
+        shortcuts::ShortcutConflict::Playback(other) => {
+            let label = slot_label(root, other);
+            root.localized("该组合键已被「{}」占用", &[label.to_string()])
+        }
+        shortcuts::ShortcutConflict::MacosMenu => {
+            root.localized("该组合键由 macOS 菜单保留，不能绑定", &[])
+        }
+        shortcuts::ShortcutConflict::Fixed(feature) => {
+            let label = root.tr(feature).to_string();
+            root.localized("该组合键已用于「{}」，不能绑定", &[label])
+        }
+    }
+}
+
+/// 加载时被让路的键的行内文案：比 [`conflict_message`] 多说一句「现在没生效」，
+/// 让用户看得出这一行是哑的。
+fn inactive_message(root: &Root, conflict: shortcuts::ShortcutConflict) -> String {
+    match conflict {
+        shortcuts::ShortcutConflict::Playback(other) => {
+            let label = slot_label(root, other);
+            root.localized("该组合键已被「{}」占用，现在没生效", &[label.to_string()])
+        }
+        _ => conflict_message(root, conflict),
+    }
+}
+
+/// 行上该显示哪条提示（渲染时才翻）：坏值 > 刚发生的拒绝 > 加载期被让路。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NoteSource {
+    /// 刚发生的拒绝（录制撞车、徽标键/坏值被拒、恢复默认被拒）。
+    Injected(ShortcutNote),
+    /// 配置里的坏值，不绑也不崩。
+    BadValue,
+    /// 加载时被撞车让路。
+    Inactive(shortcuts::ShortcutConflict),
+    /// 什么都不提示。
+    None,
+}
+
+/// 选行内提示：坏值是这一行自身状态，比一条「刚被拒」的原因更该显示；
+/// 录制期只给刚发生的那条，否则每按一个键都会跳回加载期的提示。
+fn pick_note(
+    state: shortcuts::SlotState,
+    injected: Option<ShortcutNote>,
+    capturing: bool,
+) -> NoteSource {
+    if capturing {
+        return match injected {
+            Some(note) => NoteSource::Injected(note),
+            None => NoteSource::None,
+        };
+    }
+    if matches!(state, shortcuts::SlotState::BadValue) {
+        return NoteSource::BadValue;
+    }
+    if let Some(note) = injected {
+        return NoteSource::Injected(note);
+    }
+    match state {
+        shortcuts::SlotState::Inactive(conflict) => NoteSource::Inactive(conflict),
+        _ => NoteSource::None,
+    }
+}
+
+/// 行内提示的成品句子（按当前语言）。
+fn shortcut_note_text(root: &Root, note: ShortcutNote) -> String {
+    match note {
+        ShortcutNote::Text(key) => root.tr(key).to_string(),
+        ShortcutNote::Conflict {
+            conflict,
+            from_reset,
+        } => {
+            let message = conflict_message(root, conflict);
+            if from_reset {
+                root.localized("恢复默认没成功：{}", &[message])
+            } else {
+                message
+            }
+        }
+    }
+}
+
+/// 一次拒绝的落点：行内提示 + 状态行；`announce` 时再弹一条全局 message。
+fn reject(root: &mut Root, slot: Slot, note: ShortcutNote, announce: bool) {
+    let text = shortcut_note_text(root, note);
+    root.shortcut_note = Some((slot, note));
+    if announce {
+        // 状态行与轻提示共用 `notify_message`：脱敏、去重、时长都在那里。
+        root.notify_message(
+            crate::ui::message::MessageKind::Warning,
+            text,
+            Some("shortcut-conflict"),
+        );
+    } else {
+        root.set_status_text(text);
     }
 }
 
@@ -121,23 +225,21 @@ fn shortcut_row(root: &Root, slot: Slot, cx: &mut Context<Root>) -> AnyElement {
         display_keystroke(stored)
     };
     let customized = shortcuts::is_customized(&root.settings, slot);
-    // 提示长在出问题的这一行上（`status` 现在没有任何渲染出口，见 #40）：录制期的拒绝原因，
-    // 以及配置里已有的坏值（手改 config.json、或旧版本存下的符号形式）——后者不绑也不崩。
-    let note = match (capturing, root.shortcut_note) {
-        (true, Some(note)) => Some(root.tr(note)),
-        (false, _) if !shortcuts::is_bindable_source(stored) => {
-            Some(root.tr("这一行的按键无法解析，未生效"))
-        }
-        _ => None,
+    // 行内提示一直挂在出问题的这一行：状态行几秒就收走，用户回头看设置页时已经不知道
+    // 刚才为什么没生效。优先级：坏值 > 刚发生的拒绝 > 加载期被让路（坏值是这一行自身状态）。
+    let state = shortcuts::slot_state(&root.settings, slot);
+    let injected = root
+        .shortcut_note
+        .as_ref()
+        .filter(|(note_slot, _)| *note_slot == slot)
+        .map(|(_, note)| *note);
+    let note: Option<String> = match pick_note(state, injected, capturing) {
+        NoteSource::Injected(note) => Some(shortcut_note_text(root, note)),
+        NoteSource::BadValue => Some(root.tr("这一行的按键无法解析，未生效").to_string()),
+        NoteSource::Inactive(conflict) => Some(inactive_message(root, conflict)),
+        NoteSource::None => None,
     };
-
-    // 三行必须各有各的 id：gpui 的 `Div::id` 直接把传入值当 ElementId，不混父路径也不报错，
-    // 共用字面量的话只有第一行拿到可交互节点，后两行的 on_click 永远不触发（见 #35）。
-    let slot_key = match slot {
-        Slot::Toggle => "toggle",
-        Slot::Previous => "previous",
-        Slot::Next => "next",
-    };
+    let slot_key = slot.element_id();
 
     let action_button = |id: String, label: &'static str, primary: bool| {
         div()
@@ -214,7 +316,7 @@ fn shortcut_row(root: &Root, slot: Slot, cx: &mut Context<Root>) -> AnyElement {
                 .child(
                     action_button(button_id, button_label, is_primary).on_click(cx.listener(
                         move |root, _event: &ClickEvent, window, cx| {
-                            root.shortcut_note = None;
+                            root.clear_shortcut_note();
                             if capturing {
                                 root.shortcut_capture = None;
                             } else {
@@ -234,16 +336,33 @@ fn shortcut_row(root: &Root, slot: Slot, cx: &mut Context<Root>) -> AnyElement {
                         )
                         .on_click(cx.listener(
                             move |root, _event: &ClickEvent, _window, cx| {
-                                shortcuts::set_keystroke(&mut root.settings, slot, String::new());
-                                root.shortcuts_dirty.store(true, Ordering::Release);
-                                root.save_settings();
-                                let status = if root.language.is_zh() {
-                                    root.tr("快捷键已恢复默认").to_string()
-                                } else {
-                                    root.tr("Shortcut reset to default").to_string()
-                                };
-                                root.set_status_text(status);
-                                cx.notify();
+                                root.clear_shortcut_note();
+                                // 恢复默认也可能撞车（先前把别的动作绑到了这个默认键上），
+                                // 撞了就拒绝并在本行提示；没撞才清空字段。
+                                match shortcuts::reset_shortcut(&mut root.settings, slot) {
+                                    Err(conflict) => {
+                                        // 行上必须点明是「恢复默认」失败：这一行本身往往是好的，
+                                        // 只说「被占用」会被读成「这行有问题」，而且提示会一直挂着。
+                                        reject(
+                                            root,
+                                            slot,
+                                            ShortcutNote::Conflict {
+                                                conflict,
+                                                from_reset: true,
+                                            },
+                                            true,
+                                        );
+                                        cx.notify();
+                                    }
+                                    Ok(()) => {
+                                        root.shortcuts_dirty.store(true, Ordering::Release);
+                                        root.save_settings();
+                                        root.set_status_text(
+                                            root.localized("快捷键已恢复默认", &[]),
+                                        );
+                                        cx.notify();
+                                    }
+                                }
                             },
                         )),
                     )
@@ -255,11 +374,12 @@ fn shortcut_row(root: &Root, slot: Slot, cx: &mut Context<Root>) -> AnyElement {
 /// 设置页 → 快捷键板块。
 pub(crate) fn section(root: &Root, cx: &mut Context<Root>) -> AnyElement {
     let capturing = root.shortcut_capture.is_some();
-    let rows: Vec<AnyElement> = [Slot::Toggle, Slot::Previous, Slot::Next]
+    // 行序跟 Slot::ALL 走。加一个动作还要同步：Slot::element_id、slot_label、
+    // shortcuts.rs 里所有按槽位穷举的 match、config 的字段与默认值、i18n 词条。
+    let rows: Vec<AnyElement> = Slot::ALL
         .into_iter()
         .map(|slot| shortcut_row(root, slot, cx))
         .collect();
-
     div()
         .flex()
         .flex_col()
@@ -299,7 +419,7 @@ pub(crate) fn section(root: &Root, cx: &mut Context<Root>) -> AnyElement {
                         return;
                     };
                     let keystroke = event.keystroke.clone();
-                    root.shortcut_note = None;
+                    root.clear_shortcut_note();
                     // Esc 取消；按住纯修饰键不会走到这里。
                     if keystroke.key == "escape" && keystroke.modifiers.number_of_modifiers() == 0 {
                         root.shortcut_capture = None;
@@ -310,7 +430,12 @@ pub(crate) fn section(root: &Root, cx: &mut Context<Root>) -> AnyElement {
                     if keystroke.modifiers.platform && !cfg!(target_os = "macos") {
                         // Windows / Linux 的徽标键归系统（Win+← 是贴边快捷键、Win+↑ 是最小化），
                         // 应用拿不到干净的按键事件，绑上去只会是个永不触发的死键，所以直接拒。
-                        root.shortcut_note = Some("徽标键由系统占用，请换个组合键");
+                        reject(
+                            root,
+                            slot,
+                            ShortcutNote::Text("徽标键由系统占用，请换个组合键"),
+                            false,
+                        );
                         cx.stop_propagation();
                         cx.notify();
                         return;
@@ -319,41 +444,28 @@ pub(crate) fn section(root: &Root, cx: &mut Context<Root>) -> AnyElement {
                     if let Some(conflict) =
                         shortcuts::shortcut_conflict(&root.settings, slot, &stored)
                     {
-                        let message = match conflict {
-                            shortcuts::ShortcutConflict::Playback(other) => {
-                                let label = slot_label(root, other);
-                                if root.language.is_zh() {
-                                    root.localized("该组合键已被「{}」占用", &[label.to_string()])
-                                } else {
-                                    format!("Shortcut already used by \"{label}\"")
-                                }
-                            }
-                            shortcuts::ShortcutConflict::MacosMenu => {
-                                root.localized("该组合键由 macOS 菜单保留，不能绑定", &[])
-                            }
-                            shortcuts::ShortcutConflict::Fixed(feature) => {
-                                let label = root.tr(feature).to_string();
-                                if root.language.is_zh() {
-                                    root.localized("该组合键已用于「{}」，不能绑定", &[label])
-                                } else {
-                                    format!("Shortcut is already used by \"{label}\"")
-                                }
-                            }
-                        };
-                        root.set_status_text(message.clone());
-                        root.push_message_once(
-                            crate::ui::message::MessageKind::Warning,
-                            message,
-                            Some(crate::ui::message::DEFAULT_DURATION),
-                            "shortcut-conflict",
+                        // 冲突比另外两种拒绝多一层全局 message：它是唯一需要用户立刻换个键的场景。
+                        reject(
+                            root,
+                            slot,
+                            ShortcutNote::Conflict {
+                                conflict,
+                                from_reset: false,
+                            },
+                            true,
                         );
                         cx.stop_propagation();
                         cx.notify();
                         return;
                     }
-                    // 规范串 #39 已经在 PR #42 中生成和过滤；这里只做绑定与提示。
+                    // 录制进来的串已经由 canonical_keystroke 归一化，这里只管绑定和提示。
                     if !shortcuts::is_bindable_source(&stored) {
-                        root.shortcut_note = Some("这个键无法作为快捷键，请换个组合键");
+                        reject(
+                            root,
+                            slot,
+                            ShortcutNote::Text("这个键无法作为快捷键，请换个组合键"),
+                            false,
+                        );
                         cx.stop_propagation();
                         cx.notify();
                         return;
@@ -361,11 +473,7 @@ pub(crate) fn section(root: &Root, cx: &mut Context<Root>) -> AnyElement {
                     shortcuts::set_keystroke(&mut root.settings, slot, stored);
                     root.shortcut_capture = None;
                     root.shortcuts_dirty.store(true, Ordering::Release);
-                    let status = if root.language.is_zh() {
-                        root.tr("快捷键已更新").to_string()
-                    } else {
-                        root.tr("Shortcut updated").to_string()
-                    };
+                    let status = root.localized("快捷键已更新", &[]);
                     root.set_status_text(status.clone());
                     root.push_message_once(
                         crate::ui::message::MessageKind::Success,
@@ -438,5 +546,44 @@ mod display_tests {
         assert!(!shortcuts::is_bindable_source("⊞k"));
         assert!(shortcuts::is_bindable_source("secondary-left"));
         assert!(shortcuts::is_bindable_source("ctrl-a"));
+    }
+
+    /// 行内提示的选择顺序：录制期只给刚发生的那条；坏值 > 刚被拒 > 加载期被让路。
+    #[test]
+    fn pick_note_prefers_the_right_source() {
+        use crate::app::ShortcutNote;
+        use crate::shortcuts::{ShortcutConflict, SlotState};
+
+        let inactive = SlotState::Inactive(ShortcutConflict::Playback(Slot::Next));
+        let injected = ShortcutNote::Conflict {
+            conflict: ShortcutConflict::Playback(Slot::Previous),
+            from_reset: false,
+        };
+        // 录制期：有注入就只显示注入，没注入不显示加载期提示。
+        assert_eq!(
+            pick_note(inactive, Some(injected), true),
+            NoteSource::Injected(injected)
+        );
+        assert_eq!(pick_note(inactive, None, true), NoteSource::None);
+        // 坏值比刚发生的拒绝更该显示。
+        assert_eq!(
+            pick_note(SlotState::BadValue, Some(injected), false),
+            NoteSource::BadValue
+        );
+        // 刚被拒的行自己是好的：它盖过加载期状态。
+        assert_eq!(
+            pick_note(SlotState::Active, Some(injected), false),
+            NoteSource::Injected(injected)
+        );
+        assert_eq!(
+            pick_note(inactive, Some(injected), false),
+            NoteSource::Injected(injected)
+        );
+        // 没有刚发生的事，才轮到加载期状态。
+        assert_eq!(
+            pick_note(inactive, None, false),
+            NoteSource::Inactive(ShortcutConflict::Playback(Slot::Next))
+        );
+        assert_eq!(pick_note(SlotState::Active, None, false), NoteSource::None);
     }
 }

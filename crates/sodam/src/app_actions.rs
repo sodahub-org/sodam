@@ -1248,6 +1248,17 @@ impl Root {
         }
     }
 
+    /// 键盘快捷键调音量：按一次 ±步长（5%），夹在 0~1 两端不环绕。
+    ///
+    /// 走 `set_volume`（引擎输出、配置落盘、静音前音量记忆都在那条路径里）；
+    /// 越界和 NaN 由 `Settings::set_volume` 自己夹，这里不再手算一遍。
+    /// 连发由系统按键重复驱动，不做节流，冲到端点就停。
+    /// 补一次 notify 是因为暂停时心跳不重绘。
+    pub fn adjust_volume(&mut self, delta: f32, cx: &mut Context<Self>) {
+        self.set_volume(self.settings.volume + delta);
+        cx.notify();
+    }
+
     /// 把窗口 x 换成滑条轨道上的 0~1 比例。轨道宽高由画布测量，拿不到就没法换算。
     ///
     /// `thumb` 是滑块直径：可移动行程是「轨道宽 − 直径」，分子也要先扣掉半个滑块，
@@ -4687,7 +4698,7 @@ impl Root {
         // 离开设置页时录制态不会自己结束：卡片不在树上时收不到键，但回到设置页那一行
         // 还显示着「按下新的组合键…」，用户随手按一个键就被写进配置。
         self.shortcut_capture = None;
-        self.shortcut_note = None;
+        self.clear_shortcut_note();
         if !self.settings.cookie.trim().is_empty() {
             match self.nav {
                 // 已经有失败终态时不自动重发：否则「失败 → set_nav(Home) → 再发」会变成
@@ -5923,9 +5934,10 @@ impl Root {
             incoming.login_device_id = old.login_device_id.clone();
             incoming.login_install_id = old.login_install_id.clone();
         }
-        let shortcuts_changed = old.shortcut_toggle != incoming.shortcut_toggle
-            || old.shortcut_previous != incoming.shortcut_previous
-            || old.shortcut_next != incoming.shortcut_next;
+        let shortcuts_changed = crate::shortcuts::Slot::ALL.iter().any(|slot| {
+            crate::shortcuts::configured_of(&old, *slot)
+                != crate::shortcuts::configured_of(&incoming, *slot)
+        });
         // 另算一份「音质变没变」不算第二张分类表：它只决定要不要按新意图重新预取，
         // 要不要重建会话由下面的 `session_inputs_differ` 统一判。
         let quality_changed =
@@ -8193,6 +8205,20 @@ mod queue_switch_callback_tests {
         root
     }
 
+    /// 等音频线程把音量命令取走（快照是异步更新的），最多等两秒。
+    fn engine_volume_follows_settings(root: &Root) -> bool {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        loop {
+            if (root.engine.snapshot().volume - root.settings.volume).abs() < 1e-6 {
+                return true;
+            }
+            if std::time::Instant::now() >= deadline {
+                return false;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+
     /// 一次性弹窗焦点标记：打开置位、取消/关闭复位；漏一处就会出现「弹窗开着但 Esc 收不到」。
     #[gpui::test]
     async fn modal_focus_pending_lifecycle(cx: &mut TestAppContext) {
@@ -8371,6 +8397,55 @@ mod queue_switch_callback_tests {
             assert!(
                 (root.settings.volume - 0.6).abs() < 1e-6,
                 "按在轨道某点，音量等于该点比例"
+            );
+        });
+    }
+
+    /// 音量快捷键：加一档夹在 1、减一档夹在 0，不环绕；静音前音量记忆不乱。
+    ///
+    /// 步长用 `shortcuts::VOLUME_STEP` 而不是字面量：改常量时这条用例跟着变。
+    #[gpui::test]
+    async fn adjust_volume_clamps_and_keeps_pre_mute(cx: &mut TestAppContext) {
+        let step = crate::shortcuts::VOLUME_STEP;
+        let root = open_root(cx);
+        cx.update_entity(&root, |root, cx| {
+            // 先把引擎和配置都落在 0.5。开头引擎快照跟配置默认值本来就都是 1.0，
+            // 直接加一档两边恰好又相等，断言会变成空转；先制造差距才测得出有没有真调引擎。
+            root.set_volume(0.5);
+            assert!(engine_volume_follows_settings(root), "基线音量要同步到引擎");
+            root.set_volume(1.0 - step / 2.0);
+            root.adjust_volume(step, cx);
+            assert!(
+                (root.settings.volume - 1.0).abs() < 1e-6,
+                "再加一档应停在 1，不环绕"
+            );
+            // 键盘路径也得把音量喂给引擎：只改配置不调引擎的话，界面变了但声音没变。
+            assert!(
+                engine_volume_follows_settings(root),
+                "音量快捷键要把新值送到引擎"
+            );
+            root.adjust_volume(-step, cx);
+            assert!(
+                (root.settings.volume - (1.0 - step)).abs() < 1e-6,
+                "从 1 减一档是 1 减步长"
+            );
+            assert!(
+                engine_volume_follows_settings(root),
+                "减音量同样要同步到引擎"
+            );
+            // 按到底：volume_before_mute 保留最后一个非零档，点喇叭回到它。
+            // 这条靠 `Settings::set_volume` 里的 `volume > 0.0` 判断保着，adjust_volume 不另写。
+            root.set_volume(step / 2.0);
+            root.adjust_volume(-step, cx);
+            assert!((root.settings.volume - 0.0).abs() < 1e-6, "再减一档夹在 0");
+            assert!(
+                (root.settings.volume_before_mute - step / 2.0).abs() < 1e-6,
+                "按到 0 不更新静音前音量"
+            );
+            root.adjust_volume(step, cx);
+            assert!(
+                (root.settings.volume - step).abs() < 1e-6,
+                "从 0 加一档回到步长"
             );
         });
     }

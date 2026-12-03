@@ -388,6 +388,18 @@ pub(crate) fn modal_dismiss_target(
     }
 }
 
+/// 设置页行内提示的内容：存「怎么算」，渲染时再按当前语言拼。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ShortcutNote {
+    /// 一句固定词条（徽标键被系统占用、按键无法绑定）。
+    Text(&'static str),
+    /// 撞车被拒；`from_reset` = 恢复默认被拒，渲染时加动作前缀。
+    Conflict {
+        conflict: crate::shortcuts::ShortcutConflict,
+        from_reset: bool,
+    },
+}
+
 /// 根视图状态。
 pub struct Root {
     pub nav: Nav,
@@ -538,10 +550,12 @@ pub struct Root {
     pub(crate) modal_focus_pending: bool,
     /// 正在录制的动作（None = 没在录制）。
     pub shortcut_capture: Option<crate::shortcuts::Slot>,
-    /// 录制时的行内提示（徽标键被拒、按键无法绑定）：下一次按键、取消或离开设置页都会清掉。
+    /// 当前行的行内提示（录制被拒、恢复默认被拒）：带上槽位，只长在出问题的那一行上。
+    /// 存的是「怎么算」而不是算好的句子，渲染时按当前语言拼，切语言不会留下旧句子。
     ///
-    /// 不走 `status` —— 那个字段现在没有任何地方渲染（见 #40），提示必须长在出问题的行上。
-    pub shortcut_note: Option<&'static str>,
+    /// 清理时机：下一次按键、卡片上的按钮点击、换页。状态行几秒后自己收走，
+    /// 行内提示要挂到下一次操作，所以不放进 `status_line`。
+    pub shortcut_note: Option<(crate::shortcuts::Slot, ShortcutNote)>,
     /// 快捷键配置有改动，需要重新注册 keymap（由 main 的托盘循环统一应用）。
     pub shortcuts_dirty: Arc<AtomicBool>,
     /// 搜索结果与加载状态。
@@ -2264,7 +2278,7 @@ impl Root {
         self.notify_message(ui::message::MessageKind::Error, text.into(), Some(key))
     }
 
-    fn notify_message(
+    pub(crate) fn notify_message(
         &mut self,
         kind: ui::message::MessageKind,
         text: String,
@@ -2296,6 +2310,11 @@ impl Root {
         // macOS 菜单栏的标题也要跟着换语言。
         #[cfg(target_os = "macos")]
         crate::menus::refresh(cx, self.language);
+    }
+
+    /// 清掉设置页当前行的行内提示（按键、按钮、换页都走这里）。
+    pub(crate) fn clear_shortcut_note(&mut self) {
+        self.shortcut_note = None;
     }
 
     pub fn set_language(&mut self, language: Language, cx: &mut Context<Self>) {

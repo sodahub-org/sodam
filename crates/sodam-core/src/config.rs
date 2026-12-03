@@ -215,6 +215,10 @@ pub struct Settings {
     pub shortcut_previous: String,
     /// 下一首。
     pub shortcut_next: String,
+    /// 音量加。
+    pub shortcut_volume_up: String,
+    /// 音量减。
+    pub shortcut_volume_down: String,
     /// 详细日志：打开后把六个话题都提到 DEBUG，即时生效、重启保持。
     ///
     /// 与环境变量是并集关系——两边都只能「记更多」，不存在谁覆盖谁。
@@ -313,7 +317,7 @@ fn qr_device(device_id: &str, install_id: &str) -> libresoda::soda::qr_login::Qr
     }
 }
 
-/// 播放控制快捷键的内置默认值。
+/// 播放与音量快捷键的内置默认值。
 ///
 /// 播放/暂停三平台都用 `Space`；上一首/下一首按平台分开：
 /// * macOS 用 `⌘←` / `⌘→`（Apple Music 就是这两个键）。**不能用 `⌃←`/`⌃→`**：
@@ -322,6 +326,8 @@ fn qr_device(device_id: &str, install_id: &str) -> libresoda::soda::qr_login::Qr
 /// * Windows / Linux 用 `Ctrl+←` / `Ctrl+→`（浏览器与播放器的通行做法，系统没占用）。
 ///
 /// 播放操作绑在 `!input` 上下文上，所以在文本框里 `⌘←` 仍是「行首」，不受影响。
+///
+/// 音量加/减与上一首/下一首成套，用同一套主修饰键。
 pub const DEFAULT_SHORTCUT_TOGGLE: &str = "space";
 #[cfg(target_os = "macos")]
 pub const DEFAULT_SHORTCUT_PREVIOUS: &str = "cmd-left";
@@ -331,6 +337,14 @@ pub const DEFAULT_SHORTCUT_PREVIOUS: &str = "ctrl-left";
 pub const DEFAULT_SHORTCUT_NEXT: &str = "cmd-right";
 #[cfg(not(target_os = "macos"))]
 pub const DEFAULT_SHORTCUT_NEXT: &str = "ctrl-right";
+#[cfg(target_os = "macos")]
+pub const DEFAULT_SHORTCUT_VOLUME_UP: &str = "cmd-up";
+#[cfg(not(target_os = "macos"))]
+pub const DEFAULT_SHORTCUT_VOLUME_UP: &str = "ctrl-up";
+#[cfg(target_os = "macos")]
+pub const DEFAULT_SHORTCUT_VOLUME_DOWN: &str = "cmd-down";
+#[cfg(not(target_os = "macos"))]
+pub const DEFAULT_SHORTCUT_VOLUME_DOWN: &str = "ctrl-down";
 
 /// 配置为空（或只有空白）时回退到内置默认值。
 fn effective_shortcut<'a>(value: &'a str, default: &'a str) -> &'a str {
@@ -645,6 +659,8 @@ fn sanitize_config_value(value: &mut serde_json::Value) -> Vec<String> {
         "shortcut_toggle",
         "shortcut_previous",
         "shortcut_next",
+        "shortcut_volume_up",
+        "shortcut_volume_down",
         "play_mode",
         "quality_source",
         // 环境变量 token 绑定的服务地址（PR #348 四审）：不是凭据，但类型
@@ -986,6 +1002,8 @@ impl Default for Settings {
             shortcut_toggle: String::new(),
             shortcut_previous: String::new(),
             shortcut_next: String::new(),
+            shortcut_volume_up: String::new(),
+            shortcut_volume_down: String::new(),
             detailed_logs: false,
         }
     }
@@ -1250,6 +1268,8 @@ impl Settings {
             &mut self.shortcut_toggle,
             &mut self.shortcut_previous,
             &mut self.shortcut_next,
+            &mut self.shortcut_volume_up,
+            &mut self.shortcut_volume_down,
         ] {
             if let Some(normalized) = normalize_legacy_keystroke(field) {
                 *field = normalized;
@@ -2118,6 +2138,16 @@ impl Settings {
         effective_shortcut(&self.shortcut_next, DEFAULT_SHORTCUT_NEXT)
     }
 
+    /// 生效的音量加快捷键。
+    pub fn shortcut_volume_up(&self) -> &str {
+        effective_shortcut(&self.shortcut_volume_up, DEFAULT_SHORTCUT_VOLUME_UP)
+    }
+
+    /// 生效的音量减快捷键。
+    pub fn shortcut_volume_down(&self) -> &str {
+        effective_shortcut(&self.shortcut_volume_down, DEFAULT_SHORTCUT_VOLUME_DOWN)
+    }
+
     /// 用环境变量补全空字段（`SODA_COOKIE` / `QISHUI_SIGNER_URL` / `QISHUI_SIGNER_TOKEN`…），
     /// 便于先用 shell 跑起来，再逐步落到配置文件。
     ///
@@ -2239,6 +2269,8 @@ impl Settings {
             shortcut_toggle: _,
             shortcut_previous: _,
             shortcut_next: _,
+            shortcut_volume_up: _,
+            shortcut_volume_down: _,
             detailed_logs: _,
         } = self;
         SessionInputs {
@@ -3808,6 +3840,11 @@ mod tests {
         assert_eq!(settings.shortcut_toggle(), DEFAULT_SHORTCUT_TOGGLE);
         assert_eq!(settings.shortcut_previous(), DEFAULT_SHORTCUT_PREVIOUS);
         assert_eq!(settings.shortcut_next(), DEFAULT_SHORTCUT_NEXT);
+        assert_eq!(settings.shortcut_volume_up(), DEFAULT_SHORTCUT_VOLUME_UP);
+        assert_eq!(
+            settings.shortcut_volume_down(),
+            DEFAULT_SHORTCUT_VOLUME_DOWN
+        );
 
         let custom = Settings {
             shortcut_toggle: "alt-k".into(),
@@ -3818,9 +3855,11 @@ mod tests {
         assert_eq!(custom.shortcut_toggle(), "alt-k");
         assert_eq!(custom.shortcut_previous(), DEFAULT_SHORTCUT_PREVIOUS);
 
-        // 老配置文件里没有这三个字段
+        // 老配置文件里没有这几个字段
         let parsed: Settings = serde_json::from_str(r#"{"cookie":"x"}"#).expect("老配置应能解析");
         assert_eq!(parsed.shortcut_next(), DEFAULT_SHORTCUT_NEXT);
+        assert_eq!(parsed.shortcut_volume_up(), DEFAULT_SHORTCUT_VOLUME_UP);
+        assert_eq!(parsed.shortcut_volume_down(), DEFAULT_SHORTCUT_VOLUME_DOWN);
         assert!(parsed.shortcut_toggle.is_empty());
     }
 
@@ -4510,6 +4549,8 @@ mod tests {
             shortcut_toggle,
             shortcut_previous,
             shortcut_next,
+            shortcut_volume_up,
+            shortcut_volume_down,
             detailed_logs,
             // 签名服务列表/下标/环境变量资格都不算会话输入（会话只持激活那一对）。
             signers: _,
@@ -4591,6 +4632,12 @@ mod tests {
             }),
             changed("shortcut_next", |s| {
                 s.shortcut_next = format!("{shortcut_next}right")
+            }),
+            changed("shortcut_volume_up", |s| {
+                s.shortcut_volume_up = format!("{shortcut_volume_up}up")
+            }),
+            changed("shortcut_volume_down", |s| {
+                s.shortcut_volume_down = format!("{shortcut_volume_down}down")
             }),
             changed("detailed_logs", |s| {
                 s.detailed_logs = !*detailed_logs;

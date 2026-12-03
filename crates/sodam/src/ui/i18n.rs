@@ -248,6 +248,8 @@ impl Language {
             "关闭窗口" => "Close Window",
             "快捷键" => "Shortcuts",
             "播放 / 暂停" => "Play / Pause",
+            "音量加" => "Volume Up",
+            "音量减" => "Volume Down",
             "重绑" => "Rebind",
             "恢复默认" => "Reset",
             "取消" => "Cancel",
@@ -260,6 +262,7 @@ impl Language {
             }
             "快捷键已更新" => "Shortcut updated",
             "快捷键已恢复默认" => "Shortcut reset to default",
+            "恢复默认没成功：{}" => "Couldn't reset to default: {}",
             "聚焦搜索框" => "Focus the search box",
             "徽标键由系统占用，请换个组合键" => {
                 "The Windows/Super key belongs to the system — pick another combination"
@@ -271,6 +274,12 @@ impl Language {
                 "This row's key can't be parsed, so it is not bound"
             }
             "该组合键已被「{}」占用" => "Shortcut already used by \"{}\"",
+            "该组合键已被「{}」占用，现在没生效" => {
+                "Shortcut already used by \"{}\", and is not active"
+            }
+            "该组合键已用于「{}」，不能绑定" => {
+                "Shortcut is already used by \"{}\" — can't bind it"
+            }
             "该组合键由 macOS 菜单保留，不能绑定" => "Reserved by the macOS menu",
             "未在播放" => "Nothing playing",
             "「{}」共 {} 条结果" => "{}: {} results",
@@ -954,13 +963,6 @@ mod tests {
     use super::*;
     use std::path::{Path, PathBuf};
 
-    /// 这几条的英文由调用点自己拼，词典里故意没有。
-    const CALL_SITE_ONLY: &[&str] = &[
-        "Shortcut reset to default",
-        "Shortcut updated",
-        "该组合键已用于「{}」，不能绑定",
-    ];
-
     fn rs_files(dir: &Path, out: &mut Vec<PathBuf>) {
         let Ok(entries) = std::fs::read_dir(dir) else {
             return;
@@ -1123,13 +1125,14 @@ mod tests {
             // 串由 `signer_url_error_keys_have_english_entries` 守着。
             keys.extend(literal_keys(&source, ".localized_or_raw("));
             keys.extend(literal_keys(&source, ".textf("));
+            // 行内提示存的是 key，渲染时才查表（`ShortcutNote::Text("…")`），
+            // 不经过 `.tr(` 的样子，这里补扫一处。
+            keys.extend(literal_keys(&source, "ShortcutNote::Text("));
             keys.extend(nth_argument_literal(&source, ".failure_text(", 2));
             for key in keys {
                 scanned += 1;
                 let Some(english) = Language::english_text(key) else {
-                    if !CALL_SITE_ONLY.contains(&key) {
-                        missing.push(format!("{}: {key}", file.display()));
-                    }
+                    missing.push(format!("{}: {key}", file.display()));
                     continue;
                 };
                 // `textf` 按顺序填占位符：英文少一个就会输出半截话，界面看不出来。
