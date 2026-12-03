@@ -138,12 +138,8 @@ fn conflict_message(root: &Root, conflict: shortcuts::ShortcutConflict) -> Strin
     }
 }
 
-/// 行上该显示什么提示：录制期拒绝 / 加载时被让路 / 坏值 / 无。
-///
-/// 纯函数，只看 Settings 和 Slot，方便测试。
+/// 行上该显示什么提示：加载时被让路 / 坏值 / 无。录制期在视图里单独处理。
 enum RowNote {
-    /// 录制期的拒绝原因（已是 tr key）。
-    Capture(&'static str),
     /// 加载时被撞车让路（键是哑巴，行上得说得出）。
     Inactive(shortcuts::ShortcutConflict),
     /// 配置里的坏值（不绑也不崩）。
@@ -152,15 +148,7 @@ enum RowNote {
     NoNote,
 }
 
-fn decide_row_note(
-    settings: &Settings,
-    slot: Slot,
-    capturing: bool,
-    capture_note: Option<&str>,
-) -> RowNote {
-    if capturing {
-        return RowNote::Capture(capture_note.unwrap_or(""));
-    }
+fn decide_row_note(settings: &Settings, slot: Slot) -> RowNote {
     let stored = shortcuts::keystroke_of(settings, slot);
     if !shortcuts::is_bindable_source(stored) {
         return RowNote::BadValue;
@@ -168,10 +156,11 @@ fn decide_row_note(
     if shortcuts::is_active(settings, slot) {
         return RowNote::NoNote;
     }
-    if let Some(conflict) = shortcuts::shortcut_conflict(settings, slot, stored) {
-        return RowNote::Inactive(conflict);
-    }
-    RowNote::NoNote
+    // 到这里只有音量键可能被让路，冲突必然存在。
+    RowNote::Inactive(
+        shortcuts::shortcut_conflict(settings, slot, stored)
+            .expect("is_active 为 false 的音量键必有冲突"),
+    )
 }
 
 /// 一行：动作名 + 当前按键 + 操作按钮。
@@ -187,38 +176,19 @@ fn shortcut_row(root: &Root, slot: Slot, cx: &mut Context<Root>) -> AnyElement {
     // 提示长在出问题的这一行上（`status` 现在没有任何渲染出口，见 #40）：录制期的拒绝原因、
     // 配置里已有的坏值——不绑也不崩；以及加载时被撞车让路的键（键是哑巴，行上得说得出）。
     // 只有音量键可能被让路，播放键恒注册，提示只给前者，免得指着没哑的那行让用户改错对象。
-    let note: Option<String> =
-        match decide_row_note(
-            &root.settings,
-            slot,
-            capturing,
-            root.shortcut_note.as_deref(),
-        ) {
-            RowNote::Capture(key) => Some(root.tr(key).to_string()),
-            RowNote::Inactive(conflict) => {
-                // 加载时被让路的键：Playback 走带后缀的词条（现在没生效），
-                // MacosMenu/Fixed 已说「不能绑定」，不加后缀。
-                match conflict {
-                    shortcuts::ShortcutConflict::Playback(other) => {
-                        let label = slot_label(root, other);
-                        if root.language.is_zh() {
-                            Some(root.localized(
-                                "该组合键已被「{}」占用，现在没生效",
-                                &[label.to_string()],
-                            ))
-                        } else {
-                            Some(format!(
-                                "Shortcut already used by \"{}\", and is not active",
-                                label
-                            ))
-                        }
-                    }
-                    _ => Some(conflict_message(root, conflict)),
-                }
+    let note: Option<String> = if capturing {
+        root.shortcut_note.map(|note| root.tr(note).to_string())
+    } else {
+        match decide_row_note(&root.settings, slot) {
+            RowNote::Inactive(shortcuts::ShortcutConflict::Playback(other)) => {
+                let label = slot_label(root, other);
+                Some(root.localized("该组合键已被「{}」占用，现在没生效", &[label.to_string()]))
             }
+            RowNote::Inactive(conflict) => Some(conflict_message(root, conflict)),
             RowNote::BadValue => Some(root.tr("这一行的按键无法解析，未生效").to_string()),
             RowNote::NoNote => None,
-        };
+        }
+    };
 
     // 五行必须各有各的 id：gpui 的 `Div::id` 直接把传入值当 ElementId，不混父路径也不报错，
     // 共用字面量的话只有第一行拿到可交互节点，后四行的 on_click 永远不触发（见 #35）。
@@ -528,21 +498,10 @@ mod display_tests {
         assert!(shortcuts::is_bindable_source("ctrl-a"));
     }
 
-    /// decide_row_note 的三路判定：录制期 / 加载被让路 / 坏值 / 无。
+    /// decide_row_note 的三种状态：加载被让路 / 坏值 / 无。
     #[test]
     fn decide_row_note_covers_all_branches() {
         use crate::shortcuts::ShortcutConflict;
-
-        // 录制期：返回 Capture。
-        assert!(matches!(
-            decide_row_note(
-                &Settings::default(),
-                Slot::Toggle,
-                true,
-                Some("徽标键由系统占用")
-            ),
-            RowNote::Capture(_)
-        ));
 
         // 坏值：符号形式不绑。
         let bad = Settings {
@@ -550,7 +509,7 @@ mod display_tests {
             ..Default::default()
         };
         assert!(matches!(
-            decide_row_note(&bad, Slot::VolumeUp, false, None),
+            decide_row_note(&bad, Slot::VolumeUp),
             RowNote::BadValue
         ));
 
@@ -560,18 +519,18 @@ mod display_tests {
             ..Default::default()
         };
         assert!(matches!(
-            decide_row_note(&taken, Slot::VolumeUp, false, None),
+            decide_row_note(&taken, Slot::VolumeUp),
             RowNote::Inactive(ShortcutConflict::Playback(Slot::Previous))
         ));
 
         // 正常：音量键没撞车，返回 NoNote。
         assert!(matches!(
-            decide_row_note(&Settings::default(), Slot::VolumeUp, false, None),
+            decide_row_note(&Settings::default(), Slot::VolumeUp),
             RowNote::NoNote
         ));
         // 播放键恒注册，也返回 NoNote。
         assert!(matches!(
-            decide_row_note(&Settings::default(), Slot::Toggle, false, None),
+            decide_row_note(&Settings::default(), Slot::Toggle),
             RowNote::NoNote
         ));
     }
