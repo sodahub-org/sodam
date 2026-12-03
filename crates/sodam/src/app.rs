@@ -2278,7 +2278,7 @@ impl Root {
         self.notify_message(ui::message::MessageKind::Error, text.into(), Some(key))
     }
 
-    fn notify_message(
+    pub(crate) fn notify_message(
         &mut self,
         kind: ui::message::MessageKind,
         text: String,

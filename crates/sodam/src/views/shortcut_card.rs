@@ -143,11 +143,11 @@ fn inactive_message(root: &Root, conflict: shortcuts::ShortcutConflict) -> Strin
     }
 }
 
-/// 行上该显示哪条提示（渲染时才翻）：刚发生的拒绝 > 加载期的坏值/被让路。
+/// 行上该显示哪条提示（渲染时才翻）：坏值 > 刚发生的拒绝 > 加载期被让路。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum NoteSource {
     /// 刚发生的拒绝（录制撞车、徽标键/坏值被拒、恢复默认被拒）。
-    Injected,
+    Injected(ShortcutNote),
     /// 配置里的坏值，不绑也不崩。
     BadValue,
     /// 加载时被撞车让路。
@@ -158,19 +158,22 @@ enum NoteSource {
 
 /// 选行内提示：坏值是这一行自身状态，比一条「刚被拒」的原因更该显示；
 /// 录制期只给刚发生的那条，否则每按一个键都会跳回加载期的提示。
-fn pick_note(state: shortcuts::SlotState, has_injected: bool, capturing: bool) -> NoteSource {
+fn pick_note(
+    state: shortcuts::SlotState,
+    injected: Option<ShortcutNote>,
+    capturing: bool,
+) -> NoteSource {
     if capturing {
-        return if has_injected {
-            NoteSource::Injected
-        } else {
-            NoteSource::None
+        return match injected {
+            Some(note) => NoteSource::Injected(note),
+            None => NoteSource::None,
         };
     }
     if matches!(state, shortcuts::SlotState::BadValue) {
         return NoteSource::BadValue;
     }
-    if has_injected {
-        return NoteSource::Injected;
+    if let Some(note) = injected {
+        return NoteSource::Injected(note);
     }
     match state {
         shortcuts::SlotState::Inactive(conflict) => NoteSource::Inactive(conflict),
@@ -200,14 +203,15 @@ fn shortcut_note_text(root: &Root, note: ShortcutNote) -> String {
 fn reject(root: &mut Root, slot: Slot, note: ShortcutNote, announce: bool) {
     let text = shortcut_note_text(root, note);
     root.shortcut_note = Some((slot, note));
-    root.set_status_text(text.clone());
     if announce {
-        root.push_message_once(
+        // 状态行与轻提示共用 `notify_message`：脱敏、去重、时长都在那里。
+        root.notify_message(
             crate::ui::message::MessageKind::Warning,
             text,
-            Some(crate::ui::message::DEFAULT_DURATION),
-            "shortcut-conflict",
+            Some("shortcut-conflict"),
         );
+    } else {
+        root.set_status_text(text);
     }
 }
 
@@ -222,16 +226,15 @@ fn shortcut_row(root: &Root, slot: Slot, cx: &mut Context<Root>) -> AnyElement {
     };
     let customized = shortcuts::is_customized(&root.settings, slot);
     // 行内提示一直挂在出问题的这一行：状态行几秒就收走，用户回头看设置页时已经不知道
-    // 刚才为什么没生效。优先级：录制/恢复默认刚被拒的原因 > 这一行真实的坏值/被让路状态；
-    // 只有坏值是例外——它是这一行本身的状态，比一条「刚被拒」的原因更该显示。
+    // 刚才为什么没生效。优先级：坏值 > 刚发生的拒绝 > 加载期被让路（坏值是这一行自身状态）。
     let state = shortcuts::slot_state(&root.settings, slot);
     let injected = root
         .shortcut_note
         .as_ref()
         .filter(|(note_slot, _)| *note_slot == slot)
         .map(|(_, note)| *note);
-    let note: Option<String> = match pick_note(state, injected.is_some(), capturing) {
-        NoteSource::Injected => injected.map(|note| shortcut_note_text(root, note)),
+    let note: Option<String> = match pick_note(state, injected, capturing) {
+        NoteSource::Injected(note) => Some(shortcut_note_text(root, note)),
         NoteSource::BadValue => Some(root.tr("这一行的按键无法解析，未生效").to_string()),
         NoteSource::Inactive(conflict) => Some(inactive_message(root, conflict)),
         NoteSource::None => None,
@@ -371,8 +374,8 @@ fn shortcut_row(root: &Root, slot: Slot, cx: &mut Context<Root>) -> AnyElement {
 /// 设置页 → 快捷键板块。
 pub(crate) fn section(root: &Root, cx: &mut Context<Root>) -> AnyElement {
     let capturing = root.shortcut_capture.is_some();
-    // 行序跟 Slot::ALL 走。加一个动作还要同步：slot_label、Slot::element_id、
-    // shortcuts 的三个 match、config 的字段与默认值、i18n 词条。
+    // 行序跟 Slot::ALL 走。加一个动作还要同步：Slot::element_id、slot_label、
+    // shortcuts.rs 里所有按槽位穷举的 match、config 的字段与默认值、i18n 词条。
     let rows: Vec<AnyElement> = Slot::ALL
         .into_iter()
         .map(|slot| shortcut_row(root, slot, cx))
@@ -455,7 +458,7 @@ pub(crate) fn section(root: &Root, cx: &mut Context<Root>) -> AnyElement {
                         cx.notify();
                         return;
                     }
-                    // 规范串 #39 已经在 PR #42 中生成和过滤；这里只做绑定与提示。
+                    // 录制进来的串已经由 canonical_keystroke 归一化，这里只管绑定和提示。
                     if !shortcuts::is_bindable_source(&stored) {
                         reject(
                             root,
@@ -548,28 +551,39 @@ mod display_tests {
     /// 行内提示的选择顺序：录制期只给刚发生的那条；坏值 > 刚被拒 > 加载期被让路。
     #[test]
     fn pick_note_prefers_the_right_source() {
+        use crate::app::ShortcutNote;
         use crate::shortcuts::{ShortcutConflict, SlotState};
 
         let inactive = SlotState::Inactive(ShortcutConflict::Playback(Slot::Next));
+        let injected = ShortcutNote::Conflict {
+            conflict: ShortcutConflict::Playback(Slot::Previous),
+            from_reset: false,
+        };
         // 录制期：有注入就只显示注入，没注入不显示加载期提示。
-        assert_eq!(pick_note(inactive, true, true), NoteSource::Injected);
-        assert_eq!(pick_note(inactive, false, true), NoteSource::None);
+        assert_eq!(
+            pick_note(inactive, Some(injected), true),
+            NoteSource::Injected(injected)
+        );
+        assert_eq!(pick_note(inactive, None, true), NoteSource::None);
         // 坏值比刚发生的拒绝更该显示。
         assert_eq!(
-            pick_note(SlotState::BadValue, true, false),
+            pick_note(SlotState::BadValue, Some(injected), false),
             NoteSource::BadValue
         );
         // 刚被拒的行自己是好的：它盖过加载期状态。
         assert_eq!(
-            pick_note(SlotState::Active, true, false),
-            NoteSource::Injected
+            pick_note(SlotState::Active, Some(injected), false),
+            NoteSource::Injected(injected)
         );
-        assert_eq!(pick_note(inactive, true, false), NoteSource::Injected);
+        assert_eq!(
+            pick_note(inactive, Some(injected), false),
+            NoteSource::Injected(injected)
+        );
         // 没有刚发生的事，才轮到加载期状态。
         assert_eq!(
-            pick_note(inactive, false, false),
+            pick_note(inactive, None, false),
             NoteSource::Inactive(ShortcutConflict::Playback(Slot::Next))
         );
-        assert_eq!(pick_note(SlotState::Active, false, false), NoteSource::None);
+        assert_eq!(pick_note(SlotState::Active, None, false), NoteSource::None);
     }
 }

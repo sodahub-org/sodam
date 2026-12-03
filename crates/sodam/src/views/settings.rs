@@ -1108,12 +1108,7 @@ pub(crate) fn settings_view(
                                     root.apply_language_state("auto", cx);
                                     root.settings.language = "auto".to_string();
                                     root.save_settings();
-                                    let status = if root.language.is_zh() {
-                                        root.tr("语言已恢复为跟随系统").to_string()
-                                    } else {
-                                        "Language restored to system".to_string()
-                                    };
-                                    root.set_status_text(status);
+                                    root.set_status_text(root.localized("语言已恢复为跟随系统", &[]));
                                 }
                                 language => root.set_language(language, cx),
                             }

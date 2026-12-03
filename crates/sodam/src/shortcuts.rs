@@ -184,8 +184,8 @@ fn reserved_feature(candidate: &str) -> Option<&'static str> {
         .map(|_| "聚焦搜索框")
 }
 
-/// 一定会注册的占用方：系统菜单、应用内固定功能、三个播放动作。
-fn hard_conflict(settings: &Settings, slot: Slot, candidate: &str) -> Option<ShortcutConflict> {
+/// macOS 菜单保留键、应用内固定功能：任何槽位都不许绑。
+fn reserved_conflict(candidate: &str) -> Option<ShortcutConflict> {
     let candidate = candidate.trim();
     if cfg!(target_os = "macos")
         && matches!(
@@ -196,52 +196,34 @@ fn hard_conflict(settings: &Settings, slot: Slot, candidate: &str) -> Option<Sho
         return Some(ShortcutConflict::MacosMenu);
     }
     // 固定功能先判：两种原因同时命中时，「已被聚焦搜索框占用」才是能照着换键的那句。
-    if let Some(feature) = reserved_feature(candidate) {
-        return Some(ShortcutConflict::Fixed(feature));
-    }
-
-    Slot::ALL
-        .into_iter()
-        .filter(|other| !matches!(other, Slot::VolumeUp | Slot::VolumeDown))
-        .filter(|other| *other != slot)
-        .find(|other| keystroke_of(settings, *other).eq_ignore_ascii_case(candidate))
-        .map(ShortcutConflict::Playback)
+    reserved_feature(candidate).map(ShortcutConflict::Fixed)
 }
 
-/// 音量槽位的键现在真的注册着吗：能解析、没被硬冲突挡住、也没输给同键的音量加。
-fn volume_registered(settings: &Settings, slot: Slot) -> bool {
-    let source = keystroke_of(settings, slot);
-    if !is_bindable_source(source) || hard_conflict(settings, slot, source).is_some() {
-        return false;
-    }
-    match slot {
-        // 音量减和音量加同键时，音量减让路。
-        Slot::VolumeDown => !keystroke_of(settings, Slot::VolumeUp).eq_ignore_ascii_case(source),
-        Slot::VolumeUp => true,
-        _ => false,
-    }
-}
-
-/// 检查候选键能否绑到 `slot`：播放槽位是「我要绑这个键」，
-/// 音量槽位是「我自己有没有撞车让路」（[`slot_state`] 用）。
-/// 比较生效值，忽略大小写和前后空白。
-pub fn shortcut_conflict(
+/// `Slot::ALL` 里排在 `slot` 前面、生效键就是这个候选的槽位：靠前的赢。
+///
+/// 只看 `keystroke_of` 不算对方是否注册：对方被更靠前的槽位挤掉时，那个更靠前的
+/// 槽位一定是同一个键，扫描照样命中。
+fn earlier_slot_conflict(
     settings: &Settings,
     slot: Slot,
     candidate: &str,
 ) -> Option<ShortcutConflict> {
     let candidate = candidate.trim();
-    if let Some(conflict) = hard_conflict(settings, slot, candidate) {
-        return Some(conflict);
-    }
     Slot::ALL
         .into_iter()
-        .filter(|other| matches!(other, Slot::VolumeUp | Slot::VolumeDown) && *other != slot)
-        .find(|other| {
-            volume_registered(settings, *other)
-                && keystroke_of(settings, *other).eq_ignore_ascii_case(candidate)
-        })
+        .take_while(|other| *other != slot)
+        .find(|other| keystroke_of(settings, *other).eq_ignore_ascii_case(candidate))
         .map(ShortcutConflict::Playback)
+}
+
+/// 检查候选键能否绑到 `slot`：保留键不让绑；`Slot::ALL` 里靠前的槽位占着的键
+/// 也不让绑（靠后的自然让路）。比较生效值，忽略大小写和前后空白。
+pub fn shortcut_conflict(
+    settings: &Settings,
+    slot: Slot,
+    candidate: &str,
+) -> Option<ShortcutConflict> {
+    reserved_conflict(candidate).or_else(|| earlier_slot_conflict(settings, slot, candidate))
 }
 
 /// 装好动作处理器，并按配置应用一次绑定。启动时调用一次。
@@ -345,33 +327,16 @@ pub(crate) enum SlotState {
 }
 
 /// 一次算出槽位状态：设置页的行内提示与 [`bindings`] 共用这一份判定。
-///
-/// 播放键之间同键时，`Slot::ALL` 靠前的保留，后面的让路；音量键同理，
-/// 并且还会让路给系统菜单/固定功能/播放键。
+/// 保留键先拦；然后 `Slot::ALL` 靠前的槽位同键时后面的让路。
 pub(crate) fn slot_state(settings: &Settings, slot: Slot) -> SlotState {
     let source = keystroke_of(settings, slot);
     if !is_bindable_source(source) {
         return SlotState::BadValue;
     }
-    let conflict = match slot {
-        Slot::VolumeUp | Slot::VolumeDown => shortcut_conflict(settings, slot, source),
-        _ => playback_conflict(settings, slot),
-    };
-    match conflict {
+    match reserved_conflict(source).or_else(|| earlier_slot_conflict(settings, slot, source)) {
         Some(conflict) => SlotState::Inactive(conflict),
         None => SlotState::Active,
     }
-}
-
-/// 播放槽位撞上了排在它前面的同键播放键（手改配置才能造出来）。
-fn playback_conflict(settings: &Settings, slot: Slot) -> Option<ShortcutConflict> {
-    let source = keystroke_of(settings, slot);
-    Slot::ALL
-        .into_iter()
-        .take_while(|other| *other != slot)
-        .filter(|other| !matches!(other, Slot::VolumeUp | Slot::VolumeDown))
-        .find(|other| keystroke_of(settings, *other).eq_ignore_ascii_case(source))
-        .map(ShortcutConflict::Playback)
 }
 
 /// 「恢复默认」：先查默认键会不会占住别人，撞了就拒绝（Err）；没撞才清空字段。
@@ -531,17 +496,19 @@ mod tests {
         }
     }
 
+    /// 播放键之间：靠前的槽位占着键时，后面的重绑要拒；靠前的拿后面的键不拒（后面的让路）。
     #[test]
-    fn playback_slots_reject_each_others_effective_shortcuts() {
+    fn earlier_playback_slot_keeps_its_key() {
         // alt-left/right 在任何平台都不是音量默认键，碰不到槽位外的干扰。
         let settings = settings_with("alt-left", "alt-right");
         assert_eq!(
             shortcut_conflict(&settings, Slot::Next, "ALT-LEFT"),
             Some(ShortcutConflict::Playback(Slot::Previous))
         );
+        // 播放/暂停在最前：拿下一首的键不报冲突，绑完下一首让路。
         assert_eq!(
             shortcut_conflict(&settings, Slot::Toggle, "alt-right"),
-            Some(ShortcutConflict::Playback(Slot::Next))
+            None
         );
         assert_eq!(
             shortcut_conflict(&settings, Slot::Toggle, "alt-space"),
@@ -570,25 +537,30 @@ mod tests {
         assert_eq!(shortcut_conflict(&settings, Slot::Previous, "alt-k"), None);
     }
 
-    /// 音量键与播放键互相挡：默认配置下把音量加绑成「上一首」的键会被拒。
+    /// 顺序规则：播放键在前，音量键在后。播放键拿音量键不报冲突（音量让路）；
+    /// 音量键拿播放键要拒；音量键之间同键时靠前的音量加赢。
     #[test]
-    fn volume_slots_reject_playback_shortcuts_and_vice_versa() {
+    fn volume_slots_yield_to_playback_slots() {
         let settings = Settings::default();
         // 生效值直接从 Settings 拿，不抄平台分支——改默认键时测试跟着走。
         let volume_up_default = settings.shortcut_volume_up();
+        let volume_down_default = settings.shortcut_volume_down();
         assert_eq!(
             shortcut_conflict(&settings, Slot::Previous, volume_up_default),
-            Some(ShortcutConflict::Playback(Slot::VolumeUp))
+            None
         );
         assert_eq!(
             shortcut_conflict(&settings, Slot::VolumeUp, "space"),
             Some(ShortcutConflict::Playback(Slot::Toggle))
         );
-        // 音量加与音量减之间同样互斥。
-        let volume_down_default = settings.shortcut_volume_down();
+        // 音量键同键：靠前的音量加赢，音量减拿这个键被拒；反过来音量加拿音量减的键不拒。
+        assert_eq!(
+            shortcut_conflict(&settings, Slot::VolumeDown, volume_up_default),
+            Some(ShortcutConflict::Playback(Slot::VolumeUp))
+        );
         assert_eq!(
             shortcut_conflict(&settings, Slot::VolumeUp, volume_down_default),
-            Some(ShortcutConflict::Playback(Slot::VolumeDown))
+            None
         );
         // 没人占用的键照常可绑。
         assert_eq!(shortcut_conflict(&settings, Slot::VolumeUp, "alt-k"), None);
@@ -651,7 +623,7 @@ mod tests {
         );
     }
 
-    /// 两个音量键填成同一个键：音量加优先、音量减让路（见 `volume_registered`）。
+    /// 两个音量键填成同一个键：音量加优先、音量减让路。
     /// 让路的那一个不能被当成占用去挡别人，也不能两边都哑掉。
     #[test]
     fn duplicated_volume_keys_keep_only_the_first_slot() {
@@ -674,11 +646,38 @@ mod tests {
             Slot::ALL.len() - 1,
             "同键时只少一个音量减，其余四个照常注册"
         );
-        // 音量减让路、音量加占着这个键：重绑到上一首还得拒绝，但原因是指向音量加。
+        // 播放键更靠前：拿这个键不报冲突（音量加让路），不是拿让路的音量加去挡。
+        assert_eq!(shortcut_conflict(&settings, Slot::Previous, &shared), None);
+    }
+
+    /// 手改配置把播放键设成固定功能的键：槽位按被占用显示，不注册。
+    #[test]
+    fn playback_slot_with_fixed_feature_key_is_inactive() {
+        let reserved = canonical_keystroke(&Keystroke::parse(FOCUS_SEARCH_SOURCE).unwrap());
+        let settings = Settings {
+            shortcut_toggle: reserved,
+            ..Default::default()
+        };
         assert_eq!(
-            shortcut_conflict(&settings, Slot::Previous, &shared),
-            Some(ShortcutConflict::Playback(Slot::VolumeUp))
+            slot_state(&settings, Slot::Toggle),
+            SlotState::Inactive(ShortcutConflict::Fixed("聚焦搜索框"))
         );
+        assert_eq!(bindings(&settings).len(), Slot::ALL.len() - 1);
+    }
+
+    /// 手改配置把播放键设成 macOS 菜单键：槽位按被占用显示，不注册。
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn playback_slot_with_macos_menu_key_is_inactive() {
+        let settings = Settings {
+            shortcut_toggle: "cmd-q".into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            slot_state(&settings, Slot::Toggle),
+            SlotState::Inactive(ShortcutConflict::MacosMenu)
+        );
+        assert_eq!(bindings(&settings).len(), Slot::ALL.len() - 1);
     }
 
     /// 手改配置把两个播放键写成同一个：靠前的那个注册，后面那个按被占用显示。
