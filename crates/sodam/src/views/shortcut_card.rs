@@ -122,25 +122,15 @@ enum Tone {
 }
 
 /// 冲突提示文案：录制新键与恢复默认（Rejected）/ 加载时被让路（Inactive）共用。
-/// Playback 冲突按语气选不同词条；MacosMenu/Fixed 两种语气文案相同。
+/// Playback 按语气选词条；MacosMenu/Fixed 不分语气。全部走 localized，i18n 词典是唯一文案源。
 fn conflict_message(root: &Root, conflict: shortcuts::ShortcutConflict, tone: Tone) -> String {
     match conflict {
         shortcuts::ShortcutConflict::Playback(other) => {
             let label = slot_label(root, other);
             match tone {
-                Tone::Rejected => {
-                    if root.language.is_zh() {
-                        root.localized("该组合键已被「{}」占用", &[label.to_string()])
-                    } else {
-                        format!("Shortcut already used by \"{label}\"")
-                    }
-                }
+                Tone::Rejected => root.localized("该组合键已被「{}」占用", &[label.to_string()]),
                 Tone::Inactive => {
-                    if root.language.is_zh() {
-                        root.localized("该组合键已被「{}」占用，现在没生效", &[label.to_string()])
-                    } else {
-                        format!("Shortcut already used by \"{label}\", and is not active")
-                    }
+                    root.localized("该组合键已被「{}」占用，现在没生效", &[label.to_string()])
                 }
             }
         }
@@ -149,11 +139,7 @@ fn conflict_message(root: &Root, conflict: shortcuts::ShortcutConflict, tone: To
         }
         shortcuts::ShortcutConflict::Fixed(feature) => {
             let label = root.tr(feature).to_string();
-            if root.language.is_zh() {
-                root.localized("该组合键已用于「{}」，不能绑定", &[label])
-            } else {
-                format!("Shortcut is already used by \"{label}\"")
-            }
+            root.localized("该组合键已用于「{}」，不能绑定", &[label])
         }
     }
 }

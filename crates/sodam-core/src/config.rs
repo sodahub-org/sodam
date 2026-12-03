@@ -215,10 +215,9 @@ pub struct Settings {
     pub shortcut_previous: String,
     /// 下一首。
     pub shortcut_next: String,
-    /// 音量加快捷键（gpui 的 keystroke 写法，如 `ctrl-up`）。
-    /// 空串 = 用内置默认值 `DEFAULT_SHORTCUT_*`。
+    /// 音量加。
     pub shortcut_volume_up: String,
-    /// 音量减快捷键。
+    /// 音量减。
     pub shortcut_volume_down: String,
     /// 详细日志：打开后把六个话题都提到 DEBUG，即时生效、重启保持。
     ///
@@ -328,8 +327,7 @@ fn qr_device(device_id: &str, install_id: &str) -> libresoda::soda::qr_login::Qr
 ///
 /// 播放操作绑在 `!input` 上下文上，所以在文本框里 `⌘←` 仍是「行首」，不受影响。
 ///
-/// 音量加/减与上一首/下一首成套：上/下箭头对左/右箭头，三个平台都用主修饰键
-/// （macOS `⌘↑`/`⌘↓`、其他平台 `Ctrl+↑`/`Ctrl+↓`）。具体默认值见下面的常量。
+/// 音量加/减与上一首/下一首成套，用同一套主修饰键。
 pub const DEFAULT_SHORTCUT_TOGGLE: &str = "space";
 #[cfg(target_os = "macos")]
 pub const DEFAULT_SHORTCUT_PREVIOUS: &str = "cmd-left";
@@ -3861,6 +3859,7 @@ mod tests {
         let parsed: Settings = serde_json::from_str(r#"{"cookie":"x"}"#).expect("老配置应能解析");
         assert_eq!(parsed.shortcut_next(), DEFAULT_SHORTCUT_NEXT);
         assert_eq!(parsed.shortcut_volume_up(), DEFAULT_SHORTCUT_VOLUME_UP);
+        assert_eq!(parsed.shortcut_volume_down(), DEFAULT_SHORTCUT_VOLUME_DOWN);
         assert!(parsed.shortcut_toggle.is_empty());
     }
 
