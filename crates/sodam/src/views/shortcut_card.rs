@@ -113,15 +113,35 @@ fn slot_label(root: &Root, slot: Slot) -> &'static str {
     }
 }
 
-/// 冲突提示文案：录制新键与恢复默认两条路径共用（键还没注册，被拒绝）。
-fn conflict_message(root: &Root, conflict: shortcuts::ShortcutConflict) -> String {
+/// 冲突提示的语气：录制/恢复默认被拒绝 vs 加载时被让路（键是哑巴）。
+enum Tone {
+    /// 键还没注册，被拒绝。
+    Rejected,
+    /// 键被让路，没生效。
+    Inactive,
+}
+
+/// 冲突提示文案：录制新键与恢复默认（Rejected）/ 加载时被让路（Inactive）共用。
+/// Playback 冲突按语气选不同词条；MacosMenu/Fixed 两种语气文案相同。
+fn conflict_message(root: &Root, conflict: shortcuts::ShortcutConflict, tone: Tone) -> String {
     match conflict {
         shortcuts::ShortcutConflict::Playback(other) => {
             let label = slot_label(root, other);
-            if root.language.is_zh() {
-                root.localized("该组合键已被「{}」占用", &[label.to_string()])
-            } else {
-                format!("Shortcut already used by \"{label}\"")
+            match tone {
+                Tone::Rejected => {
+                    if root.language.is_zh() {
+                        root.localized("该组合键已被「{}」占用", &[label.to_string()])
+                    } else {
+                        format!("Shortcut already used by \"{label}\"")
+                    }
+                }
+                Tone::Inactive => {
+                    if root.language.is_zh() {
+                        root.localized("该组合键已被「{}」占用，现在没生效", &[label.to_string()])
+                    } else {
+                        format!("Shortcut already used by \"{label}\", and is not active")
+                    }
+                }
             }
         }
         shortcuts::ShortcutConflict::MacosMenu => {
@@ -180,11 +200,7 @@ fn shortcut_row(root: &Root, slot: Slot, cx: &mut Context<Root>) -> AnyElement {
         root.shortcut_note.map(|note| root.tr(note).to_string())
     } else {
         match decide_row_note(&root.settings, slot) {
-            RowNote::Inactive(shortcuts::ShortcutConflict::Playback(other)) => {
-                let label = slot_label(root, other);
-                Some(root.localized("该组合键已被「{}」占用，现在没生效", &[label.to_string()]))
-            }
-            RowNote::Inactive(conflict) => Some(conflict_message(root, conflict)),
+            RowNote::Inactive(conflict) => Some(conflict_message(root, conflict, Tone::Inactive)),
             RowNote::BadValue => Some(root.tr("这一行的按键无法解析，未生效").to_string()),
             RowNote::NoNote => None,
         }
@@ -299,7 +315,8 @@ fn shortcut_row(root: &Root, slot: Slot, cx: &mut Context<Root>) -> AnyElement {
                                 // 撞了就拒绝并提示；没撞才清空字段。
                                 match shortcuts::reset_shortcut(&mut root.settings, slot) {
                                     Err(conflict) => {
-                                        let message = conflict_message(root, conflict);
+                                        let message =
+                                            conflict_message(root, conflict, Tone::Rejected);
                                         root.set_status_text(message.clone());
                                         root.push_message_once(
                                             crate::ui::message::MessageKind::Warning,
@@ -397,7 +414,7 @@ pub(crate) fn section(root: &Root, cx: &mut Context<Root>) -> AnyElement {
                     if let Some(conflict) =
                         shortcuts::shortcut_conflict(&root.settings, slot, &stored)
                     {
-                        let message = conflict_message(root, conflict);
+                        let message = conflict_message(root, conflict, Tone::Rejected);
                         root.set_status_text(message.clone());
                         root.push_message_once(
                             crate::ui::message::MessageKind::Warning,
