@@ -1103,8 +1103,9 @@ pub(crate) fn settings_view(
                         .on_click(cx.listener(move |root, _event: &ClickEvent, _window, cx| {
                             match value {
                                 Language::System => {
-                                    root.language = Language::system_locale();
-                                    root.language_follows_system = true;
+                                    // 与 set_language 共用同一套语言状态应用（含 macOS 菜单刷新），
+                                    // 只额外把配置回写成 auto。
+                                    root.apply_language_state("auto", cx);
                                     root.settings.language = "auto".to_string();
                                     root.save_settings();
                                     let status = if root.language.is_zh() {
@@ -1113,14 +1114,9 @@ pub(crate) fn settings_view(
                                         "Language restored to system".to_string()
                                     };
                                     root.set_status_text(status);
-                                    // macOS 菜单栏的标题也要跟着换语言。
-                                    #[cfg(target_os = "macos")]
-                                    crate::menus::refresh(cx, root.language);
                                 }
                                 language => root.set_language(language, cx),
                             }
-                            // 行内提示是按旧语言拼好的，切语言后一律清掉。
-                            root.shortcut_note = None;
                             cx.notify();
                         }))
                         .child(

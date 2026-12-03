@@ -1125,6 +1125,9 @@ mod tests {
             // 串由 `signer_url_error_keys_have_english_entries` 守着。
             keys.extend(literal_keys(&source, ".localized_or_raw("));
             keys.extend(literal_keys(&source, ".textf("));
+            // 行内提示存的是 key，渲染时才查表（`ShortcutNote::Text("…")`），
+            // 不经过 `.tr(` 的样子，这里补扫一处。
+            keys.extend(literal_keys(&source, "ShortcutNote::Text("));
             keys.extend(nth_argument_literal(&source, ".failure_text(", 2));
             for key in keys {
                 scanned += 1;

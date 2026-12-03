@@ -4698,7 +4698,7 @@ impl Root {
         // 离开设置页时录制态不会自己结束：卡片不在树上时收不到键，但回到设置页那一行
         // 还显示着「按下新的组合键…」，用户随手按一个键就被写进配置。
         self.shortcut_capture = None;
-        self.shortcut_note = None;
+        self.clear_shortcut_note();
         if !self.settings.cookie.trim().is_empty() {
             match self.nav {
                 // 已经有失败终态时不自动重发：否则「失败 → set_nav(Home) → 再发」会变成
@@ -5934,11 +5934,10 @@ impl Root {
             incoming.login_device_id = old.login_device_id.clone();
             incoming.login_install_id = old.login_install_id.clone();
         }
-        let shortcuts_changed = old.shortcut_toggle != incoming.shortcut_toggle
-            || old.shortcut_previous != incoming.shortcut_previous
-            || old.shortcut_next != incoming.shortcut_next
-            || old.shortcut_volume_up != incoming.shortcut_volume_up
-            || old.shortcut_volume_down != incoming.shortcut_volume_down;
+        let shortcuts_changed = crate::shortcuts::Slot::ALL.iter().any(|slot| {
+            crate::shortcuts::configured_of(&old, *slot)
+                != crate::shortcuts::configured_of(&incoming, *slot)
+        });
         // 另算一份「音质变没变」不算第二张分类表：它只决定要不要按新意图重新预取，
         // 要不要重建会话由下面的 `session_inputs_differ` 统一判。
         let quality_changed =

@@ -388,6 +388,18 @@ pub(crate) fn modal_dismiss_target(
     }
 }
 
+/// 设置页行内提示的内容：存「怎么算」，渲染时再按当前语言拼。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ShortcutNote {
+    /// 一句固定词条（徽标键被系统占用、按键无法绑定）。
+    Text(&'static str),
+    /// 撞车被拒；`from_reset` = 恢复默认被拒，渲染时加动作前缀。
+    Conflict {
+        conflict: crate::shortcuts::ShortcutConflict,
+        from_reset: bool,
+    },
+}
+
 /// 根视图状态。
 pub struct Root {
     pub nav: Nav,
@@ -539,14 +551,11 @@ pub struct Root {
     /// 正在录制的动作（None = 没在录制）。
     pub shortcut_capture: Option<crate::shortcuts::Slot>,
     /// 当前行的行内提示（录制被拒、恢复默认被拒）：带上槽位，只长在出问题的那一行上。
-    /// 存的是已经翻好的文案：撞车提示带占位符参数，`&'static str` 装不下；
-    /// 切语言时 `apply_language_state` 会清掉，免得旧语言的句子留在行上。
+    /// 存的是「怎么算」而不是算好的句子，渲染时按当前语言拼，切语言不会留下旧句子。
     ///
-    /// 清理时机：录制中每次按键先清再按需写（成功、Esc 都落在这一次清空里）、
-    /// 卡片上两个按钮的点击、离开设置页（`set_nav`）、切语言（`apply_language_state`，
-    /// 设置页「跟随系统」分支另补一次，它不走那条路）。不走状态行的原因：那边几秒后
-    /// 自己收走，行内提示要一直挂到下一次操作。
-    pub shortcut_note: Option<(crate::shortcuts::Slot, String)>,
+    /// 清理时机：下一次按键、卡片上的按钮点击、换页。状态行几秒后自己收走，
+    /// 行内提示要挂到下一次操作，所以不放进 `status_line`。
+    pub shortcut_note: Option<(crate::shortcuts::Slot, ShortcutNote)>,
     /// 快捷键配置有改动，需要重新注册 keymap（由 main 的托盘循环统一应用）。
     pub shortcuts_dirty: Arc<AtomicBool>,
     /// 搜索结果与加载状态。
@@ -2285,8 +2294,6 @@ impl Root {
     ///
     /// 空/未识别的值回退到跟随系统；调用方自己决定要不要回写 `settings.language`。
     pub(crate) fn apply_language_state(&mut self, key: &str, cx: &mut Context<Self>) {
-        // 行内提示是按旧语言拼好的句子，切语言后不能留着（渲染只读这个字段）。
-        self.shortcut_note = None;
         // 只有 macOS 要刷菜单栏；其它平台该参数用不上。
         #[cfg(not(target_os = "macos"))]
         let _ = cx;
@@ -2303,6 +2310,11 @@ impl Root {
         // macOS 菜单栏的标题也要跟着换语言。
         #[cfg(target_os = "macos")]
         crate::menus::refresh(cx, self.language);
+    }
+
+    /// 清掉设置页当前行的行内提示（按键、按钮、换页都走这里）。
+    pub(crate) fn clear_shortcut_note(&mut self) {
+        self.shortcut_note = None;
     }
 
     pub fn set_language(&mut self, language: Language, cx: &mut Context<Self>) {

@@ -317,7 +317,7 @@ fn qr_device(device_id: &str, install_id: &str) -> libresoda::soda::qr_login::Qr
     }
 }
 
-/// 播放控制快捷键的内置默认值。
+/// 播放与音量快捷键的内置默认值。
 ///
 /// 播放/暂停三平台都用 `Space`；上一首/下一首按平台分开：
 /// * macOS 用 `⌘←` / `⌘→`（Apple Music 就是这两个键）。**不能用 `⌃←`/`⌃→`**：
