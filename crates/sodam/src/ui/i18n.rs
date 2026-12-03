@@ -276,6 +276,9 @@ impl Language {
             "该组合键已被「{}」占用，现在没生效" => {
                 "Shortcut already used by \"{}\", and is not active"
             }
+            "该组合键已用于「{}」，不能绑定" => {
+                "Shortcut is already used by \"{}\" — can't bind it"
+            }
             "该组合键由 macOS 菜单保留，不能绑定" => "Reserved by the macOS menu",
             "未在播放" => "Nothing playing",
             "「{}」共 {} 条结果" => "{}: {} results",
@@ -960,11 +963,7 @@ mod tests {
     use std::path::{Path, PathBuf};
 
     /// 这几条的英文由调用点自己拼，词典里故意没有。
-    const CALL_SITE_ONLY: &[&str] = &[
-        "Shortcut reset to default",
-        "Shortcut updated",
-        "该组合键已用于「{}」，不能绑定",
-    ];
+    const CALL_SITE_ONLY: &[&str] = &["Shortcut reset to default", "Shortcut updated"];
 
     fn rs_files(dir: &Path, out: &mut Vec<PathBuf>) {
         let Ok(entries) = std::fs::read_dir(dir) else {
