@@ -511,10 +511,11 @@ pub struct Root {
     /// 正在录制的动作（None = 没在录制）。
     pub shortcut_capture: Option<crate::shortcuts::Slot>,
     /// 当前行的行内提示（录制被拒、恢复默认被拒）：带上槽位，只长在出问题的那一行上。
-    /// 存的是已经翻好的文案：撞车提示带占位符参数，`&'static str` 装不下。
+    /// 存的是已经翻好的文案：撞车提示带占位符参数，`&'static str` 装不下；
+    /// 切语言时 `apply_language_state` 会清掉，免得旧语言的句子留在行上。
     ///
-    /// 下一次按键、取消、离开设置页或点其它按钮时清掉。不走 `status`——那个字段
-    /// 现在没有任何地方渲染（见 #40），提示必须长在行的位置。
+    /// 不走状态行（`status_line`）的原因：那边几秒后自己收走，用户回头看设置页时
+    /// 已经不知道刚才为什么没生效；行内提示要一直挂到下一次操作。
     pub shortcut_note: Option<(crate::shortcuts::Slot, String)>,
     /// 快捷键配置有改动，需要重新注册 keymap（由 main 的托盘循环统一应用）。
     pub shortcuts_dirty: Arc<AtomicBool>,
@@ -2218,6 +2219,8 @@ impl Root {
     ///
     /// 空/未识别的值回退到跟随系统；调用方自己决定要不要回写 `settings.language`。
     pub(crate) fn apply_language_state(&mut self, key: &str, cx: &mut Context<Self>) {
+        // 行内提示是按旧语言拼好的句子，切语言后不能留着（渲染只读这个字段）。
+        self.shortcut_note = None;
         // 只有 macOS 要刷菜单栏；其它平台该参数用不上。
         #[cfg(not(target_os = "macos"))]
         let _ = cx;

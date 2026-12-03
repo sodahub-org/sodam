@@ -5,7 +5,6 @@
 
 use super::*;
 use crate::shortcuts::{self, Slot};
-use sodam_core::Settings;
 use std::sync::atomic::Ordering;
 
 /// 存储串 → 给人看的按键形式。
@@ -145,24 +144,6 @@ fn conflict_message(root: &Root, conflict: shortcuts::ShortcutConflict, tone: To
     }
 }
 
-/// 行上该显示什么提示：加载时被让路 / 坏值 / 无。录制期在视图里单独处理。
-enum RowNote {
-    /// 加载时被撞车让路（键是哑巴，行上得说得出）。
-    Inactive(shortcuts::ShortcutConflict),
-    /// 配置里的坏值（不绑也不崩）。
-    BadValue,
-    /// 什么都不提示。
-    NoNote,
-}
-
-fn decide_row_note(settings: &Settings, slot: Slot) -> RowNote {
-    match shortcuts::slot_state(settings, slot) {
-        shortcuts::SlotState::Inactive(conflict) => RowNote::Inactive(conflict),
-        shortcuts::SlotState::BadValue => RowNote::BadValue,
-        shortcuts::SlotState::Active => RowNote::NoNote,
-    }
-}
-
 /// 一行：动作名 + 当前按键 + 操作按钮。
 fn shortcut_row(root: &Root, slot: Slot, cx: &mut Context<Root>) -> AnyElement {
     let capturing = root.shortcut_capture == Some(slot);
@@ -173,32 +154,27 @@ fn shortcut_row(root: &Root, slot: Slot, cx: &mut Context<Root>) -> AnyElement {
         display_keystroke(stored)
     };
     let customized = shortcuts::is_customized(&root.settings, slot);
-    // 提示长在出问题的这一行上（`status` 现在没有任何渲染出口，见 #40）：录制期的拒绝原因、
-    // 配置里已有的坏值——不绑也不崩；以及加载时被撞车让路的键（键是哑巴，行上得说得出）。
-    // 只有音量键可能被让路，播放键恒注册，提示只给前者，免得指着没哑的那行让用户改错对象。
-    //
-    // 录制期和「恢复默认被拒」的提示存在 `shortcut_note` 里（带槽位），优先级高于行状态：
-    // 那是刚发生的动作，用户正盯着这一行看原因。
-    let note: Option<String> = root
+    // 行内提示一直挂在出问题的这一行：状态行几秒就收走，用户回头看设置页时已经不知道
+    // 刚才为什么没生效。优先级：录制/恢复默认刚被拒的原因 > 这一行真实的坏值/被让路状态；
+    // 只有坏值是例外——它是这一行本身的状态，比一条「刚被拒」的原因更该显示。
+    let state = shortcuts::slot_state(&root.settings, slot);
+    let injected = root
         .shortcut_note
         .as_ref()
         .filter(|(note_slot, _)| *note_slot == slot)
-        .map(|(_, text)| text.clone())
-        .or_else(|| {
-            if capturing {
-                return None;
+        .map(|(_, text)| text.clone());
+    let note: Option<String> = if capturing {
+        injected
+    } else if matches!(state, shortcuts::SlotState::BadValue) {
+        Some(root.tr("这一行的按键无法解析，未生效").to_string())
+    } else {
+        injected.or_else(|| match state {
+            shortcuts::SlotState::Inactive(conflict) => {
+                Some(conflict_message(root, conflict, Tone::Inactive))
             }
-            match decide_row_note(&root.settings, slot) {
-                RowNote::Inactive(conflict) => {
-                    Some(conflict_message(root, conflict, Tone::Inactive))
-                }
-                RowNote::BadValue => Some(root.tr("这一行的按键无法解析，未生效").to_string()),
-                RowNote::NoNote => None,
-            }
-        });
-
-    // 五行必须各有各的 id：gpui 的 `Div::id` 直接把传入值当 ElementId，不混父路径也不报错，
-    // 共用字面量的话只有第一行拿到可交互节点，后四行的 on_click 永远不触发（见 #35）。
+            _ => None,
+        })
+    };
     let slot_key = match slot {
         Slot::Toggle => "toggle",
         Slot::Previous => "previous",
@@ -307,13 +283,16 @@ fn shortcut_row(root: &Root, slot: Slot, cx: &mut Context<Root>) -> AnyElement {
                                 // 撞了就拒绝并在本行提示；没撞才清空字段。
                                 match shortcuts::reset_shortcut(&mut root.settings, slot) {
                                     Err(conflict) => {
+                                        // 行上必须点明是「恢复默认」失败：这一行本身往往是好的，
+                                        // 只说「被占用」会被读成「这行有问题」，而且提示会一直挂着。
                                         let message =
                                             conflict_message(root, conflict, Tone::Rejected);
-                                        root.shortcut_note = Some((slot, message.clone()));
-                                        root.set_status_text(message.clone());
+                                        let note = root.localized("恢复默认没成功：{}", &[message]);
+                                        root.shortcut_note = Some((slot, note.clone()));
+                                        root.set_status_text(note.clone());
                                         root.push_message_once(
                                             crate::ui::message::MessageKind::Warning,
-                                            message,
+                                            note,
                                             Some(crate::ui::message::DEFAULT_DURATION),
                                             "shortcut-conflict",
                                         );
@@ -503,42 +482,5 @@ mod display_tests {
         assert!(!shortcuts::is_bindable_source("⊞k"));
         assert!(shortcuts::is_bindable_source("secondary-left"));
         assert!(shortcuts::is_bindable_source("ctrl-a"));
-    }
-
-    /// decide_row_note 的三种状态：加载被让路 / 坏值 / 无。
-    #[test]
-    fn decide_row_note_covers_all_branches() {
-        use crate::shortcuts::ShortcutConflict;
-
-        // 坏值：符号形式不绑。
-        let bad = Settings {
-            shortcut_volume_up: "⌘↑".into(),
-            ..Default::default()
-        };
-        assert!(matches!(
-            decide_row_note(&bad, Slot::VolumeUp),
-            RowNote::BadValue
-        ));
-
-        // 加载时被让路：上一首占了音量加的默认键。
-        let taken = Settings {
-            shortcut_previous: Settings::default().shortcut_volume_up().to_string(),
-            ..Default::default()
-        };
-        assert!(matches!(
-            decide_row_note(&taken, Slot::VolumeUp),
-            RowNote::Inactive(ShortcutConflict::Playback(Slot::Previous))
-        ));
-
-        // 正常：音量键没撞车，返回 NoNote。
-        assert!(matches!(
-            decide_row_note(&Settings::default(), Slot::VolumeUp),
-            RowNote::NoNote
-        ));
-        // 播放键恒注册，也返回 NoNote。
-        assert!(matches!(
-            decide_row_note(&Settings::default(), Slot::Toggle),
-            RowNote::NoNote
-        ));
     }
 }

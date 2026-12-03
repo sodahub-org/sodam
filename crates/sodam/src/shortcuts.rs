@@ -194,22 +194,17 @@ fn hard_conflict(settings: &Settings, slot: Slot, candidate: &str) -> Option<Sho
 /// 另一个音量键的键现在真的注册着吗：能解析，没被系统菜单/固定功能/播放动作挤掉，
 /// 也没输给排在前面的音量槽位。
 ///
-/// 不回头调 `shortcut_conflict`/`slot_state`，避免两个槽位互查递归；
-/// 两个音量键填成同一个键时，按 `Slot::ALL` 的顺序只靠前的那个算注册（`bindings` 也这么绑）。
+/// 不回头调 `shortcut_conflict`/`slot_state`，避免两个槽位互查递归。
 fn volume_registered(settings: &Settings, slot: Slot) -> bool {
     let source = keystroke_of(settings, slot);
     if !is_bindable_source(source) || hard_conflict(settings, slot, source).is_some() {
         return false;
     }
     match slot {
-        Slot::VolumeDown => {
-            // 与前面的音量加同键时让路；音量加自己被硬占用的话，这个键就空出来了。
-            let up = keystroke_of(settings, Slot::VolumeUp);
-            let up_takes = is_bindable_source(up)
-                && hard_conflict(settings, Slot::VolumeUp, up).is_none()
-                && up.eq_ignore_ascii_case(source);
-            !up_takes
-        }
+        // 两个音量键同键时，按 `Slot::ALL` 顺序靠前的音量加拿走，音量减让路。
+        // 不用再比音量加有没有被硬占用：两个槽位比的是同一个串、同一批播放键，
+        // 它被挡住的话这个串一样不能用，轮不到让给音量减。
+        Slot::VolumeDown => !keystroke_of(settings, Slot::VolumeUp).eq_ignore_ascii_case(source),
         Slot::VolumeUp => true,
         // 播放槽位不走这里。
         _ => false,

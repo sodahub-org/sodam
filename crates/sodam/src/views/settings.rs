@@ -1119,6 +1119,8 @@ pub(crate) fn settings_view(
                                 }
                                 language => root.set_language(language, cx),
                             }
+                            // 行内提示是按旧语言拼好的，切语言后一律清掉。
+                            root.shortcut_note = None;
                             cx.notify();
                         }))
                         .child(

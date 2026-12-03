@@ -8344,6 +8344,10 @@ mod queue_switch_callback_tests {
         let step = crate::shortcuts::VOLUME_STEP;
         let root = open_root(cx);
         cx.update_entity(&root, |root, cx| {
+            // 先把引擎和配置都落在 0.5。开头引擎快照跟配置默认值本来就都是 1.0，
+            // 直接加一档两边恰好又相等，断言会变成空转；先制造差距才测得出有没有真调引擎。
+            root.set_volume(0.5);
+            assert!(engine_volume_follows_settings(root), "基线音量要同步到引擎");
             root.settings.set_volume(1.0 - step / 2.0);
             root.adjust_volume(step, cx);
             assert!(
