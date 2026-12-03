@@ -191,12 +191,29 @@ fn hard_conflict(settings: &Settings, slot: Slot, candidate: &str) -> Option<Sho
         .map(ShortcutConflict::Playback)
 }
 
-/// 另一个音量键的键现在真的注册着吗：能解析，且没被系统菜单/固定功能/播放动作挤掉。
+/// 另一个音量键的键现在真的注册着吗：能解析，没被系统菜单/固定功能/播放动作挤掉，
+/// 也没输给排在前面的音量槽位。
 ///
-/// 只看 [`hard_conflict`]，不回头比另一个音量键——两个槽位互查会递归成死循环。
+/// 不回头调 `shortcut_conflict`/`slot_state`，避免两个槽位互查递归；
+/// 两个音量键填成同一个键时，按 `Slot::ALL` 的顺序只靠前的那个算注册（`bindings` 也这么绑）。
 fn volume_registered(settings: &Settings, slot: Slot) -> bool {
     let source = keystroke_of(settings, slot);
-    is_bindable_source(source) && hard_conflict(settings, slot, source).is_none()
+    if !is_bindable_source(source) || hard_conflict(settings, slot, source).is_some() {
+        return false;
+    }
+    match slot {
+        Slot::VolumeDown => {
+            // 与前面的音量加同键时让路；音量加自己被硬占用的话，这个键就空出来了。
+            let up = keystroke_of(settings, Slot::VolumeUp);
+            let up_takes = is_bindable_source(up)
+                && hard_conflict(settings, Slot::VolumeUp, up).is_none()
+                && up.eq_ignore_ascii_case(source);
+            !up_takes
+        }
+        Slot::VolumeUp => true,
+        // 播放槽位不走这里。
+        _ => false,
+    }
 }
 
 /// 检查候选组合键能否绑定到 `slot`。
@@ -551,6 +568,30 @@ mod tests {
             bindings(&settings).len(),
             Slot::ALL.len() - 1,
             "只少了让路的音量加，其余四个照常注册"
+        );
+    }
+
+    /// 两个音量键填成同一个键：按 `Slot::ALL` 只有靠前的音量加注册，音量减让路。
+    /// 让路的那一个不能被当成占用去挡别人，也不能两边都哑掉。
+    #[test]
+    fn duplicated_volume_keys_keep_only_the_first_slot() {
+        let defaults = Settings::default();
+        let shared = defaults.shortcut_volume_up().to_string();
+        let settings = Settings {
+            shortcut_volume_down: shared.clone(),
+            ..Default::default()
+        };
+        assert!(is_active(&settings, Slot::VolumeUp));
+        assert!(!is_active(&settings, Slot::VolumeDown));
+        assert_eq!(
+            bindings(&settings).len(),
+            Slot::ALL.len() - 1,
+            "同键时只少一个音量减，其余四个照常注册"
+        );
+        // 音量减让路、音量加占着这个键：重绑到上一首还得拒绝，但原因是指向音量加。
+        assert_eq!(
+            shortcut_conflict(&settings, Slot::Previous, &shared),
+            Some(ShortcutConflict::Playback(Slot::VolumeUp))
         );
     }
 
