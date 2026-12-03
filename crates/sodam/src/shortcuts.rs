@@ -5,9 +5,10 @@
 //! 改常量时就漂了。音量键与上一首/下一首成套：上/下箭头对左/右箭头；macOS 的
 //! 默认组合避开了被系统「切换桌面」占用的那对方向键，理由写在那边的注释里。
 //!
-//! 绑定写在 `!input && !capturing` 上下文上：
+//! 绑定写在 `!input && !capturing && !modal` 上下文上：
 //! * `input` —— 搜索框（见 `views::search`），打字时让路；
-//! * `capturing` —— 设置页正在录制新组合键，避免按下新键时顺手触发一次动作。
+//! * `capturing` —— 设置页正在录制新组合键，避免按下新键时顺手触发一次动作；
+//! * `modal` —— 关窗询问 / 登录弹窗开着时，按键先归弹窗，别漏给底下的播放动作。
 //!
 //! 系统媒体键（媒体面板 / 播放器控件）走 `media` 模块，和这里共用同一组动作。
 
@@ -18,7 +19,14 @@ use sodam_core::Settings;
 
 actions!(
     sodam,
-    [TogglePlayback, SongPrevious, SongNext, VolumeUp, VolumeDown]
+    [
+        TogglePlayback,
+        SongPrevious,
+        SongNext,
+        VolumeUp,
+        VolumeDown,
+        DismissModal
+    ]
 );
 
 /// 音量快捷键每按一次的步长（0.05 = 5%），夹在 0~1 两端不环绕。
@@ -30,6 +38,11 @@ pub(crate) const VOLUME_STEP: f32 = 0.05;
 pub const INPUT_CONTEXT: &str = "input";
 /// 设置页录制新快捷键时挂在卡片上的 key context。
 pub const CAPTURING_CONTEXT: &str = "capturing";
+/// 模态弹窗（关窗询问、登录二维码）挂的 key context。
+///
+/// 它同时干两件事：把 Esc/Enter 收到弹窗自己身上，以及把全局播放快捷键挡在门外
+/// （见 [`GLOBAL_CONTEXT`] 里的 `!modal`）。弹窗盖住整个窗口时，底下那层不该还能用。
+pub const MODAL_CONTEXT: &str = "modal";
 /// 窗口根元素挂的基础上下文。
 ///
 /// 必须有它：gpui 的上下文谓词在**空**上下文栈上恒为 false（`eval_inner` 里
@@ -41,7 +54,7 @@ pub const BASE_CONTEXT: &str = "workspace";
 ///
 /// 名字不叫播放专用：`app_text::focus_bindings()` 也用它 —— 那是个全局键，
 /// 同样不该在打字或录制快捷键时冒出来。
-pub(crate) const GLOBAL_CONTEXT: &str = "workspace && !input && !capturing";
+pub(crate) const GLOBAL_CONTEXT: &str = "workspace && !input && !capturing && !modal";
 
 /// 「聚焦搜索框」的绑定串（见 `app_text::focus_bindings`）。
 ///
@@ -263,6 +276,13 @@ pub fn install(cx: &mut App, settings: &Settings, root: Entity<Root>) {
             root.update(cx, |root, cx| root.adjust_volume(-VOLUME_STEP, cx))
         }
     });
+    // 弹窗开着时 Esc/Enter 落到这里：收起当前这个模态，别让它把按键漏给底下的界面。
+    cx.on_action({
+        let root = root.clone();
+        move |_: &DismissModal, cx: &mut App| {
+            root.update(cx, |root, cx| root.dismiss_modal(cx));
+        }
+    });
 
     apply(cx, settings);
 }
@@ -279,6 +299,18 @@ pub fn apply(cx: &mut App, settings: &Settings) {
     cx.bind_keys(crate::app_text::bindings());
     cx.bind_keys(crate::app_text::focus_bindings());
     cx.bind_keys(bindings(settings));
+    cx.bind_keys(modal_bindings());
+}
+
+/// 弹窗的 Esc/Enter：都收起到当前模态上。
+///
+/// Esc 是「让我出去」，Enter 走安全项——两个弹窗里都没有破坏性默认动作，
+/// 所以 Enter 和 Esc 一样只是把弹窗收掉，不会顺手把「退出应用」点下去。
+fn modal_bindings() -> Vec<KeyBinding> {
+    vec![
+        KeyBinding::new("escape", DismissModal, Some(MODAL_CONTEXT)),
+        KeyBinding::new("enter", DismissModal, Some(MODAL_CONTEXT)),
+    ]
 }
 
 /// 按配置生成五个动作的绑定。
@@ -361,6 +393,34 @@ fn push_binding<A: Action>(bindings: &mut Vec<KeyBinding>, source: &str, action:
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 弹窗的 Esc/Enter 必须真的绑到「modal 上下文 + DismissModal」，且键就是 escape/enter。
+    #[test]
+    fn modal_bindings_target_dismiss_in_modal_context() {
+        let expected_context = gpui::KeyBindingContextPredicate::parse(MODAL_CONTEXT).unwrap();
+        let bindings = modal_bindings();
+        assert_eq!(bindings.len(), 2);
+        // 只断「有哪些键」这个集合，不假装守顺序（两条动作/上下文一样，谁先谁后不影响行为）。
+        let mut keys: Vec<&str> = bindings
+            .iter()
+            .map(|binding| binding.keystrokes()[0].inner().key.as_str())
+            .collect();
+        keys.sort_unstable();
+        assert_eq!(keys, ["enter", "escape"]);
+        for binding in &bindings {
+            // 一条绑定只能按一个键：源串写成 "escape enter" 这种组合键是死键，要拦住。
+            assert_eq!(binding.keystrokes().len(), 1);
+            assert!(
+                binding.action().partial_eq(&DismissModal),
+                "弹窗键要绑到 DismissModal"
+            );
+            assert_eq!(
+                binding.predicate().as_deref(),
+                Some(&expected_context),
+                "弹窗键必须在 modal 上下文里"
+            );
+        }
+    }
 
     /// 规范串必须能被 parse 吃回去，并且再规范化一次不变（幂等）——#39 的锁。
     #[test]

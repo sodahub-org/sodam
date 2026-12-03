@@ -87,7 +87,10 @@ pub fn close_prompt(root: &Root, cx: &mut Context<Root>) -> AnyElement {
                         .text_color(theme::text_muted())
                         .child(root.tr("记住我的选择")),
                 ),
-        );
+        )
+        // 卡片自己也挡住鼠标：卡片是遮罩的兄弟、画在它上面，若卡片范围不出 hitbox，
+        // 点卡片空白/内边距就会落到下面的遮罩上，被当成「点外面」关掉。
+        .occlude();
 
     let cancel = div()
         .id("close-prompt-cancel")
@@ -184,11 +187,18 @@ pub fn close_prompt(root: &Root, cx: &mut Context<Root>) -> AnyElement {
 
     deferred(
         div()
+            .id("close-prompt-overlay")
             .absolute()
             .size_full()
             .flex()
             .items_center()
             .justify_center()
+            // 整层把鼠标挡在弹窗上：悬停、点击、中键/滚轮、tooltip 都不漏到下面的界面。
+            // 焦点也收在这层，Esc/Enter 收得到、全局快捷键漏不下去；和登录弹窗共用
+            // `modal_focus`，真同开时 Esc 先收关窗询问（见 Root::dismiss_modal）。
+            .track_focus(&root.modal_focus)
+            .key_context(crate::shortcuts::MODAL_CONTEXT)
+            .occlude()
             .child(scrim)
             .child(card),
     )
