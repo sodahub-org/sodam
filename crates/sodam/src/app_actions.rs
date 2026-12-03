@@ -1086,8 +1086,10 @@ impl Root {
                             .is_some_and(|line| {
                                 line_undergoing_reveal(line, root.lyrics_position_seconds)
                             });
+                        // 走字期间的重绘由帧回调驱动（见 `app.rs` 里逐字高亮那段），
+                        // 这里只负责排下一句的叫醒时间，不再靠 timer 拍子出帧。
                         if revealing {
-                            return (HOT, true);
+                            return (IDLE, false);
                         }
                         let next_start = root
                             .lyrics
@@ -7632,7 +7634,7 @@ mod playback_budget_tests {
 /// 只有同时满足两个条件才算：有逐字时间轴（否则整行瞬间全亮、没有动画），
 /// 且还没走到行尾。这是 60fps 节拍的唯一正当理由 ——
 /// 实测无逐字轴的歌若仍按 60fps 重绘，会白占近半个核。
-fn line_undergoing_reveal(line: &LyricLine, position: f64) -> bool {
+pub(crate) fn line_undergoing_reveal(line: &LyricLine, position: f64) -> bool {
     // 下界同样重要：第一句开始前 `lyrics_active` 会回退到 0，
     // 只判上界会让**前奏阶段**也按 60fps 重绘，而画面完全不变。
     line.has_word_timeline && position >= line.start_seconds() && position < line.end_seconds()

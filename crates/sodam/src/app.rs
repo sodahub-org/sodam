@@ -2453,6 +2453,8 @@ impl Render for Root {
             }
         }
         if self.nav == Nav::Lyrics {
+            let snapshot = self.engine.snapshot();
+            let playing = snapshot.playing && snapshot.duration_seconds > 0.0;
             let position = if let Some(demo) = self.lyrics_demo_position {
                 demo
             } else {
@@ -2463,10 +2465,9 @@ impl Render for Root {
                 // 只在**播放中**外推：暂停时位置本就不该变。
                 // “不回退”由 `extrapolate_position` 保证：`Instant` 单调，
                 // 且快照值变化时会重新锚定，不会把旧外推叠加上去。
-                let snapshot = self.engine.snapshot();
                 let raw = snapshot.position_seconds;
                 let now = std::time::Instant::now();
-                if snapshot.playing && snapshot.duration_seconds > 0.0 {
+                if playing {
                     let anchor = self.lyrics_position_anchor.unwrap_or((now, raw));
                     let (position, anchor) = sodam_core::models::extrapolate_position(
                         anchor,
@@ -2517,6 +2518,18 @@ impl Render for Root {
                         window.request_animation_frame();
                     }
                 }
+            }
+            // 逐字亮光同样要靠帧回调推进：驱动它的后台 timer 在 Windows 上实测只有
+            // 24–44Hz（16ms 睡眠叠加计时器精度），重绘被拖成 30fps 量级且间隔不匀。
+            // 走字期间每帧补一次请求，高亮才和平台刷新节奏对齐；timer 那边只要在
+            // 下一句开始前叫醒一次就够。
+            if playing
+                && self
+                    .lyrics_active
+                    .and_then(|index| self.lyrics.get(index))
+                    .is_some_and(|line| app_actions::line_undergoing_reveal(line, position))
+            {
+                window.request_animation_frame();
             }
             // 切曲后强制大封面显示至少 200ms 的加载态（即便图已在缓存里）。
             if let Some(track) = self.queue.current() {
