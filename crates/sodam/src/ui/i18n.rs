@@ -962,9 +962,6 @@ mod tests {
     use super::*;
     use std::path::{Path, PathBuf};
 
-    /// 这几条的英文由调用点自己拼，词典里故意没有。
-    const CALL_SITE_ONLY: &[&str] = &["Shortcut reset to default", "Shortcut updated"];
-
     fn rs_files(dir: &Path, out: &mut Vec<PathBuf>) {
         let Ok(entries) = std::fs::read_dir(dir) else {
             return;
@@ -1131,9 +1128,7 @@ mod tests {
             for key in keys {
                 scanned += 1;
                 let Some(english) = Language::english_text(key) else {
-                    if !CALL_SITE_ONLY.contains(&key) {
-                        missing.push(format!("{}: {key}", file.display()));
-                    }
+                    missing.push(format!("{}: {key}", file.display()));
                     continue;
                 };
                 // `textf` 按顺序填占位符：英文少一个就会输出半截话，界面看不出来。

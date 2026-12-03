@@ -510,10 +510,12 @@ pub struct Root {
     pub shortcut_focus: FocusHandle,
     /// 正在录制的动作（None = 没在录制）。
     pub shortcut_capture: Option<crate::shortcuts::Slot>,
-    /// 录制时的行内提示（徽标键被拒、按键无法绑定）：下一次按键、取消或离开设置页都会清掉。
+    /// 当前行的行内提示（录制被拒、恢复默认被拒）：带上槽位，只长在出问题的那一行上。
+    /// 存的是已经翻好的文案：撞车提示带占位符参数，`&'static str` 装不下。
     ///
-    /// 不走 `status` —— 那个字段现在没有任何地方渲染（见 #40），提示必须长在出问题的行上。
-    pub shortcut_note: Option<&'static str>,
+    /// 下一次按键、取消、离开设置页或点其它按钮时清掉。不走 `status`——那个字段
+    /// 现在没有任何地方渲染（见 #40），提示必须长在行的位置。
+    pub shortcut_note: Option<(crate::shortcuts::Slot, String)>,
     /// 快捷键配置有改动，需要重新注册 keymap（由 main 的托盘循环统一应用）。
     pub shortcuts_dirty: Arc<AtomicBool>,
     /// 搜索结果与加载状态。

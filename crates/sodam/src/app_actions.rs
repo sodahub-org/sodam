@@ -1251,10 +1251,10 @@ impl Root {
     /// 键盘快捷键调音量：按一次 ±步长（5%），夹在 0~1 两端不环绕。
     ///
     /// 走 `set_volume`（引擎输出、配置落盘、静音前音量记忆都在那条路径里）；
+    /// 越界和 NaN 由 `Settings::set_volume` 自己夹，这里不再手算一遍。
     /// 补一次 notify 是因为暂停时心跳不重绘。
     pub fn adjust_volume(&mut self, delta: f32, cx: &mut Context<Self>) {
-        let target = (self.settings.volume + delta).clamp(0.0, 1.0);
-        self.set_volume(target);
+        self.set_volume(self.settings.volume + delta);
         cx.notify();
     }
 
@@ -8182,6 +8182,20 @@ mod queue_switch_callback_tests {
         root
     }
 
+    /// 等音频线程把音量命令取走（快照是异步更新的），最多等两秒。
+    fn engine_volume_follows_settings(root: &Root) -> bool {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        loop {
+            if (root.engine.snapshot().volume - root.settings.volume).abs() < 1e-6 {
+                return true;
+            }
+            if std::time::Instant::now() >= deadline {
+                return false;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+
     fn track(id: &str) -> TrackItem {
         TrackItem {
             id: id.to_string(),
@@ -8336,12 +8350,22 @@ mod queue_switch_callback_tests {
                 (root.settings.volume - 1.0).abs() < 1e-6,
                 "再加一档应停在 1，不环绕"
             );
+            // 键盘路径也得把音量喂给引擎：只改配置不调引擎的话，界面变了但声音没变。
+            assert!(
+                engine_volume_follows_settings(root),
+                "音量快捷键要把新值送到引擎"
+            );
             root.adjust_volume(-step, cx);
             assert!(
                 (root.settings.volume - (1.0 - step)).abs() < 1e-6,
                 "从 1 减一档是 1 减步长"
             );
+            assert!(
+                engine_volume_follows_settings(root),
+                "减音量同样要同步到引擎"
+            );
             // 按到底：volume_before_mute 保留最后一个非零档，点喇叭回到它。
+            // 这条靠 `Settings::set_volume` 里的 `volume > 0.0` 判断保着，adjust_volume 不另写。
             root.settings.set_volume(step / 2.0);
             root.adjust_volume(-step, cx);
             assert!((root.settings.volume - 0.0).abs() < 1e-6, "再减一档夹在 0");
