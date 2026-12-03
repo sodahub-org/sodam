@@ -2527,7 +2527,7 @@ impl Render for Root {
                 && self
                     .lyrics_active
                     .and_then(|index| self.lyrics.get(index))
-                    .is_some_and(|line| app_actions::line_undergoing_reveal(line, position))
+                    .is_some_and(|line| actions::line_undergoing_reveal(line, position))
             {
                 window.request_animation_frame();
             }
