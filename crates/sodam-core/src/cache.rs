@@ -2588,6 +2588,7 @@ mod tests {
         file(&cache, "covers/cover.img", 0);
         let outlet = crate::log_outlet::LogOutlet::new(log_dir.clone());
         outlet.write_line("diagnostic entry");
+        outlet.flush();
 
         assert_eq!(clear_in(&cache).removed, 2);
         assert!(log_dir.join(crate::log_outlet::LOG_FILE_NAME).exists());

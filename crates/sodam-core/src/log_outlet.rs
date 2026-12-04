@@ -1702,6 +1702,8 @@ mod tests {
         fs::write(&cover, b"cover").unwrap();
 
         let outlet = LogOutlet::new(log_dir.clone());
+        // 目录由写盘线程懒建：先刷一次，等它把出口建好再往同一目录写别的文件。
+        outlet.flush();
         outlet.write_line("diagnostic entry");
         let unrelated = log_dir.join("notes.txt");
         fs::write(&unrelated, b"keep me").unwrap();
@@ -1735,6 +1737,7 @@ mod tests {
         let log_dir = temp.path().join("logs");
         let outlet = LogOutlet::new(log_dir.clone());
         outlet.write_line("entry-1");
+        outlet.flush();
         let active = log_dir.join(LOG_FILE_NAME);
         assert!(active.exists());
 
