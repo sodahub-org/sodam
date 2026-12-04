@@ -923,6 +923,7 @@ impl WriterState {
         file_name: &'static str,
         max_file_size: u64,
         max_old_files: usize,
+        create_file: bool,
     ) -> Self {
         let mut state = Self {
             log_dir,
@@ -934,6 +935,12 @@ impl WriterState {
                 buffer: VecDeque::with_capacity(MEMORY_BUFFER_LIMIT),
             },
         };
+
+        // 后来者平时没有话要说：点一次图标不该在盘上留一个空文件。真有记录要落盘时，
+        // `write_physical_line` 的内存自愈路径会把目录和文件一起建出来。
+        if !create_file {
+            return state;
+        }
 
         if fs::create_dir_all(&state.log_dir).is_err() {
             return state;
@@ -1065,15 +1072,20 @@ impl WriterState {
         self.inner = OutletState::Memory {
             buffer: VecDeque::with_capacity(MEMORY_BUFFER_LIMIT),
         };
-        let active = self.log_dir.join(self.file_name);
-        let mut first_error = None;
-        remove_log_file(&active, &mut first_error);
-        for i in 1..=self.max_old_files {
-            remove_log_file(
-                &self.log_dir.join(format!("{}.{i}", self.file_name)),
-                &mut first_error,
-            );
+        // 首实例的清理要连后来者那份一起删：设置页点过「清除诊断日志」之后，
+        // 盘上不该还剩一份 `sodam-secondary.log`。
+        let mut names = vec![self.file_name];
+        if self.file_name == LOG_FILE_NAME {
+            names.push(SECONDARY_LOG_FILE_NAME);
         }
+        let mut first_error = None;
+        for name in names {
+            remove_log_file(&self.log_dir.join(name), &mut first_error);
+            for i in 1..=self.max_old_files {
+                remove_log_file(&self.log_dir.join(format!("{name}.{i}")), &mut first_error);
+            }
+        }
+        let active = self.log_dir.join(self.file_name);
         match OpenOptions::new().create(true).append(true).open(&active) {
             Ok(file) => {
                 let current_size = fs::metadata(&active).map(|m| m.len()).unwrap_or(0);
@@ -1168,6 +1180,28 @@ impl LogOutlet {
         max_file_size: u64,
         max_old_files: usize,
     ) -> Self {
+        Self::new_named_opening(log_dir, file_name, max_file_size, max_old_files, true)
+    }
+
+    /// 与 [`LogOutlet::new_named`] 相同，但日志文件推迟到第一次真正写入时才创建。
+    ///
+    /// 后来者每次点图标都会走一遍；叫醒顺利时它没有话要说，盘上就不该多一个空文件。
+    pub fn new_named_deferred(
+        log_dir: PathBuf,
+        file_name: &'static str,
+        max_file_size: u64,
+        max_old_files: usize,
+    ) -> Self {
+        Self::new_named_opening(log_dir, file_name, max_file_size, max_old_files, false)
+    }
+
+    fn new_named_opening(
+        log_dir: PathBuf,
+        file_name: &'static str,
+        max_file_size: u64,
+        max_old_files: usize,
+        create_file: bool,
+    ) -> Self {
         let (tx, rx) = mpsc::channel();
         // 目录创建、文件打开和轮转都放进写盘线程：调用方（启动路径、渲染线程）
         // 不该为慢盘买单，创建出口这一步不碰磁盘。
@@ -1175,7 +1209,13 @@ impl LogOutlet {
         match std::thread::Builder::new()
             .name("sodam-log-writer".to_string())
             .spawn(move || {
-                let state = WriterState::new(writer_dir, file_name, max_file_size, max_old_files);
+                let state = WriterState::new(
+                    writer_dir,
+                    file_name,
+                    max_file_size,
+                    max_old_files,
+                    create_file,
+                );
                 writer_loop(rx, state);
             }) {
             Ok(handle) => Self {
@@ -1459,19 +1499,26 @@ pub fn init() -> &'static LogOutlet {
 
 /// 使用指定日志目录初始化全局日志出口。
 pub fn init_with_dir(dir: PathBuf) -> &'static LogOutlet {
-    init_with_file(dir, LOG_FILE_NAME)
+    init_with_file(dir, LOG_FILE_NAME, true)
 }
 
 /// 后来者（第二次启动的进程）的日志出口：写自己那份，不碰首实例的 `sodam.log`。
+///
+/// 文件推迟到第一次写入才建：叫醒首实例顺利时，这次启动不该在盘上留下痕迹。
 pub fn init_secondary() -> &'static LogOutlet {
-    init_with_file(log_dir(), SECONDARY_LOG_FILE_NAME)
+    init_with_file(log_dir(), SECONDARY_LOG_FILE_NAME, false)
 }
 
-fn init_with_file(dir: PathBuf, file_name: &'static str) -> &'static LogOutlet {
+fn init_with_file(dir: PathBuf, file_name: &'static str, create_file: bool) -> &'static LogOutlet {
     ensure_panic_hook_registered();
     GLOBAL_OUTLET.get_or_init(|| {
-        let outlet =
-            LogOutlet::new_named(dir, file_name, DEFAULT_MAX_FILE_SIZE, DEFAULT_MAX_OLD_FILES);
+        let outlet = LogOutlet::new_named_opening(
+            dir,
+            file_name,
+            DEFAULT_MAX_FILE_SIZE,
+            DEFAULT_MAX_OLD_FILES,
+            create_file,
+        );
         outlet.apply_env_verbosity();
         outlet
     })
@@ -1496,13 +1543,13 @@ pub fn flush_global() {
     }
 }
 
-/// 刷新全局日志出口缓冲区，最多等 `timeout`；返回是否在期限内刷完。
+/// 刷新全局日志出口缓冲区，最多等 `timeout`；等不到就放弃。
 ///
-/// 全局出口没开时返回 `false`：没有写盘线程可以确认。
-pub fn flush_global_timeout(timeout: Duration) -> bool {
-    match global() {
-        Some(outlet) => outlet.flush_timeout(timeout),
-        None => false,
+/// 全局出口没开（这次启动没东西要记）或写盘线程卡在慢盘上时直接返回：
+/// 退出路径上宁可丢最后几行，也不留一个退不掉的启动器。
+pub fn flush_global_timeout(timeout: Duration) {
+    if let Some(outlet) = global() {
+        outlet.flush_timeout(timeout);
     }
 }
 
@@ -1654,6 +1701,100 @@ mod tests {
         assert!(
             secondary.contains("secondary-line"),
             "后来者的记录要落在自己那份里：{secondary}"
+        );
+    }
+
+    /// 后来者的文件写满轮转时，只动自己那份的备份：首实例的 `sodam.log`
+    /// 和它的 `.1` 一个字节都不能变。
+    #[test]
+    fn secondary_rotation_leaves_the_primary_log_alone() {
+        let temp = tempfile::tempdir().unwrap();
+        let log_dir = temp.path().join("logs");
+        fs::create_dir_all(&log_dir).unwrap();
+        fs::write(log_dir.join(LOG_FILE_NAME), "primary-line\n").unwrap();
+
+        let outlet = LogOutlet::new_named(log_dir.clone(), SECONDARY_LOG_FILE_NAME, 40, 2);
+        for i in 1..=6 {
+            outlet.write_line(&format!("secondary-{i:02}: 0123456789abcdef"));
+        }
+        outlet.flush();
+
+        assert_eq!(
+            fs::read_to_string(log_dir.join(LOG_FILE_NAME)).unwrap(),
+            "primary-line\n",
+            "后来者轮转不能动首实例的活跃文件"
+        );
+        assert!(
+            !log_dir.join(format!("{LOG_FILE_NAME}.1")).exists(),
+            "后来者轮转不能造出首实例的备份"
+        );
+        assert!(
+            log_dir
+                .join(format!("{SECONDARY_LOG_FILE_NAME}.1"))
+                .exists(),
+            "后来者自己的备份要照常轮转出来"
+        );
+    }
+
+    /// 设置页的「清除诊断日志」走首实例的出口，后来者那份也要一起删掉，
+    /// 否则用户点完清理，盘上还留着一份。
+    #[test]
+    fn clearing_logs_removes_the_secondary_file_too() {
+        let temp = tempfile::tempdir().unwrap();
+        let log_dir = temp.path().join("logs");
+        fs::create_dir_all(&log_dir).unwrap();
+        fs::write(log_dir.join(SECONDARY_LOG_FILE_NAME), "secondary-line\n").unwrap();
+        fs::write(
+            log_dir.join(format!("{SECONDARY_LOG_FILE_NAME}.1")),
+            "older-secondary-line\n",
+        )
+        .unwrap();
+
+        let outlet = LogOutlet::new_with_limits(log_dir.clone(), DEFAULT_MAX_FILE_SIZE, 2);
+        outlet.clear_logs().unwrap();
+
+        assert!(
+            !log_dir.join(SECONDARY_LOG_FILE_NAME).exists(),
+            "后来者的日志要被一起清掉"
+        );
+        assert!(
+            !log_dir
+                .join(format!("{SECONDARY_LOG_FILE_NAME}.1"))
+                .exists(),
+            "后来者的轮转备份也要被一起清掉"
+        );
+        assert!(
+            log_dir.join(LOG_FILE_NAME).exists(),
+            "清理后首实例的活跃文件要重建"
+        );
+    }
+
+    /// 推迟建文件的出口在没写过任何东西时不落盘：后来者点一次图标，
+    /// 叫醒顺利的话不该多出一个空文件。
+    #[test]
+    fn deferred_outlet_creates_its_file_only_on_first_write() {
+        let temp = tempfile::tempdir().unwrap();
+        let log_dir = temp.path().join("logs");
+
+        let outlet = LogOutlet::new_named_deferred(
+            log_dir.clone(),
+            SECONDARY_LOG_FILE_NAME,
+            DEFAULT_MAX_FILE_SIZE,
+            DEFAULT_MAX_OLD_FILES,
+        );
+        // flush 只是屏障：等写盘线程把状态建好，什么都不写。
+        outlet.flush();
+        assert!(
+            !log_dir.join(SECONDARY_LOG_FILE_NAME).exists(),
+            "没有记录要写时不该建文件"
+        );
+
+        outlet.write_line("secondary-line");
+        outlet.flush();
+        let written = fs::read_to_string(log_dir.join(SECONDARY_LOG_FILE_NAME)).unwrap();
+        assert!(
+            written.contains("secondary-line"),
+            "第一次写入要顺手把文件建出来：{written}"
         );
     }
 
