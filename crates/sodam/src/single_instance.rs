@@ -221,9 +221,16 @@ mod win {
 #[cfg(target_os = "windows")]
 const ACTIVATE_EVENT: &str = r"Local\SodaM-activate";
 
-/// 首实例持有的 Windows 资源：互斥体、激活事件、等待线程。
+/// 后来者等首实例把事件建好：抢到互斥体到建好事件之间只有几微秒，留足重试余量。
+#[cfg(target_os = "windows")]
+const ACTIVATE_RETRIES: u32 = 10;
+#[cfg(target_os = "windows")]
+const ACTIVATE_RETRY_DELAY: std::time::Duration = std::time::Duration::from_millis(20);
+
+/// 首实例持有的 Windows 资源：互斥体、退出闸门、等待线程。
 ///
-/// 创建顺序不能反：先建激活事件再抢互斥体，后来者看到互斥体时事件一定已经在了。
+/// 激活事件由等待线程持有并在退出时关闭：线程没了，事件就跟着消失，
+/// 后来者打不开会退回按标题找窗口，不会把没人收的信号当成成功。
 #[cfg(target_os = "windows")]
 struct WindowsGuard {
     /// 互斥体句柄：进程活着就一直拿着。
@@ -258,7 +265,21 @@ fn close_handle(handle: win::Handle) {
 
 #[cfg(target_os = "windows")]
 fn acquire_windows() -> Instance {
-    // 先建激活事件、再抢互斥体：后来者看到互斥体时，事件句柄一定已经在了。
+    // `Local\` 前缀 = 每个登录会话一把锁，多用户同时登录互不影响。
+    let name = win::wide(r"Local\SodaM-single-instance");
+    let handle = unsafe { win::CreateMutexW(std::ptr::null_mut(), 0, name.as_ptr()) };
+    if handle.is_null() {
+        // 建不出互斥体就照常启动，不能因为锁失败让人打不开应用。
+        return degraded();
+    }
+    if unsafe { win::GetLastError() } == win::ERROR_ALREADY_EXISTS {
+        close_handle(handle);
+        activate_primary();
+        return Instance::Secondary;
+    }
+
+    // 抢到互斥体之后才建事件：后来者不会自己造一个没人收的事件、误当成通知成功。
+    // 它到得比这里早的话，signal_named_event 会短暂重试等这个事件出现。
     let event_name = win::wide(ACTIVATE_EVENT);
     let activate = unsafe { win::CreateEventW(std::ptr::null_mut(), 0, 0, event_name.as_ptr()) };
     if activate.is_null() {
@@ -269,21 +290,6 @@ fn acquire_windows() -> Instance {
             "activate_event_create_failed",
             &[("os_error", detail.as_str())],
         );
-    }
-
-    // `Local\` 前缀 = 每个登录会话一把锁，多用户同时登录互不影响。
-    let name = win::wide(r"Local\SodaM-single-instance");
-    let handle = unsafe { win::CreateMutexW(std::ptr::null_mut(), 0, name.as_ptr()) };
-    if handle.is_null() {
-        // 建不出互斥体就照常启动，不能因为锁失败让人打不开应用。
-        close_handle(activate);
-        return degraded();
-    }
-    if unsafe { win::GetLastError() } == win::ERROR_ALREADY_EXISTS {
-        close_handle(handle);
-        close_handle(activate);
-        activate_primary();
-        return Instance::Secondary;
     }
 
     let stop = unsafe { win::CreateEventW(std::ptr::null_mut(), 1, 0, std::ptr::null()) };
@@ -391,32 +397,36 @@ fn activate_primary() {
 }
 
 /// 打开命名事件并置位；失败时自己留一条带 Win32 错误码的日志。
+///
+/// 首实例刚抢到互斥体、事件还没建好时会短暂重试几次，避免把「还没建好」当成
+/// 「没有事件」而白白错过一次唤醒。
 #[cfg(target_os = "windows")]
 fn signal_named_event(name: &[u16]) -> bool {
-    let event = unsafe { win::OpenEventW(win::EVENT_MODIFY_STATE, 0, name.as_ptr()) };
-    if event.is_null() {
-        let detail = unsafe { win::GetLastError() }.to_string();
-        log_event(
-            LogLevel::Warn,
-            LogTopic::App,
-            "activate_event_missing",
-            &[("os_error", detail.as_str())],
-        );
-        return false;
-    }
-
-    let mut error = 0;
-    let signalled = unsafe {
-        // 前台权限只能「交接」：后来者是用户刚启动的，有资格转交，首实例才抢得到前台。
-        win::AllowSetForegroundWindow(win::ASFW_ANY);
-        let signalled = win::SetEvent(event) != 0;
-        if !signalled {
-            error = win::GetLastError();
+    let mut last_error = 0;
+    for attempt in 0..ACTIVATE_RETRIES {
+        if attempt > 0 {
+            std::thread::sleep(ACTIVATE_RETRY_DELAY);
         }
-        win::CloseHandle(event);
-        signalled
-    };
-    if !signalled {
+        let event = unsafe { win::OpenEventW(win::EVENT_MODIFY_STATE, 0, name.as_ptr()) };
+        if event.is_null() {
+            last_error = unsafe { win::GetLastError() };
+            continue;
+        }
+
+        let mut error = 0;
+        let signalled = unsafe {
+            // 前台权限只能「交接」：后来者是用户刚启动的，有资格转交，首实例才抢得到前台。
+            win::AllowSetForegroundWindow(win::ASFW_ANY);
+            let signalled = win::SetEvent(event) != 0;
+            if !signalled {
+                error = win::GetLastError();
+            }
+            win::CloseHandle(event);
+            signalled
+        };
+        if signalled {
+            return true;
+        }
         let detail = error.to_string();
         log_event(
             LogLevel::Warn,
@@ -424,8 +434,17 @@ fn signal_named_event(name: &[u16]) -> bool {
             "activate_event_set_failed",
             &[("os_error", detail.as_str())],
         );
+        return false;
     }
-    signalled
+
+    let detail = last_error.to_string();
+    log_event(
+        LogLevel::Warn,
+        LogTopic::App,
+        "activate_event_missing",
+        &[("os_error", detail.as_str())],
+    );
+    false
 }
 
 /// 锁机制不可用时的降级（Windows）：照常启动，只是不防多开。
