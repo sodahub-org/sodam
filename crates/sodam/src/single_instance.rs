@@ -170,6 +170,7 @@ mod win {
 
     pub type Handle = *mut c_void;
     pub const ERROR_ALREADY_EXISTS: u32 = 183;
+    pub const ERROR_FILE_NOT_FOUND: u32 = 2;
     pub const SW_RESTORE: i32 = 9;
     pub const EVENT_MODIFY_STATE: u32 = 0x0002;
     pub const INFINITE: u32 = 0xFFFF_FFFF;
@@ -273,6 +274,18 @@ fn close_handle(handle: win::Handle) {
     }
 }
 
+/// 记一条带 Win32 错误码的告警：这几处失败都只有错误码这一个线索。
+#[cfg(target_os = "windows")]
+fn warn_os_error(event: &str, code: u32) {
+    let detail = code.to_string();
+    log_event(
+        LogLevel::Warn,
+        LogTopic::App,
+        event,
+        &[("os_error", detail.as_str())],
+    );
+}
+
 #[cfg(target_os = "windows")]
 fn acquire_windows() -> Instance {
     // `Local\` 前缀 = 每个登录会话一把锁，多用户同时登录互不影响。
@@ -293,24 +306,18 @@ fn acquire_windows() -> Instance {
     let event_name = win::wide(ACTIVATE_EVENT);
     let activate = unsafe { win::CreateEventW(std::ptr::null_mut(), 0, 0, event_name.as_ptr()) };
     if activate.is_null() {
-        let detail = unsafe { win::GetLastError() }.to_string();
-        log_event(
-            LogLevel::Warn,
-            LogTopic::App,
-            "activate_event_create_failed",
-            &[("os_error", detail.as_str())],
-        );
+        warn_os_error("activate_event_create_failed", unsafe {
+            win::GetLastError()
+        });
+    } else if unsafe { win::GetLastError() } == win::ERROR_ALREADY_EXISTS {
+        // 同名事件已经在：可能是上一次同名进程没退干净，也可能是别的程序占了名字。
+        // 照用不误——它就是后来者要打开的那个对象，记一条方便排查来源。
+        warn_os_error("activate_event_already_exists", win::ERROR_ALREADY_EXISTS);
     }
 
     let stop = unsafe { win::CreateEventW(std::ptr::null_mut(), 1, 0, std::ptr::null()) };
     if stop.is_null() {
-        let detail = unsafe { win::GetLastError() }.to_string();
-        log_event(
-            LogLevel::Warn,
-            LogTopic::App,
-            "stop_event_create_failed",
-            &[("os_error", detail.as_str())],
-        );
+        warn_os_error("stop_event_create_failed", unsafe { win::GetLastError() });
     }
     let (tx, rx) = std::sync::mpsc::channel();
     let waiter = if activate.is_null() || stop.is_null() {
@@ -408,18 +415,23 @@ fn activate_primary() {
 
 /// 打开命名事件并置位；失败时自己留一条带 Win32 错误码的日志。
 ///
-/// 首实例刚抢到互斥体、事件还没建好时会短暂重试几次，避免把「还没建好」当成
-/// 「没有事件」而白白错过一次唤醒。
+/// 只有「事件还没建出来」才短暂重试几次（首实例刚抢到互斥体、事件还没建好），
+/// 别的错误等下去也不会变，立刻返回让调用方退回按标题找窗口。
 #[cfg(target_os = "windows")]
 fn signal_named_event(name: &[u16]) -> bool {
-    let mut last_error = 0;
     for attempt in 0..ACTIVATE_RETRIES {
-        if attempt > 0 {
-            std::thread::sleep(ACTIVATE_RETRY_DELAY);
-        }
         let event = unsafe { win::OpenEventW(win::EVENT_MODIFY_STATE, 0, name.as_ptr()) };
         if event.is_null() {
-            last_error = unsafe { win::GetLastError() };
+            let error = unsafe { win::GetLastError() };
+            // 只有「事件还没建出来」值得再等一会儿；权限之类的错误等多少次都一样。
+            if error != win::ERROR_FILE_NOT_FOUND {
+                warn_os_error("activate_event_missing", error);
+                return false;
+            }
+            if attempt + 1 == ACTIVATE_RETRIES {
+                break;
+            }
+            std::thread::sleep(ACTIVATE_RETRY_DELAY);
             continue;
         }
 
@@ -437,23 +449,11 @@ fn signal_named_event(name: &[u16]) -> bool {
         if signalled {
             return true;
         }
-        let detail = error.to_string();
-        log_event(
-            LogLevel::Warn,
-            LogTopic::App,
-            "activate_event_set_failed",
-            &[("os_error", detail.as_str())],
-        );
+        warn_os_error("activate_event_set_failed", error);
         return false;
     }
 
-    let detail = last_error.to_string();
-    log_event(
-        LogLevel::Warn,
-        LogTopic::App,
-        "activate_event_missing",
-        &[("os_error", detail.as_str())],
-    );
+    warn_os_error("activate_event_missing", win::ERROR_FILE_NOT_FOUND);
     false
 }
 
@@ -502,6 +502,16 @@ mod windows_tests {
             r"Local\sodam-test-activate-{}-{nanos}",
             std::process::id()
         ))
+    }
+
+    /// 事件不存在时必须说「没成」：否则后来者不会退回按标题找窗口，点图标就没反应。
+    #[test]
+    fn missing_event_reports_failure() {
+        let name = unique_event_name();
+        assert!(
+            !signal_named_event(&name),
+            "打不开事件就得返回 false，不能假装送出去了"
+        );
     }
 
     /// 后来者置位事件后，首实例的 `activations` 应当收到一次信号。
