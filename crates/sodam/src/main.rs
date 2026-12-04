@@ -322,8 +322,8 @@ fn main() {
         activations,
     } = instance
     else {
-        // 后来者的日志和叫醒都在 acquire 里做完（Windows 走命名事件，Unix 是连一下
-        // socket）：失败线索落在 sodam-secondary.log，没话要说就不建这个文件。
+        // 叫醒在 acquire 里做完：Windows 走命名事件，后来者的日志出口也在那儿开，
+        // 失败线索落在 sodam-secondary.log；Unix 是连一下 socket，没有日志要记。
         // 退出前刷一次，最多等两秒：写盘线程卡在慢盘上时，静默退出也比留个僵尸启动器强。
         sodam_core::log_outlet::flush_global_timeout(std::time::Duration::from_secs(2));
         return;

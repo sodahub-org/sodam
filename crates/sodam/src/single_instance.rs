@@ -181,6 +181,7 @@ mod win {
     extern "system" {
         pub fn CreateMutexW(attrs: *mut c_void, owner: i32, name: *const u16) -> Handle;
         pub fn GetLastError() -> u32;
+        pub fn SetLastError(code: u32);
         pub fn CloseHandle(handle: Handle) -> i32;
         pub fn CreateEventW(
             attrs: *mut c_void,
@@ -232,11 +233,14 @@ mod win {
 #[cfg(target_os = "windows")]
 const ACTIVATE_EVENT: &str = r"Local\SodaM-activate";
 
-/// 后来者等首实例把事件建好：抢到互斥体到建好事件之间只有几微秒，留足重试余量。
+/// 后来者等首实例把事件建好：抢到互斥体到建好事件之间只有几微秒，几次就够。
+///
+/// 对面是没建事件的老版本时，这几次重试全是白等；次数和间隔都压到最小，
+/// 等不到就早点退回按标题找窗口。
 #[cfg(target_os = "windows")]
-const ACTIVATE_RETRIES: u32 = 10;
+const ACTIVATE_RETRIES: u32 = 3;
 #[cfg(target_os = "windows")]
-const ACTIVATE_RETRY_DELAY: std::time::Duration = std::time::Duration::from_millis(20);
+const ACTIVATE_RETRY_DELAY: std::time::Duration = std::time::Duration::from_millis(5);
 
 /// 首实例持有的 Windows 资源：互斥体、退出闸门、等待线程。
 ///
@@ -290,6 +294,9 @@ fn warn_os_error(event: &str, code: u32) {
 fn acquire_windows() -> Instance {
     // `Local\` 前缀 = 每个登录会话一把锁，多用户同时登录互不影响。
     let name = win::wide(r"Local\SodaM-single-instance");
+    // 先清零：新建内核对象成功时 Win32 不会重置 last error，留着上一轮的值会
+    // 把「新建成功」误判成「已经存在」。
+    unsafe { win::SetLastError(0) };
     let handle = unsafe { win::CreateMutexW(std::ptr::null_mut(), 0, name.as_ptr()) };
     if handle.is_null() {
         // 建不出互斥体就照常启动，不能因为锁失败让人打不开应用。
@@ -304,19 +311,20 @@ fn acquire_windows() -> Instance {
         return Instance::Secondary;
     }
 
-    // 抢到互斥体之后、建事件之前开日志出口：下面这些失败告警只有落进
-    // `sodam.log` 才查得到，而出口没开时 `log_event` 是静默丢掉的。
-    sodam_core::log_outlet::init();
-
     // 抢到互斥体之后才建事件：后来者不会自己造一个没人收的事件、误当成通知成功。
     // 它到得比这里早的话，signal_named_event 会短暂重试等这个事件出现。
+    unsafe { win::SetLastError(0) };
     let event_name = win::wide(ACTIVATE_EVENT);
     let activate = unsafe { win::CreateEventW(std::ptr::null_mut(), 0, 0, event_name.as_ptr()) };
+    let activate_error = unsafe { win::GetLastError() };
+
+    // 事件已经建出来，后来者等它的窗口到此为止。日志出口挪到这儿开：下面几条
+    // 告警才落得下盘，又不至于把那段竞争窗口拖长。
+    sodam_core::log_outlet::init();
+
     if activate.is_null() {
-        warn_os_error("activate_event_create_failed", unsafe {
-            win::GetLastError()
-        });
-    } else if unsafe { win::GetLastError() } == win::ERROR_ALREADY_EXISTS {
+        warn_os_error("activate_event_create_failed", activate_error);
+    } else if activate_error == win::ERROR_ALREADY_EXISTS {
         // 同名事件已经在：可能是上一次同名进程没退干净，也可能是别的程序占了名字。
         // 照用不误——它就是后来者要打开的那个对象，记一条方便排查来源。
         warn_os_error("activate_event_already_exists", win::ERROR_ALREADY_EXISTS);
