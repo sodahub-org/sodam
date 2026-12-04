@@ -1190,18 +1190,8 @@ impl LogOutlet {
         Self::new_named_opening(log_dir, file_name, max_file_size, max_old_files, true)
     }
 
-    /// 与 [`LogOutlet::new_named`] 相同，但日志文件推迟到第一次真正写入时才创建。
-    ///
-    /// 后来者每次点图标都会走一遍；叫醒顺利时它没有话要说，盘上就不该多一个空文件。
-    fn new_named_deferred(
-        log_dir: PathBuf,
-        file_name: &'static str,
-        max_file_size: u64,
-        max_old_files: usize,
-    ) -> Self {
-        Self::new_named_opening(log_dir, file_name, max_file_size, max_old_files, false)
-    }
-
+    /// 指定文件名与「要不要立刻建文件」：后来者的出口把文件推迟到第一次真正写入，
+    /// 叫醒顺利时盘上就不该多一个空文件。
     fn new_named_opening(
         log_dir: PathBuf,
         file_name: &'static str,
@@ -1519,16 +1509,13 @@ pub fn init_secondary() -> &'static LogOutlet {
 fn init_with_file(dir: PathBuf, file_name: &'static str, create_file: bool) -> &'static LogOutlet {
     ensure_panic_hook_registered();
     GLOBAL_OUTLET.get_or_init(|| {
-        let outlet = if create_file {
-            LogOutlet::new_named(dir, file_name, DEFAULT_MAX_FILE_SIZE, DEFAULT_MAX_OLD_FILES)
-        } else {
-            LogOutlet::new_named_deferred(
-                dir,
-                file_name,
-                DEFAULT_MAX_FILE_SIZE,
-                DEFAULT_MAX_OLD_FILES,
-            )
-        };
+        let outlet = LogOutlet::new_named_opening(
+            dir,
+            file_name,
+            DEFAULT_MAX_FILE_SIZE,
+            DEFAULT_MAX_OLD_FILES,
+            create_file,
+        );
         outlet.apply_env_verbosity();
         outlet
     })
@@ -1786,11 +1773,13 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let log_dir = temp.path().join("logs");
 
-        let outlet = LogOutlet::new_named_deferred(
+        // 最后那个 false 就是「先别建文件」：后来者的出口只在有记录要写时才落盘。
+        let outlet = LogOutlet::new_named_opening(
             log_dir.clone(),
             SECONDARY_LOG_FILE_NAME,
             DEFAULT_MAX_FILE_SIZE,
             DEFAULT_MAX_OLD_FILES,
+            false,
         );
         // flush 只是屏障：等写盘线程把状态建好，什么都不写。
         outlet.flush();
