@@ -17,7 +17,8 @@ mod loop_probe;
 mod media;
 // 播放控制快捷键（可重绑），见 shortcuts.rs。
 mod shortcuts;
-// 单实例防护：第二次启动只把已有窗口提到前台，见 single_instance.rs。
+// 单实例防护：第二次启动不再单开窗口——已有窗口就提到前台，窗口收进托盘
+// （已销毁）就通知它重建，见 single_instance.rs。
 mod single_instance;
 // macOS 菜单栏与标准快捷键（⌘Q/⌘M/⌘W），见 menus.rs。
 #[cfg(target_os = "macos")]
@@ -258,25 +259,32 @@ fn start_tray_service(
     .detach();
 }
 
-/// 打开或激活主窗口；由托盘的 Show 命令调用。
+/// 打开或激活主窗口；由托盘的 Show 命令和单实例激活调用。
 fn show_window(cx: &mut App, app: &Entity<app::Root>) {
+    // 没有窗口（关窗收进托盘时窗口是真销毁的）就先重建，然后再统一激活。
+    if cx.windows().is_empty() {
+        if let Err(error) = open_main_window(cx, app) {
+            // 点了没反应最容易被当成卡死。日志写一条；界面这边没有窗口可画，
+            // 所以发一条 Error 级轻提示——它会在下次开窗时补弹一次。
+            let detail = format!("{error:#}");
+            sodam_core::log_outlet::log_event(
+                sodam_core::log_outlet::LogLevel::Error,
+                sodam_core::log_outlet::LogTopic::App,
+                "open_main_window_failed",
+                &[("detail", detail.as_str())],
+            );
+            app.update(cx, |root, cx| {
+                let text = root.tr("打开主窗口失败，重启应用再试").to_string();
+                root.notify_error_once("open-main-window-failed", text);
+                cx.notify();
+            });
+            cx.activate(true);
+            return;
+        }
+    }
+    // 复用的窗口和刚重建的窗口都走这一句：Windows 上新开的窗口不保证直接到前台。
     if let Some(window) = cx.windows().first() {
         let _ = window.update(cx, |_, window, _| window.activate_window());
-    } else if let Err(error) = open_main_window(cx, app) {
-        // 点了没反应最容易被当成卡死。日志写一条；界面这边没有窗口可画，
-        // 所以发一条 Error 级轻提示——它会在下次开窗时补弹一次。
-        let detail = format!("{error:#}");
-        sodam_core::log_outlet::log_event(
-            sodam_core::log_outlet::LogLevel::Error,
-            sodam_core::log_outlet::LogTopic::App,
-            "open_main_window_failed",
-            &[("detail", detail.as_str())],
-        );
-        app.update(cx, |root, cx| {
-            let text = root.tr("打开主窗口失败，重启应用再试").to_string();
-            root.notify_error_once("open-main-window-failed", text);
-            cx.notify();
-        });
     }
     cx.activate(true);
 }
@@ -306,18 +314,24 @@ fn open_main_window(cx: &mut App, app: &Entity<app::Root>) -> anyhow::Result<()>
 }
 
 fn main() {
-    // 单实例：第二次启动不再开第二个窗口，只把已在跑的窗口提到前台。
-    // Secondary 时已经代为请求前台，本进程直接退出（静默，符合 issue #14）。
+    // 单实例：第二次启动不再开第二个窗口——已有窗口就提前台，窗口收进托盘
+    // （真的销毁了）就通知它重建。后来者叫醒首实例后直接退出（静默，符合 issue #14）。
     let instance = single_instance::acquire();
     let single_instance::Instance::Primary {
         _guard,
         activations,
     } = instance
     else {
+        // 叫醒在 acquire 里做完：Windows 走命名事件，后来者的日志出口也在那儿开，
+        // 失败线索落在 sodam-secondary.log；Unix 是连一下 socket，没有日志要记。
+        // 退出前刷一次，最多等两秒：写盘线程卡在慢盘上时，静默退出也比留个僵尸启动器强。
+        sodam_core::log_outlet::flush_global_timeout(std::time::Duration::from_secs(2));
         return;
     };
-
+    // 首实例：日志出口在 Windows 上已经于建事件之前开好，这里补 Unix 与降级路径。
+    // 启动行等信息拿到身份之后再记，免得第二个进程也往首实例的日志里写一行。
     sodam_core::log_outlet::init();
+    sodam_core::log_outlet::record_startup_global();
 
     gpui_platform::application()
         .with_assets(ui::icons::Assets)

@@ -56,6 +56,8 @@ rg -n "SignRequest|serde_json::to_vec|post_json|head" libresoda/src/soda/signatu
 - 音频与封面缓存只写入本地缓存目录。
 - Unix 单实例 socket 只用于激活已有窗口，见
   `sodam/crates/sodam/src/single_instance.rs`；不含账号或播放记录。
+- Windows 单实例用会话内命名互斥体和命名事件，事件只表示「又有人启动了一次」，
+  不带任何内容，同样见 `single_instance.rs`。
 
 核验命令：
 

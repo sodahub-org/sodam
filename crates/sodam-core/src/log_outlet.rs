@@ -20,15 +20,22 @@ use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Mutex, OnceLock};
 use std::thread::JoinHandle;
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
 pub const DEFAULT_MAX_FILE_SIZE: u64 = 5 * 1024 * 1024; // 5 MB
 pub const DEFAULT_MAX_OLD_FILES: usize = 5;
 pub const LOG_FILE_NAME: &str = "sodam.log";
+/// 后来者（第二次启动的进程）自己的日志：它不碰首实例的 `sodam.log`，
+/// 免得两个进程同时写一个文件、还互相把对方正握着的文件改名轮转。
+pub const SECONDARY_LOG_FILE_NAME: &str = "sodam-secondary.log";
 pub const MEMORY_BUFFER_LIMIT: usize = 500;
 
 /// 话题级覆盖的「未设置」哨兵：`LogLevel` 从 1 开始，0 不会与任何级别冲突。
 const NO_TOPIC_OVERRIDE: u8 = 0;
+
+/// 等启动记录落盘的上限：写盘线程卡在慢盘上时，启动流程不能被它一起拖住
+/// （后来者要先叫醒首实例，见 issue #392）。
+const STARTUP_FLUSH_TIMEOUT: Duration = Duration::from_secs(1);
 
 /// 旧的环境变量开关，现在的语义是「把所属话题提到 DEBUG」（默认 INFO）。
 ///
@@ -840,33 +847,42 @@ impl PendingRecord {
     }
 }
 
-fn rotate_files(log_dir: &Path, max_old_files: usize) -> std::io::Result<()> {
+fn rotate_files(log_dir: &Path, file_name: &str, max_old_files: usize) -> std::io::Result<()> {
     if max_old_files > 0 {
-        let oldest = log_dir.join(format!("{LOG_FILE_NAME}.{max_old_files}"));
+        let oldest = log_dir.join(format!("{file_name}.{max_old_files}"));
         if oldest.exists() {
             let _ = fs::remove_file(&oldest);
         }
         for i in (1..max_old_files).rev() {
-            let src = log_dir.join(format!("{LOG_FILE_NAME}.{i}"));
+            let src = log_dir.join(format!("{file_name}.{i}"));
             if src.exists() {
-                let dst = log_dir.join(format!("{LOG_FILE_NAME}.{}", i + 1));
+                let dst = log_dir.join(format!("{file_name}.{}", i + 1));
                 let _ = fs::remove_file(&dst);
                 fs::rename(&src, &dst)?;
             }
         }
-        let active = log_dir.join(LOG_FILE_NAME);
+        let active = log_dir.join(file_name);
         if active.exists() {
-            let dst = log_dir.join(format!("{LOG_FILE_NAME}.1"));
+            let dst = log_dir.join(format!("{file_name}.1"));
             let _ = fs::remove_file(&dst);
             fs::rename(&active, &dst)?;
         }
     } else {
-        let active = log_dir.join(LOG_FILE_NAME);
+        let active = log_dir.join(file_name);
         if active.exists() {
             let _ = fs::remove_file(&active);
         }
     }
     Ok(())
+}
+
+/// 一条记录一次写出（正文与换行同一笔）：活跃日志可能同时被另一个进程追加，
+/// 分成两次 `write_all` 会让两条记录互相插进对方的半个行里。
+fn write_record(file: &mut File, line: &str) -> std::io::Result<()> {
+    let mut buf = Vec::with_capacity(line.len() + 1);
+    buf.extend_from_slice(line.as_bytes());
+    buf.push(b'\n');
+    file.write_all(&buf)
 }
 
 /// 删除日志文件并保留第一个真实错误；文件本来就不存在不算失败。
@@ -893,6 +909,8 @@ enum OutletState {
 /// 每行 `flush()` 且全程持锁的写法放在播放路径上，就是让渲染线程做同步文件 IO。
 struct WriterState {
     log_dir: PathBuf,
+    /// 本出口负责的文件名：首实例写 `sodam.log`，后来者写自己那份。
+    file_name: &'static str,
     max_file_size: u64,
     max_old_files: usize,
     pending: Option<PendingRecord>,
@@ -900,9 +918,16 @@ struct WriterState {
 }
 
 impl WriterState {
-    fn new(log_dir: PathBuf, max_file_size: u64, max_old_files: usize) -> Self {
+    fn new(
+        log_dir: PathBuf,
+        file_name: &'static str,
+        max_file_size: u64,
+        max_old_files: usize,
+        create_file: bool,
+    ) -> Self {
         let mut state = Self {
             log_dir,
+            file_name,
             max_file_size,
             max_old_files,
             pending: None,
@@ -911,16 +936,19 @@ impl WriterState {
             },
         };
 
+        // 后来者平时没有话要说：点一次图标不该在盘上留一个空文件。真有记录要落盘时，
+        // `write_physical_line` 的内存自愈路径会把目录和文件一起建出来。
+        if !create_file {
+            return state;
+        }
+
         if fs::create_dir_all(&state.log_dir).is_err() {
             return state;
         }
 
-        let active = state.log_dir.join(LOG_FILE_NAME);
-        let existing_size = fs::metadata(&active).map(|m| m.len()).unwrap_or(0);
-        if existing_size >= max_file_size && rotate_files(&state.log_dir, max_old_files).is_err() {
-            return state;
-        }
-
+        // 打开时不轮转：同一个文件可能被另一个进程握着，一进来就改名会把对方的
+        // 写入挪到旧文件上。写满了在第一次真正写入时轮转，见 `write_physical_line`。
+        let active = state.log_dir.join(file_name);
         if let Ok(file) = OpenOptions::new().create(true).append(true).open(&active) {
             let size = fs::metadata(&active).map(|m| m.len()).unwrap_or(0);
             state.inner = OutletState::File {
@@ -970,15 +998,14 @@ impl WriterState {
     fn write_physical_line(&mut self, line: String) {
         // 内存降级自愈检测
         if let OutletState::Memory { buffer } = &mut self.inner {
-            let active = self.log_dir.join(LOG_FILE_NAME);
+            let active = self.log_dir.join(self.file_name);
             if fs::create_dir_all(&self.log_dir).is_ok() {
                 if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(&active) {
                     let mut current_size = fs::metadata(&active).map(|m| m.len()).unwrap_or(0);
                     let mut write_failed = false;
                     while let Some(front) = buffer.front() {
                         let add = front.len() as u64 + 1;
-                        if file.write_all(front.as_bytes()).is_ok() && file.write_all(b"\n").is_ok()
-                        {
+                        if write_record(&mut file, front).is_ok() {
                             current_size += add;
                             buffer.pop_front();
                         } else {
@@ -1007,8 +1034,8 @@ impl WriterState {
                 buffer: VecDeque::with_capacity(MEMORY_BUFFER_LIMIT),
             };
 
-            if rotate_files(&self.log_dir, self.max_old_files).is_ok() {
-                let active = self.log_dir.join(LOG_FILE_NAME);
+            if rotate_files(&self.log_dir, self.file_name, self.max_old_files).is_ok() {
+                let active = self.log_dir.join(self.file_name);
                 if let Ok(file) = OpenOptions::new().create(true).append(true).open(&active) {
                     self.inner = OutletState::File {
                         file,
@@ -1021,10 +1048,7 @@ impl WriterState {
         match &mut self.inner {
             OutletState::File { file, current_size } => {
                 let mut ok = false;
-                if file.write_all(line.as_bytes()).is_ok()
-                    && file.write_all(b"\n").is_ok()
-                    && file.flush().is_ok()
-                {
+                if write_record(file, &line).is_ok() && file.flush().is_ok() {
                     *current_size += add_len;
                     ok = true;
                 }
@@ -1048,15 +1072,27 @@ impl WriterState {
         self.inner = OutletState::Memory {
             buffer: VecDeque::with_capacity(MEMORY_BUFFER_LIMIT),
         };
-        let active = self.log_dir.join(LOG_FILE_NAME);
-        let mut first_error = None;
-        remove_log_file(&active, &mut first_error);
-        for i in 1..=self.max_old_files {
-            remove_log_file(
-                &self.log_dir.join(format!("{LOG_FILE_NAME}.{i}")),
-                &mut first_error,
-            );
+        // 首实例的清理要连后来者那份一起删：设置页点过「清除诊断日志」之后，
+        // 盘上不该还剩一份 `sodam-secondary.log`。
+        let mut names = vec![self.file_name];
+        if self.file_name == LOG_FILE_NAME {
+            names.push(SECONDARY_LOG_FILE_NAME);
         }
+        let mut first_error = None;
+        for name in names {
+            // 删谁的文件用谁的保留份数：后来者那份按默认上限轮转，借用首实例的
+            // 份数会漏掉多出来的备份。
+            let max_old_files = if name == self.file_name {
+                self.max_old_files
+            } else {
+                DEFAULT_MAX_OLD_FILES
+            };
+            remove_log_file(&self.log_dir.join(name), &mut first_error);
+            for i in 1..=max_old_files {
+                remove_log_file(&self.log_dir.join(format!("{name}.{i}")), &mut first_error);
+            }
+        }
+        let active = self.log_dir.join(self.file_name);
         match OpenOptions::new().create(true).append(true).open(&active) {
             Ok(file) => {
                 let current_size = fs::metadata(&active).map(|m| m.len()).unwrap_or(0);
@@ -1120,6 +1156,7 @@ fn writer_loop(rx: Receiver<WriterMsg>, mut state: WriterState) {
 /// 所有写盘动作都落在专用线程；这里的公开方法只做脱敏、投递与（需要时）等待确认。
 pub struct LogOutlet {
     log_dir: PathBuf,
+    file_name: &'static str,
     level: AtomicU8,
     /// 设置页的「详细日志」开关：开 = 六个话题全部提到 DEBUG。
     ///
@@ -1140,14 +1177,47 @@ impl LogOutlet {
 
     /// 以指定单文件大小与保留份数创建日志出口。
     pub fn new_with_limits(log_dir: PathBuf, max_file_size: u64, max_old_files: usize) -> Self {
-        let state = WriterState::new(log_dir.clone(), max_file_size, max_old_files);
+        Self::new_named(log_dir, LOG_FILE_NAME, max_file_size, max_old_files)
+    }
+
+    /// 以指定文件名创建日志出口：后来者用自己那份，不碰首实例的文件。
+    pub fn new_named(
+        log_dir: PathBuf,
+        file_name: &'static str,
+        max_file_size: u64,
+        max_old_files: usize,
+    ) -> Self {
+        Self::new_named_opening(log_dir, file_name, max_file_size, max_old_files, true)
+    }
+
+    /// 指定文件名与「要不要立刻建文件」：后来者的出口把文件推迟到第一次真正写入，
+    /// 叫醒顺利时盘上就不该多一个空文件。
+    fn new_named_opening(
+        log_dir: PathBuf,
+        file_name: &'static str,
+        max_file_size: u64,
+        max_old_files: usize,
+        create_file: bool,
+    ) -> Self {
         let (tx, rx) = mpsc::channel();
+        // 目录创建、文件打开和轮转都放进写盘线程：调用方（启动路径、渲染线程）
+        // 不该为慢盘买单，创建出口这一步不碰磁盘。
+        let writer_dir = log_dir.clone();
         match std::thread::Builder::new()
             .name("sodam-log-writer".to_string())
-            .spawn(move || writer_loop(rx, state))
-        {
+            .spawn(move || {
+                let state = WriterState::new(
+                    writer_dir,
+                    file_name,
+                    max_file_size,
+                    max_old_files,
+                    create_file,
+                );
+                writer_loop(rx, state);
+            }) {
             Ok(handle) => Self {
                 log_dir,
+                file_name,
                 level: AtomicU8::new(LogLevel::Info as u8),
                 detailed: AtomicBool::new(false),
                 topic_levels: std::array::from_fn(|_| AtomicU8::new(NO_TOPIC_OVERRIDE)),
@@ -1156,6 +1226,7 @@ impl LogOutlet {
             },
             Err(_) => Self {
                 log_dir,
+                file_name,
                 level: AtomicU8::new(LogLevel::Info as u8),
                 detailed: AtomicBool::new(false),
                 topic_levels: std::array::from_fn(|_| AtomicU8::new(NO_TOPIC_OVERRIDE)),
@@ -1170,7 +1241,7 @@ impl LogOutlet {
     }
 
     pub fn log_file_path(&self) -> PathBuf {
-        self.log_dir.join(LOG_FILE_NAME)
+        self.log_dir.join(self.file_name)
     }
 
     fn send_line(&self, line: String) {
@@ -1248,20 +1319,32 @@ impl LogOutlet {
         self.detailed.load(Ordering::Relaxed)
     }
 
+    /// 投递一次刷新请求；写盘线程不在时返回 `None`。
+    fn request_flush(&self) -> Option<Receiver<()>> {
+        let (ack_tx, ack_rx) = mpsc::channel();
+        let guard = self.tx.lock().unwrap_or_else(|e| e.into_inner());
+        let tx = guard.as_ref()?;
+        tx.send(WriterMsg::Flush(ack_tx)).ok()?;
+        Some(ack_rx)
+    }
+
     /// 刷新待写盘的折叠缓冲区；返回时此前投递的行都已落到文件（或内存降级缓冲）。
     pub fn flush(&self) {
-        let ack = {
-            let (ack_tx, ack_rx) = mpsc::channel();
-            let guard = self.tx.lock().unwrap_or_else(|e| e.into_inner());
-            let Some(tx) = guard.as_ref() else {
-                return;
-            };
-            if tx.send(WriterMsg::Flush(ack_tx)).is_err() {
-                return;
-            }
-            ack_rx
-        };
-        let _ = ack.recv();
+        if let Some(ack) = self.request_flush() {
+            let _ = ack.recv();
+        }
+    }
+
+    /// 刷新待写盘缓冲区，最多等 `timeout`；返回是否在期限内等到写盘线程收尾。
+    ///
+    /// 短命进程（比如被单实例挡掉的后来者）退出前用它：写盘线程卡在慢盘上时
+    /// 宁可丢尾巴几行，也不能让进程一直挂在那里。写盘线程不在时返回 `false`
+    /// ——那些行已经没地方写了，不能当成刷干净。
+    pub fn flush_timeout(&self, timeout: Duration) -> bool {
+        match self.request_flush() {
+            Some(ack) => ack.recv_timeout(timeout).is_ok(),
+            None => false,
+        }
     }
 
     /// 该话题的该级别是否会真的写出：调用方可以据此跳过昂贵的字段构造。
@@ -1335,13 +1418,16 @@ impl LogOutlet {
     }
 
     /// 记录应用启动第一行诊断记录。
+    ///
+    /// 刷盘最多等一秒（`STARTUP_FLUSH_TIMEOUT`）：写盘线程卡在慢盘上时，启动流程
+    /// （后来者要先叫醒首实例）不能被这条记录拖住；等不到就让它留在写队列里。
     pub fn record_startup(&self) {
         let record = LogRecord::new(LogLevel::Info, LogTopic::App, "startup")
             .field("version", env!("CARGO_PKG_VERSION"))
             .field("os", std::env::consts::OS)
             .field("arch", std::env::consts::ARCH);
         self.record(&record);
-        self.flush();
+        self.flush_timeout(STARTUP_FLUSH_TIMEOUT);
     }
 
     /// 清理所有日志文件（sodam.log 与所有轮转备份），供诊断清理功能使用。
@@ -1400,20 +1486,46 @@ fn ensure_panic_hook_registered() {
     });
 }
 
-/// 初始化全局默认日志出口并记录启动首行记录。
+/// 初始化全局默认日志出口。
+///
+/// 这一步只起写盘线程，不碰磁盘；启动首行记录由调用方在确定自己是首实例之后
+/// 用 [`record_startup_global`] 补记，免得第二个进程也往首实例的日志里写一行。
 pub fn init() -> &'static LogOutlet {
     init_with_dir(log_dir())
 }
 
 /// 使用指定日志目录初始化全局日志出口。
 pub fn init_with_dir(dir: PathBuf) -> &'static LogOutlet {
+    init_with_file(dir, LOG_FILE_NAME, true)
+}
+
+/// 后来者（第二次启动的进程）的日志出口：写自己那份，不碰首实例的 `sodam.log`。
+///
+/// 文件推迟到第一次写入才建：叫醒首实例顺利时，这次启动不该在盘上留下痕迹。
+pub fn init_secondary() -> &'static LogOutlet {
+    init_with_file(log_dir(), SECONDARY_LOG_FILE_NAME, false)
+}
+
+fn init_with_file(dir: PathBuf, file_name: &'static str, create_file: bool) -> &'static LogOutlet {
     ensure_panic_hook_registered();
     GLOBAL_OUTLET.get_or_init(|| {
-        let outlet = LogOutlet::new(dir);
+        let outlet = LogOutlet::new_named_opening(
+            dir,
+            file_name,
+            DEFAULT_MAX_FILE_SIZE,
+            DEFAULT_MAX_OLD_FILES,
+            create_file,
+        );
         outlet.apply_env_verbosity();
-        outlet.record_startup();
         outlet
     })
+}
+
+/// 记录启动首行记录（全局出口已初始化时）。
+pub fn record_startup_global() {
+    if let Some(outlet) = global() {
+        outlet.record_startup();
+    }
 }
 
 /// 获取已初始化的全局日志出口引用。
@@ -1425,6 +1537,16 @@ pub fn global() -> Option<&'static LogOutlet> {
 pub fn flush_global() {
     if let Some(outlet) = global() {
         outlet.flush();
+    }
+}
+
+/// 刷新全局日志出口缓冲区，最多等 `timeout`；等不到就放弃。
+///
+/// 全局出口没开（这次启动没东西要记）或写盘线程卡在慢盘上时直接返回：
+/// 退出路径上宁可丢最后几行，也不留一个退不掉的启动器。
+pub fn flush_global_timeout(timeout: Duration) {
+    if let Some(outlet) = global() {
+        outlet.flush_timeout(timeout);
     }
 }
 
@@ -1553,6 +1675,157 @@ mod tests {
         assert!(!b4.exists(), "旧文件数量不能超过保留份数 3");
     }
 
+    /// 后来者的出口写自己那份：首实例的 sodam.log 一个字节都不动。
+    #[test]
+    fn secondary_outlet_writes_its_own_file() {
+        let temp = tempfile::tempdir().unwrap();
+        let log_dir = temp.path().join("logs");
+        fs::create_dir_all(&log_dir).unwrap();
+        fs::write(log_dir.join(LOG_FILE_NAME), "primary-line\n").unwrap();
+
+        let outlet = LogOutlet::new_named(
+            log_dir.clone(),
+            SECONDARY_LOG_FILE_NAME,
+            DEFAULT_MAX_FILE_SIZE,
+            DEFAULT_MAX_OLD_FILES,
+        );
+        outlet.write_line("secondary-line");
+        outlet.flush();
+
+        let primary = fs::read_to_string(log_dir.join(LOG_FILE_NAME)).unwrap();
+        assert_eq!(primary, "primary-line\n", "首实例的日志不能被后来者碰");
+        let secondary = fs::read_to_string(log_dir.join(SECONDARY_LOG_FILE_NAME)).unwrap();
+        assert!(
+            secondary.contains("secondary-line"),
+            "后来者的记录要落在自己那份里：{secondary}"
+        );
+    }
+
+    /// 后来者的文件写满轮转时，只动自己那份的备份：首实例的 `sodam.log`
+    /// 和它的 `.1` 一个字节都不能变。
+    #[test]
+    fn secondary_rotation_leaves_the_primary_log_alone() {
+        let temp = tempfile::tempdir().unwrap();
+        let log_dir = temp.path().join("logs");
+        fs::create_dir_all(&log_dir).unwrap();
+        fs::write(log_dir.join(LOG_FILE_NAME), "primary-line\n").unwrap();
+
+        let outlet = LogOutlet::new_named(log_dir.clone(), SECONDARY_LOG_FILE_NAME, 40, 2);
+        for i in 1..=6 {
+            outlet.write_line(&format!("secondary-{i:02}: 0123456789abcdef"));
+        }
+        outlet.flush();
+
+        assert_eq!(
+            fs::read_to_string(log_dir.join(LOG_FILE_NAME)).unwrap(),
+            "primary-line\n",
+            "后来者轮转不能动首实例的活跃文件"
+        );
+        assert!(
+            !log_dir.join(format!("{LOG_FILE_NAME}.1")).exists(),
+            "后来者轮转不能造出首实例的备份"
+        );
+        assert!(
+            log_dir
+                .join(format!("{SECONDARY_LOG_FILE_NAME}.1"))
+                .exists(),
+            "后来者自己的备份要照常轮转出来"
+        );
+    }
+
+    /// 设置页的「清除诊断日志」走首实例的出口，后来者那份也要一起删掉，
+    /// 否则用户点完清理，盘上还留着一份。
+    #[test]
+    fn clearing_logs_removes_the_secondary_file_too() {
+        let temp = tempfile::tempdir().unwrap();
+        let log_dir = temp.path().join("logs");
+        fs::create_dir_all(&log_dir).unwrap();
+        fs::write(log_dir.join(SECONDARY_LOG_FILE_NAME), "secondary-line\n").unwrap();
+        fs::write(
+            log_dir.join(format!("{SECONDARY_LOG_FILE_NAME}.1")),
+            "older-secondary-line\n",
+        )
+        .unwrap();
+
+        let outlet = LogOutlet::new_with_limits(log_dir.clone(), DEFAULT_MAX_FILE_SIZE, 2);
+        outlet.clear_logs().unwrap();
+
+        assert!(
+            !log_dir.join(SECONDARY_LOG_FILE_NAME).exists(),
+            "后来者的日志要被一起清掉"
+        );
+        assert!(
+            !log_dir
+                .join(format!("{SECONDARY_LOG_FILE_NAME}.1"))
+                .exists(),
+            "后来者的轮转备份也要被一起清掉"
+        );
+        assert!(
+            log_dir.join(LOG_FILE_NAME).exists(),
+            "清理后首实例的活跃文件要重建"
+        );
+    }
+
+    /// 推迟建文件的出口在没写过任何东西时不落盘：后来者点一次图标，
+    /// 叫醒顺利的话不该多出一个空文件。
+    #[test]
+    fn deferred_outlet_creates_its_file_only_on_first_write() {
+        let temp = tempfile::tempdir().unwrap();
+        let log_dir = temp.path().join("logs");
+
+        // 最后那个 false 就是「先别建文件」：后来者的出口只在有记录要写时才落盘。
+        let outlet = LogOutlet::new_named_opening(
+            log_dir.clone(),
+            SECONDARY_LOG_FILE_NAME,
+            DEFAULT_MAX_FILE_SIZE,
+            DEFAULT_MAX_OLD_FILES,
+            false,
+        );
+        // flush 只是屏障：等写盘线程把状态建好，什么都不写。
+        outlet.flush();
+        assert!(
+            !log_dir.join(SECONDARY_LOG_FILE_NAME).exists(),
+            "没有记录要写时不该建文件"
+        );
+
+        outlet.write_line("secondary-line");
+        outlet.flush();
+        let written = fs::read_to_string(log_dir.join(SECONDARY_LOG_FILE_NAME)).unwrap();
+        assert!(
+            written.contains("secondary-line"),
+            "第一次写入要顺手把文件建出来：{written}"
+        );
+    }
+
+    /// 打开一份已经写满的日志时不能立刻轮转：文件可能正被首实例握着，
+    /// 一改名就会把它的写入挪到旧文件上。轮转要等第一次真正写入。
+    #[test]
+    fn opening_a_full_log_waits_for_the_first_write_to_rotate() {
+        let temp = tempfile::tempdir().unwrap();
+        let log_dir = temp.path().join("logs");
+        fs::create_dir_all(&log_dir).unwrap();
+        fs::write(log_dir.join(LOG_FILE_NAME), "x".repeat(64)).unwrap();
+
+        let outlet = LogOutlet::new_with_limits(log_dir.clone(), 40, 2);
+        // flush 只是个屏障：等写盘线程把状态建好，什么都不写。
+        outlet.flush();
+        assert!(
+            log_dir.join(LOG_FILE_NAME).exists(),
+            "打开后活跃文件还在原处"
+        );
+        assert!(
+            !log_dir.join(format!("{LOG_FILE_NAME}.1")).exists(),
+            "只是打开，不该把活跃文件改成旧文件"
+        );
+
+        outlet.write_line("after-open");
+        outlet.flush();
+        assert!(
+            log_dir.join(format!("{LOG_FILE_NAME}.1")).exists(),
+            "真正写入超限时才轮转"
+        );
+    }
+
     #[test]
     fn test_startup_record_written() {
         let temp = tempfile::tempdir().unwrap();
@@ -1560,6 +1833,9 @@ mod tests {
 
         let outlet = LogOutlet::new(log_dir.clone());
         outlet.record_startup();
+        // record_startup 只等一秒就返回：写盘线程慢的时候，这里再等一次屏障，
+        // 免得用例读到还没落盘的文件。
+        outlet.flush();
 
         let log_file = log_dir.join(LOG_FILE_NAME);
         assert!(log_file.exists());
@@ -1623,6 +1899,8 @@ mod tests {
         fs::write(&cover, b"cover").unwrap();
 
         let outlet = LogOutlet::new(log_dir.clone());
+        // 目录由写盘线程懒建：先刷一次，等它把出口建好再往同一目录写别的文件。
+        outlet.flush();
         outlet.write_line("diagnostic entry");
         let unrelated = log_dir.join("notes.txt");
         fs::write(&unrelated, b"keep me").unwrap();
@@ -1656,6 +1934,7 @@ mod tests {
         let log_dir = temp.path().join("logs");
         let outlet = LogOutlet::new(log_dir.clone());
         outlet.write_line("entry-1");
+        outlet.flush();
         let active = log_dir.join(LOG_FILE_NAME);
         assert!(active.exists());
 
@@ -1734,6 +2013,26 @@ mod tests {
         assert!(content.contains("buffered 1"));
         assert!(content.contains("buffered 2"));
         assert!(content.contains("buffered 3"));
+    }
+
+    /// 短命进程退出前的有界刷新：正常盘上要在期限内把待写记录落盘。
+    #[test]
+    fn flush_timeout_lands_pending_lines() {
+        let temp = tempfile::tempdir().unwrap();
+        let log_dir = temp.path().join("logs");
+
+        let outlet = LogOutlet::new(log_dir.clone());
+        outlet.write_line("pending-line");
+
+        assert!(
+            outlet.flush_timeout(Duration::from_secs(10)),
+            "写盘线程应能在期限内收尾"
+        );
+        let content = fs::read_to_string(log_dir.join(LOG_FILE_NAME)).unwrap();
+        assert!(
+            content.contains("pending-line"),
+            "刷完的记录必须已经落盘：{content}"
+        );
     }
 
     // ==========================================

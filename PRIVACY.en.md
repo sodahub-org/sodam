@@ -104,9 +104,14 @@ SodaM writes diagnostic logs to local files by default to help troubleshoot play
 - Linux: `~/.local/state/sodam/logs/sodam.log` (respecting `XDG_STATE_HOME`)
 - macOS: `~/Library/Application Support/sodam/logs/sodam.log`
 
+A second launch, the one that wakes an already running window, writes its own
+`sodam-secondary.log` in the same directory: it never touches `sodam.log`, and
+the file is created only when the wake attempt fails and there is something to
+record.
+
 The log directory can also be redirected via the `SODAM_LOG_DIR` environment variable.
 
-The logs record application startup, playback attempt stages, and necessary error diagnostics. To protect privacy, logs **never contain** sign-in Cookies, signing tokens, signature request headers, or full URL query strings (query parameters are stripped before writing to disk). The log file size is capped at 5 MB each with at most 5 rotated files kept. Because logs still contain track IDs and sanitized API paths, do not publish or publicly share log files.
+The logs record application startup, playback attempt stages, and necessary error diagnostics. To protect privacy, logs **never contain** sign-in Cookies, signing tokens, signature request headers, or full URL query strings (query parameters are stripped before writing to disk). The log file size is capped at 5 MB each with at most 5 rotated files kept. "Clear diagnostic logs" in Settings deletes `sodam.log` and `sodam-secondary.log` together with their rotated files. Because logs still contain track IDs and sanitized API paths, do not publish or publicly share log files.
 
 ## Sharing and Sale
 
