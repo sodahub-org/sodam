@@ -9,8 +9,8 @@
 //! * **Windows**：命名互斥体判断是否已有实例；后来者给命名事件置位，首实例的
 //!   等待线程收到后往 `activations` 发一次信号，界面那边自己走 `show_window`：
 //!   窗口还在就激活，不在就重建（收进托盘时窗口是真销毁的，见 issue #392）。
-//!   事件打不开（对面是旧版首实例）时退回 `FindWindowW` 按标题找窗口，
-//!   `ShowWindow(SW_RESTORE)` + `SetForegroundWindow` 提到前台。
+//!   不管事件走没走通都再 `FindWindowW` 按标题找一遍窗口（对面是旧版首实例、
+//!   等待线程没起来时这就是唯一的通路），最小化的先还原再提到前台。
 //!
 //! 任何一步失败都退回「照常启动」——锁坏掉不能让人打不开应用。
 
@@ -200,6 +200,7 @@ mod win {
     #[link(name = "user32")]
     extern "system" {
         pub fn FindWindowW(class: *const u16, title: *const u16) -> Handle;
+        pub fn IsIconic(hwnd: Handle) -> i32;
         pub fn ShowWindow(hwnd: Handle, cmd: i32) -> i32;
         pub fn SetForegroundWindow(hwnd: Handle) -> i32;
         pub fn BringWindowToTop(hwnd: Handle) -> i32;
@@ -394,14 +395,14 @@ fn spawn_activation_waiter(
 
 /// 通知已经在跑的首实例：优先走命名事件（先交接前台权限，再置位）。
 ///
-/// 事件打不开（对面是旧版首实例，或者等待线程没起来）或置位失败时，
-/// 退回按标题找窗口，行为不比以前差。
+/// 置位成功只说明信号写进了事件，不代表有人收：等待线程可能压根没起来
+/// （见 [`acquire_windows`] 的失败分支），那时后来者手里握着的句柄会让事件
+/// 活过首实例的句柄关闭，`SetEvent` 照样成功。所以不管置位结果如何，都再按
+/// 标题找一遍窗口——窗口已被销毁时这步是空操作，交给首实例自己重建；窗口
+/// 还在（最小化或被压在后面）就顺手提上来。
 #[cfg(target_os = "windows")]
 fn activate_primary() {
-    let name = win::wide(ACTIVATE_EVENT);
-    if signal_named_event(&name) {
-        return;
-    }
+    signal_named_event(&win::wide(ACTIVATE_EVENT));
     focus_existing_window();
 }
 
@@ -476,9 +477,12 @@ fn focus_existing_window() {
     if hwnd.is_null() {
         return;
     }
-    // 最小化时先还原；SetForegroundWindow 被前台锁挡住时 BringWindowToTop 兜底。
+    // 只在最小化时还原：`SW_RESTORE` 对最大化的窗口同样会把它缩回原来的尺寸。
+    // SetForegroundWindow 被前台锁挡住时 BringWindowToTop 兜底。
     unsafe {
-        win::ShowWindow(hwnd, win::SW_RESTORE);
+        if win::IsIconic(hwnd) != 0 {
+            win::ShowWindow(hwnd, win::SW_RESTORE);
+        }
         win::BringWindowToTop(hwnd);
         win::SetForegroundWindow(hwnd);
     }
