@@ -1259,39 +1259,32 @@ impl LogOutlet {
         self.detailed.load(Ordering::Relaxed)
     }
 
+    /// 投递一次刷新请求；写盘线程不在时返回 `None`。
+    fn request_flush(&self) -> Option<Receiver<()>> {
+        let (ack_tx, ack_rx) = mpsc::channel();
+        let guard = self.tx.lock().unwrap_or_else(|e| e.into_inner());
+        let tx = guard.as_ref()?;
+        tx.send(WriterMsg::Flush(ack_tx)).ok()?;
+        Some(ack_rx)
+    }
+
     /// 刷新待写盘的折叠缓冲区；返回时此前投递的行都已落到文件（或内存降级缓冲）。
     pub fn flush(&self) {
-        let ack = {
-            let (ack_tx, ack_rx) = mpsc::channel();
-            let guard = self.tx.lock().unwrap_or_else(|e| e.into_inner());
-            let Some(tx) = guard.as_ref() else {
-                return;
-            };
-            if tx.send(WriterMsg::Flush(ack_tx)).is_err() {
-                return;
-            }
-            ack_rx
-        };
-        let _ = ack.recv();
+        if let Some(ack) = self.request_flush() {
+            let _ = ack.recv();
+        }
     }
 
     /// 刷新待写盘缓冲区，最多等 `timeout`；返回是否在期限内等到写盘线程收尾。
     ///
     /// 短命进程（比如被单实例挡掉的后来者）退出前用它：写盘线程卡在慢盘上时
-    /// 宁可丢尾巴几行，也不能让进程一直挂在那里。
+    /// 宁可丢尾巴几行，也不能让进程一直挂在那里。写盘线程不在时返回 `false`
+    /// ——那些行已经没地方写了，不能当成刷干净。
     pub fn flush_timeout(&self, timeout: Duration) -> bool {
-        let ack = {
-            let (ack_tx, ack_rx) = mpsc::channel();
-            let guard = self.tx.lock().unwrap_or_else(|e| e.into_inner());
-            let Some(tx) = guard.as_ref() else {
-                return true;
-            };
-            if tx.send(WriterMsg::Flush(ack_tx)).is_err() {
-                return true;
-            }
-            ack_rx
-        };
-        ack.recv_timeout(timeout).is_ok()
+        match self.request_flush() {
+            Some(ack) => ack.recv_timeout(timeout).is_ok(),
+            None => false,
+        }
     }
 
     /// 该话题的该级别是否会真的写出：调用方可以据此跳过昂贵的字段构造。
@@ -1471,10 +1464,12 @@ pub fn flush_global() {
 }
 
 /// 刷新全局日志出口缓冲区，最多等 `timeout`；返回是否在期限内刷完。
+///
+/// 全局出口没开时返回 `false`：没有写盘线程可以确认。
 pub fn flush_global_timeout(timeout: Duration) -> bool {
     match global() {
         Some(outlet) => outlet.flush_timeout(timeout),
-        None => true,
+        None => false,
     }
 }
 
