@@ -1833,6 +1833,9 @@ mod tests {
 
         let outlet = LogOutlet::new(log_dir.clone());
         outlet.record_startup();
+        // record_startup 只等一秒就返回：写盘线程慢的时候，这里再等一次屏障，
+        // 免得用例读到还没落盘的文件。
+        outlet.flush();
 
         let log_file = log_dir.join(LOG_FILE_NAME);
         assert!(log_file.exists());
