@@ -331,7 +331,8 @@ fn main() {
     } = instance
     else {
         // Secondary 的失败线索刚进写队列，退出前刷一次，别让它随进程一起丢。
-        sodam_core::log_outlet::flush_global();
+        // 最多等两秒：写盘线程卡在慢盘上时，静默退出也比留个僵尸启动器强。
+        sodam_core::log_outlet::flush_global_timeout(std::time::Duration::from_secs(2));
         return;
     };
 

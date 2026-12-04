@@ -20,7 +20,7 @@ use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Mutex, OnceLock};
 use std::thread::JoinHandle;
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
 pub const DEFAULT_MAX_FILE_SIZE: u64 = 5 * 1024 * 1024; // 5 MB
 pub const DEFAULT_MAX_OLD_FILES: usize = 5;
@@ -869,6 +869,15 @@ fn rotate_files(log_dir: &Path, max_old_files: usize) -> std::io::Result<()> {
     Ok(())
 }
 
+/// 一条记录一次写出（正文与换行同一笔）：活跃日志可能同时被另一个进程追加，
+/// 分成两次 `write_all` 会让两条记录互相插进对方的半个行里。
+fn write_record(file: &mut File, line: &str) -> std::io::Result<()> {
+    let mut buf = Vec::with_capacity(line.len() + 1);
+    buf.extend_from_slice(line.as_bytes());
+    buf.push(b'\n');
+    file.write_all(&buf)
+}
+
 /// 删除日志文件并保留第一个真实错误；文件本来就不存在不算失败。
 fn remove_log_file(path: &Path, first_error: &mut Option<std::io::Error>) {
     match fs::remove_file(path) {
@@ -977,8 +986,7 @@ impl WriterState {
                     let mut write_failed = false;
                     while let Some(front) = buffer.front() {
                         let add = front.len() as u64 + 1;
-                        if file.write_all(front.as_bytes()).is_ok() && file.write_all(b"\n").is_ok()
-                        {
+                        if write_record(&mut file, front).is_ok() {
                             current_size += add;
                             buffer.pop_front();
                         } else {
@@ -1021,10 +1029,7 @@ impl WriterState {
         match &mut self.inner {
             OutletState::File { file, current_size } => {
                 let mut ok = false;
-                if file.write_all(line.as_bytes()).is_ok()
-                    && file.write_all(b"\n").is_ok()
-                    && file.flush().is_ok()
-                {
+                if write_record(file, &line).is_ok() && file.flush().is_ok() {
                     *current_size += add_len;
                     ok = true;
                 }
@@ -1264,6 +1269,25 @@ impl LogOutlet {
         let _ = ack.recv();
     }
 
+    /// 刷新待写盘缓冲区，最多等 `timeout`；返回是否在期限内等到写盘线程收尾。
+    ///
+    /// 短命进程（比如被单实例挡掉的后来者）退出前用它：写盘线程卡在慢盘上时
+    /// 宁可丢尾巴几行，也不能让进程一直挂在那里。
+    pub fn flush_timeout(&self, timeout: Duration) -> bool {
+        let ack = {
+            let (ack_tx, ack_rx) = mpsc::channel();
+            let guard = self.tx.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(tx) = guard.as_ref() else {
+                return true;
+            };
+            if tx.send(WriterMsg::Flush(ack_tx)).is_err() {
+                return true;
+            }
+            ack_rx
+        };
+        ack.recv_timeout(timeout).is_ok()
+    }
+
     /// 该话题的该级别是否会真的写出：调用方可以据此跳过昂贵的字段构造。
     pub fn enabled(&self, level: LogLevel, topic: LogTopic) -> bool {
         level >= self.topic_level(topic)
@@ -1425,6 +1449,14 @@ pub fn global() -> Option<&'static LogOutlet> {
 pub fn flush_global() {
     if let Some(outlet) = global() {
         outlet.flush();
+    }
+}
+
+/// 刷新全局日志出口缓冲区，最多等 `timeout`；返回是否在期限内刷完。
+pub fn flush_global_timeout(timeout: Duration) -> bool {
+    match global() {
+        Some(outlet) => outlet.flush_timeout(timeout),
+        None => true,
     }
 }
 
@@ -1734,6 +1766,26 @@ mod tests {
         assert!(content.contains("buffered 1"));
         assert!(content.contains("buffered 2"));
         assert!(content.contains("buffered 3"));
+    }
+
+    /// 短命进程退出前的有界刷新：正常盘上要在期限内把待写记录落盘。
+    #[test]
+    fn flush_timeout_lands_pending_lines() {
+        let temp = tempfile::tempdir().unwrap();
+        let log_dir = temp.path().join("logs");
+
+        let outlet = LogOutlet::new(log_dir.clone());
+        outlet.write_line("pending-line");
+
+        assert!(
+            outlet.flush_timeout(Duration::from_secs(10)),
+            "写盘线程应能在期限内收尾"
+        );
+        let content = fs::read_to_string(log_dir.join(LOG_FILE_NAME)).unwrap();
+        assert!(
+            content.contains("pending-line"),
+            "刷完的记录必须已经落盘：{content}"
+        );
     }
 
     // ==========================================
