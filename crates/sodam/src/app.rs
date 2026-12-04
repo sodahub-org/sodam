@@ -500,6 +500,13 @@ pub struct Root {
     /// 逐字高亮样张模式：设置后 `render` 每帧把播放位置固定在这个秒数（#80 的视觉验证）。
     /// 生产环境恒为 `None`。
     pub(crate) lyrics_demo_position: Option<f64>,
+    /// 刚恢复播放、还没补过那一拍。`toggle_play` 置位，歌词 ticker 消费，换身份时清掉。
+    ///
+    /// 不能靠 ticker 轮询 `snapshot.playing` 推出来：连点暂停/播放时，
+    /// 两次按下可能落在同一拍之间，ticker 采不到中间那个"暂停"。
+    ///
+    /// 离开歌词页时不清：标记最坏挂到下一次真恢复播放，多一次 notify。
+    pub(crate) lyrics_resume_pending: bool,
     /// 歌词区自己管滚动（外层是普通滚动容器，不是虚拟列表），
     /// 这样长句折行后行高不一致也能正确定位。
     pub lyrics_scroll: gpui::ScrollHandle,
@@ -1036,6 +1043,7 @@ impl Root {
             lyrics_position_seconds: 0.0,
             lyrics_position_anchor: None,
             lyrics_demo_position: None,
+            lyrics_resume_pending: false,
             settings_scroll: gpui::ScrollHandle::new(),
             search_groups_scroll: gpui::ScrollHandle::new(),
             search_tracks_scroll: gpui::UniformListScrollHandle::new(),
@@ -1324,10 +1332,7 @@ impl Root {
             root.lyrics = Arc::new(demo);
             root.lyrics_position_seconds = position;
             root.lyrics_demo_position = Some(position);
-            root.lyrics_active = root
-                .lyrics
-                .iter()
-                .rposition(|line| position >= line.start_seconds());
+            root.lyrics_active = sodam_core::models::active_line_index(&root.lyrics, position);
             root.nav = Nav::Lyrics;
             cx.notify();
         }
@@ -2453,6 +2458,9 @@ impl Render for Root {
             }
         }
         if self.nav == Nav::Lyrics {
+            // 续帧只看「在播」；外推位置还要求时长已知（`duration > 0`）。
+            // 两个判定分开：接口没给时长的曲目也要让逐字亮光按帧推进，只是位置不外推。
+            let mut playing = false;
             let position = if let Some(demo) = self.lyrics_demo_position {
                 demo
             } else {
@@ -2466,6 +2474,7 @@ impl Render for Root {
                 let snapshot = self.engine.snapshot();
                 let raw = snapshot.position_seconds;
                 let now = std::time::Instant::now();
+                playing = snapshot.playing;
                 if snapshot.playing && snapshot.duration_seconds > 0.0 {
                     let anchor = self.lyrics_position_anchor.unwrap_or((now, raw));
                     let (position, anchor) = sodam_core::models::extrapolate_position(
@@ -2489,11 +2498,7 @@ impl Render for Root {
             //
             // 提前量会让上一句在还差几百毫秒时就被标成"已唱过"，于是它最后几个字
             // 还没走完就被整行点亮（#80 实测："最后一个字一下亮了，然后立刻换下一句"）。
-            let active = self
-                .lyrics
-                .iter()
-                .rposition(|line| position >= line.start_seconds())
-                .or_else(|| (!self.lyrics.is_empty()).then_some(0));
+            let active = sodam_core::models::active_line_index(&self.lyrics, position);
             self.lyrics_active = active;
             // 用户刚手动滚过就让位，别把视图拽回去（官方同样是滚轮后 5 秒内不跟随）。
             let user_scrolling = self
@@ -2517,6 +2522,18 @@ impl Render for Root {
                         window.request_animation_frame();
                     }
                 }
+            }
+            // 逐字亮光同样要靠帧回调推进：驱动它的后台 timer 在 Windows 上实测只有
+            // 24–44Hz（16ms 睡眠叠加计时器精度），重绘被拖成 30fps 量级且间隔不匀。
+            // 走字期间每帧补一次请求，高亮才和平台刷新节奏对齐；timer 那边只要在
+            // 下一句开始前叫醒一次就够。
+            if playing
+                && self
+                    .lyrics_active
+                    .and_then(|index| self.lyrics.get(index))
+                    .is_some_and(|line| actions::line_undergoing_reveal(line, position))
+            {
+                window.request_animation_frame();
             }
             // 切曲后强制大封面显示至少 200ms 的加载态（即便图已在缓存里）。
             if let Some(track) = self.queue.current() {

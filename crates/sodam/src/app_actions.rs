@@ -1052,13 +1052,14 @@ impl Root {
         .detach();
     }
 
-    /// 歌词逐字高亮节拍：走字时 16ms，空闲时按需睡，没有窗口时睡 1s。
+    /// 歌词逐字高亮节拍：demo 样张 16ms；走字由帧回调驱动，这里只排下一次叫醒；
+    /// 空闲时按需睡，没有窗口时睡 1s。
     pub(crate) fn start_lyrics_ticker(cx: &mut Context<Self>) {
         cx.spawn(async move |this, cx| {
             const HOT: std::time::Duration = std::time::Duration::from_millis(16);
-            const IDLE: std::time::Duration = std::time::Duration::from_millis(120);
             const NO_WINDOW: std::time::Duration = std::time::Duration::from_secs(1);
             let mut probe = LoopProbe::new("lyrics");
+            let mut was_playing = false;
             loop {
                 probe.tick();
                 let has_window = cx.update(|cx| !cx.windows().is_empty());
@@ -1067,28 +1068,46 @@ impl Root {
                     match this.update(cx, |root, _cx| {
                         probe.app_entry();
                         if root.nav != Nav::Lyrics {
-                            return (IDLE, false);
+                            return (LYRICS_TICK_IDLE, false);
                         }
                         if root.lyrics_demo_position.is_some() {
                             return (HOT, true);
                         }
                         if root.lyrics_scroll_animating() {
-                            return (IDLE, false);
+                            return (LYRICS_TICK_IDLE, false);
                         }
                         probe.engine_snapshot();
                         let snapshot = root.engine.snapshot();
+                        // 暂停→播放的那一拍要记住：渲染侧可能已经跑过一帧（读到的还是
+                        // 暂停快照），走字的帧链没起来。这里必须补一次叫醒。
+                        //
+                        // 两个来源缺一不可：`lyrics_resume_pending` 是 `toggle_play` 在
+                        // 按下播放时留的标记（连点暂停/播放也不会漏），`was_playing` 覆盖
+                        // 换曲后引擎自己开始播的情况。
+                        let resumed = lyrics_resumed(
+                            snapshot.playing,
+                            root.lyrics_resume_pending,
+                            was_playing,
+                        );
+                        was_playing = snapshot.playing;
                         if !snapshot.playing {
-                            return (IDLE, false);
+                            return (LYRICS_TICK_IDLE, false);
                         }
+                        root.lyrics_resume_pending = false;
                         let revealing = root
                             .lyrics_active
                             .and_then(|index| root.lyrics.get(index))
                             .is_some_and(|line| {
                                 line_undergoing_reveal(line, root.lyrics_position_seconds)
                             });
-                        if revealing {
-                            return (HOT, true);
-                        }
+                        // 下面这条"当前行"判定用**快照**位置，不用渲染侧存的位置：后者可能
+                        // 停在行尾之前，拿它判会漏掉"下一句已经开始"，那一句就得等主心跳
+                        // 才点亮。
+                        let current = sodam_core::models::active_line_index(
+                            &root.lyrics,
+                            snapshot.position_seconds,
+                        );
+                        let active_line_changed = current != root.lyrics_active;
                         let next_start = root
                             .lyrics
                             .iter()
@@ -1096,10 +1115,12 @@ impl Root {
                             .filter(|start| *start > snapshot.position_seconds)
                             .fold(f64::INFINITY, f64::min);
                         let next_start = next_start.is_finite().then_some(next_start);
-                        let near = lyrics_near_next_line(snapshot.position_seconds, next_start);
-                        (
-                            lyrics_idle_wait(snapshot.position_seconds, next_start),
-                            near,
+                        lyrics_tick_plan(
+                            revealing,
+                            resumed,
+                            snapshot.position_seconds,
+                            next_start,
+                            active_line_changed,
                         )
                     }) {
                         Ok(value) => value,
@@ -1217,14 +1238,7 @@ impl Root {
     /// 切歌与拖动进度都走这里：立刻算出当前句并滚动过去，
     /// 布局未就绪时由 `pending_lyrics_scroll` 在下一帧补做。
     pub(crate) fn align_lyrics_to_position(&mut self, position_seconds: f64) {
-        if self.lyrics.is_empty() {
-            return;
-        }
-        let active = self
-            .lyrics
-            .iter()
-            .rposition(|line| position_seconds >= line.start_seconds())
-            .or(Some(0));
+        let active = sodam_core::models::active_line_index(&self.lyrics, position_seconds);
         self.lyrics_active = active;
         // 用户在手动浏览时不抢滚动位置：只有自动跟随才动。
         let user_scrolling = self
@@ -3916,6 +3930,8 @@ impl Root {
         self.playback_halted = false;
         self.consecutive_failures = 0;
         self.pending_track = None;
+        // 旧账号留下的「刚恢复播放」标记不能叫醒新账号的重绘。
+        self.lyrics_resume_pending = false;
         self.play_seq = self.play_seq.wrapping_add(1);
         self.abandon_queue_switch();
     }
@@ -5445,6 +5461,8 @@ impl Root {
             // 已装载曲目的「按播放」同样是用户主动播放：磁盘类预取挂起由它解除，
             // 与 `start_track(user_initiated = true)` 保持同一语义（票 #117）。
             log_prefetch_resume(self.prefetch_gate.note_user_playback());
+            // 这一拍之后的渲染可能还读到暂停快照、不请求下一帧；让 ticker 补一次叫醒。
+            self.lyrics_resume_pending = true;
         }
         let message = if self.playing {
             self.tr("播放中").to_string()
@@ -7237,6 +7255,10 @@ mod view_takeover_tests {
             ),
             ("self.playing=false;", "界面不能还显示在播"),
             (
+                "self.lyrics_resume_pending=false;",
+                "旧账号留下的恢复标记不能叫醒新账号的重绘",
+            ),
+            (
                 "self.pending_track=None;",
                 "在途点播不清会吞掉新账号的播放点击",
             ),
@@ -7627,12 +7649,46 @@ mod playback_budget_tests {
     }
 }
 
+/// 这一拍是否刚从暂停切到播放。
+///
+/// 两个来源缺一不可：`pending` 是 `toggle_play` 按下播放时留的标记（连点暂停/播放
+/// 也不会漏），`was_playing` 覆盖换曲后引擎自己开始播的情况。
+fn lyrics_resumed(playing: bool, pending: bool, was_playing: bool) -> bool {
+    playing && (pending || !was_playing)
+}
+
+/// ticker 一拍的决定：睡多久、要不要叫醒渲染。
+///
+/// 走字期间的重绘由帧回调续（见 `app.rs` 里逐字高亮那段），ticker 平时不 notify，
+/// 只在**恢复播放**那一拍补一次；不走字时按「下一句还有多远」睡，并在下一句已经
+/// 开始、渲染侧还没跟上时补一次叫醒。
+///
+/// `resumed`：这一拍刚从暂停切到播放（`Root::lyrics_resume_pending`，或引擎自己
+/// 开始播）。
+fn lyrics_tick_plan(
+    revealing: bool,
+    resumed: bool,
+    position: f64,
+    next_start: Option<f64>,
+    active_line_changed: bool,
+) -> (std::time::Duration, bool) {
+    if revealing {
+        // 暂停时没人叫醒，恢复播放那一拍必须补一次：渲染侧可能已经跑过一帧、
+        // 读到的还是暂停快照，走字的帧链没起来，不补就一直停在那儿。
+        return (LYRICS_TICK_IDLE, resumed);
+    }
+    (
+        lyrics_idle_wait(position, next_start),
+        lyrics_near_next_line(position, next_start) || active_line_changed,
+    )
+}
+
 /// 这一行此刻是否"正在走字"（亮光还在推进）。
 ///
 /// 只有同时满足两个条件才算：有逐字时间轴（否则整行瞬间全亮、没有动画），
 /// 且还没走到行尾。这是 60fps 节拍的唯一正当理由 ——
 /// 实测无逐字轴的歌若仍按 60fps 重绘，会白占近半个核。
-fn line_undergoing_reveal(line: &LyricLine, position: f64) -> bool {
+pub(crate) fn line_undergoing_reveal(line: &LyricLine, position: f64) -> bool {
     // 下界同样重要：第一句开始前 `lyrics_active` 会回退到 0，
     // 只判上界会让**前奏阶段**也按 60fps 重绘，而画面完全不变。
     line.has_word_timeline && position >= line.start_seconds() && position < line.end_seconds()
@@ -7648,14 +7704,19 @@ fn line_undergoing_reveal(line: &LyricLine, position: f64) -> bool {
 /// 空闲时"提前量"：在下一句开始前这么久就醒，留出渲染与状态更新的余量。
 const LYRIC_IDLE_SAFETY: f64 = 0.1;
 
+/// 歌词 ticker 不需要按帧续的时候睡多久。
+///
+/// 也是空闲等待的上限：再久就得等主心跳，状态变化会被看到得过于迟钝。
+const LYRICS_TICK_IDLE: std::time::Duration = std::time::Duration::from_millis(120);
+
 fn lyrics_idle_wait(position: f64, next_start: Option<f64>) -> std::time::Duration {
     const MIN: f64 = 0.008;
-    const MAX: f64 = 0.12;
+    let max = LYRICS_TICK_IDLE.as_secs_f64();
     match next_start {
         Some(next) if next > position => std::time::Duration::from_secs_f64(
-            (next - position - LYRIC_IDLE_SAFETY).clamp(MIN, MAX),
+            (next - position - LYRIC_IDLE_SAFETY).clamp(MIN, max),
         ),
-        _ => std::time::Duration::from_millis(120),
+        _ => LYRICS_TICK_IDLE,
     }
 }
 
@@ -7712,8 +7773,8 @@ fn cubic_bezier_ease_out(x: f32) -> f32 {
 mod tests {
     use super::{
         cache_upgrade_log_parts, current_cover_url, line_undergoing_reveal, lyrics_idle_wait,
-        lyrics_near_next_line, lyrics_scroll_ease, retry_current_original_cover,
-        settle_original_cover,
+        lyrics_near_next_line, lyrics_resumed, lyrics_scroll_ease, lyrics_tick_plan,
+        retry_current_original_cover, settle_original_cover, LYRICS_TICK_IDLE,
     };
     use sodam_core::cover::CoverOutcome;
     use sodam_core::models::{LyricLine, LyricWord, TrackItem};
@@ -7918,6 +7979,66 @@ mod tests {
             }],
             has_word_timeline,
         )
+    }
+
+    /// 走字期间 ticker 不再靠 timer 出帧：不 notify，只睡空闲档。
+    #[test]
+    fn ticker_leaves_reveal_frames_to_the_frame_loop() {
+        assert_eq!(
+            lyrics_tick_plan(true, false, 10.5, Some(11.0), false),
+            (LYRICS_TICK_IDLE, false),
+            "走字期间帧回调自己续，ticker 不该再 notify"
+        );
+    }
+
+    /// 恢复判定的三个来源：连点靠标记，换曲靠 `was_playing` 翻转，稳定播放不重复。
+    #[test]
+    fn resume_detection_covers_the_missed_pause_tick() {
+        // 连点暂停/播放：ticker 没采到暂停那一拍，`was_playing` 仍是 true，靠标记补上。
+        assert!(lyrics_resumed(true, true, true), "标记要在这种情况下生效");
+        // 换曲后引擎自己开始播：没有标记，靠 was_playing 翻转。
+        assert!(lyrics_resumed(true, false, false), "从暂停转成在播要算恢复");
+        // 稳定播放：不能每拍都叫醒。
+        assert!(!lyrics_resumed(true, false, true), "一直播着不算恢复");
+        // 暂停中：标记先留着，等快照翻过来那一拍才生效。
+        assert!(!lyrics_resumed(false, true, true), "还在暂停不算恢复");
+    }
+
+    /// 暂停→播放那一拍要补一次叫醒。
+    ///
+    /// 渲染侧可能已经跑过一帧、读到的还是暂停快照（`engine.toggle()` 只是把命令
+    /// 排给音频线程），所以那一帧不会请求下一帧；不补的话走字的帧链就断在那儿。
+    #[test]
+    fn ticker_notifies_once_when_playback_resumes_mid_line() {
+        let (_, notify) = lyrics_tick_plan(true, true, 10.5, Some(11.0), false);
+        assert!(notify, "恢复播放要把走字的帧链接上");
+    }
+
+    /// 下一句已经开始、渲染侧还停在上一句时要补一次叫醒，
+    /// 否则那一句要等主心跳（最长 120ms）才点亮。
+    #[test]
+    fn ticker_notifies_when_a_line_started_without_render() {
+        let (_, notify) = lyrics_tick_plan(false, false, 10.2, None, true);
+        assert!(notify, "下一句已经开始却没人重绘，要叫醒");
+    }
+
+    /// 前奏阶段（第一句还没开始）：离下一句还远、行号也没变，ticker 该安静睡。
+    #[test]
+    fn ticker_stays_quiet_during_the_intro() {
+        let (wait, notify) = lyrics_tick_plan(false, false, 5.0, Some(10.0), false);
+        assert!(!notify, "前奏阶段不该叫醒重绘");
+        assert_eq!(wait.as_millis(), 120, "离下一句还远，按空闲档睡");
+    }
+
+    /// 没走字也不缺行时按"下一句还有多远"睡，贴着下一句要提前醒。
+    #[test]
+    fn ticker_sleeps_toward_the_next_line() {
+        let (wait, notify) = lyrics_tick_plan(false, false, 10.0, Some(10.04), false);
+        assert!(notify, "进入下一句窗口要叫醒");
+        assert!(
+            wait <= std::time::Duration::from_millis(8),
+            "贴着下一句时最多睡 8ms"
+        );
     }
 
     /// 只有"有逐字轴且还没走到行尾"才算需要 60fps。
