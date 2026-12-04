@@ -261,31 +261,30 @@ fn start_tray_service(
 
 /// 打开或激活主窗口；由托盘的 Show 命令和单实例激活调用。
 fn show_window(cx: &mut App, app: &Entity<app::Root>) {
+    // 没有窗口（关窗收进托盘时窗口是真销毁的）就先重建，然后再统一激活。
+    if cx.windows().is_empty() {
+        if let Err(error) = open_main_window(cx, app) {
+            // 点了没反应最容易被当成卡死。日志写一条；界面这边没有窗口可画，
+            // 所以发一条 Error 级轻提示——它会在下次开窗时补弹一次。
+            let detail = format!("{error:#}");
+            sodam_core::log_outlet::log_event(
+                sodam_core::log_outlet::LogLevel::Error,
+                sodam_core::log_outlet::LogTopic::App,
+                "open_main_window_failed",
+                &[("detail", detail.as_str())],
+            );
+            app.update(cx, |root, cx| {
+                let text = root.tr("打开主窗口失败，重启应用再试").to_string();
+                root.notify_error_once("open-main-window-failed", text);
+                cx.notify();
+            });
+            cx.activate(true);
+            return;
+        }
+    }
+    // 复用的窗口和刚重建的窗口都走这一句：Windows 上新开的窗口不保证直接到前台。
     if let Some(window) = cx.windows().first() {
         let _ = window.update(cx, |_, window, _| window.activate_window());
-    } else {
-        match open_main_window(cx, app) {
-            // 重建出来的窗口也要显式激活：Windows 上新开的窗口不保证直接到前台。
-            Ok(window) => {
-                let _ = window.update(cx, |_, window, _| window.activate_window());
-            }
-            Err(error) => {
-                // 点了没反应最容易被当成卡死。日志写一条；界面这边没有窗口可画，
-                // 所以发一条 Error 级轻提示——它会在下次开窗时补弹一次。
-                let detail = format!("{error:#}");
-                sodam_core::log_outlet::log_event(
-                    sodam_core::log_outlet::LogLevel::Error,
-                    sodam_core::log_outlet::LogTopic::App,
-                    "open_main_window_failed",
-                    &[("detail", detail.as_str())],
-                );
-                app.update(cx, |root, cx| {
-                    let text = root.tr("打开主窗口失败，重启应用再试").to_string();
-                    root.notify_error_once("open-main-window-failed", text);
-                    cx.notify();
-                });
-            }
-        }
     }
     cx.activate(true);
 }
@@ -294,11 +293,7 @@ fn show_window(cx: &mut App, app: &Entity<app::Root>) {
 ///
 /// 关窗钩子是窗口级的，窗口每次重建都要重新注册。首次启动和托盘恢复
 /// 必须共用这一个入口，否则恢复出来的窗口又变回「关窗即消失」。
-/// 返回窗口句柄：重建之后调用方要自己激活（新建窗口不保证到前台）。
-fn open_main_window(
-    cx: &mut App,
-    app: &Entity<app::Root>,
-) -> anyhow::Result<gpui::WindowHandle<app::Root>> {
+fn open_main_window(cx: &mut App, app: &Entity<app::Root>) -> anyhow::Result<()> {
     let options = main_window_options(cx);
     let root = app.clone();
     cx.open_window(options, move |window, cx| {
@@ -315,10 +310,12 @@ fn open_main_window(
         });
         root
     })
+    .map(|_| ())
 }
 
 fn main() {
-    // 日志出口要赶在单实例判定之前开：叫不醒这类问题（#392）失败时只有这一条线索。
+    // 日志出口先开：建出口只是起写盘线程，不碰磁盘；后来者叫不醒首实例时，
+    // 这里留下的就是唯一的现场（#392）。
     sodam_core::log_outlet::init();
 
     // 单实例：第二次启动不再开第二个窗口——已有窗口就提前台，窗口收进托盘
@@ -353,7 +350,7 @@ fn main() {
             // 播放快捷键：应用内三键（可在设置页重绑）。
             let settings = app.read(cx).settings.clone();
             shortcuts::install(cx, &settings, app.clone());
-            let _ = open_main_window(cx, &app).expect("打开主窗口失败");
+            open_main_window(cx, &app).expect("打开主窗口失败");
 
             // 自绘标题栏的关闭按钮派发这个动作：和平台关窗钩子共用一套策略。
             // 动作可能是在窗口更新途中派发的，推到这一轮之后再动窗口。
