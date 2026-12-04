@@ -222,23 +222,13 @@ mod win {
 #[cfg(target_os = "windows")]
 const ACTIVATE_EVENT: &str = r"Local\SodaM-activate";
 
-#[cfg(target_os = "windows")]
-struct WindowsMutex(win::Handle);
-
-#[cfg(target_os = "windows")]
-impl Drop for WindowsMutex {
-    fn drop(&mut self) {
-        close_handle(self.0);
-    }
-}
-
 /// 首实例持有的 Windows 资源：互斥体、激活事件、等待线程。
 ///
 /// 创建顺序不能反：先建激活事件再抢互斥体，后来者看到互斥体时事件一定已经在了。
 #[cfg(target_os = "windows")]
 struct WindowsGuard {
-    /// 只用来保持互斥体不被释放。
-    _mutex: WindowsMutex,
+    /// 互斥体句柄：进程活着就一直拿着。
+    mutex: win::Handle,
     /// 激活事件：后来者置位，等待线程把它转成 `activations` 的一次信号。建不出来时为空。
     activate: win::Handle,
     /// 退出闸门：析构时置位，让等待线程从 `WaitForMultipleObjects` 醒过来。
@@ -257,6 +247,7 @@ impl Drop for WindowsGuard {
         if let Some(waiter) = self.waiter.take() {
             let _ = waiter.join();
         }
+        close_handle(self.mutex);
         close_handle(self.activate);
         close_handle(self.stop);
     }
@@ -292,26 +283,43 @@ fn acquire_windows() -> Instance {
         return degraded();
     }
     if unsafe { win::GetLastError() } == win::ERROR_ALREADY_EXISTS {
-        unsafe { win::CloseHandle(handle) };
+        close_handle(handle);
         close_handle(activate);
         activate_primary();
         return Instance::Secondary;
     }
 
     let stop = unsafe { win::CreateEventW(std::ptr::null_mut(), 1, 0, std::ptr::null()) };
+    if stop.is_null() {
+        log_event(
+            LogLevel::Warn,
+            LogTopic::App,
+            "stop_event_create_failed",
+            &[],
+        );
+    }
     let (tx, rx) = std::sync::mpsc::channel();
     let waiter = if activate.is_null() || stop.is_null() {
         // 事件没建齐就只能退回旧行为：收不到激活信号，但应用照常能用。
         None
     } else {
-        spawn_activation_waiter(win::SendHandle(activate), win::SendHandle(stop), tx)
+        let waiter = spawn_activation_waiter(win::SendHandle(activate), win::SendHandle(stop), tx);
+        if waiter.is_none() {
+            log_event(
+                LogLevel::Warn,
+                LogTopic::App,
+                "activate_waiter_spawn_failed",
+                &[],
+            );
+        }
+        waiter
     };
 
     Instance::Primary {
         _guard: Guard {
             _backend: Backend::Windows {
                 _guard: WindowsGuard {
-                    _mutex: WindowsMutex(handle),
+                    mutex: handle,
                     activate,
                     stop,
                     waiter,
@@ -352,32 +360,52 @@ fn spawn_activation_waiter(
 }
 
 /// 通知已经在跑的首实例：先交接前台权限，再置位激活事件。
-///
-/// 事件打不开说明对面是旧版首实例（升级途中），退回按标题找窗口。
 #[cfg(target_os = "windows")]
 fn activate_primary() {
     let name = win::wide(ACTIVATE_EVENT);
-    if set_named_event(&name) {
+    if signal_named_event(&name) {
         return;
     }
-    log_event(LogLevel::Warn, LogTopic::App, "activate_event_missing", &[]);
+    // 事件打不开（对面是旧版首实例）或置位失败：退回按标题找窗口，行为不比以前差。
     focus_existing_window();
 }
 
-/// 打开命名的事件对象并置位；成功返回 `true`。
+/// 打开命名事件并置位；失败时自己留一条带 Win32 错误码的日志。
 #[cfg(target_os = "windows")]
-fn set_named_event(name: &[u16]) -> bool {
+fn signal_named_event(name: &[u16]) -> bool {
     let event = unsafe { win::OpenEventW(win::EVENT_MODIFY_STATE, 0, name.as_ptr()) };
     if event.is_null() {
+        let detail = unsafe { win::GetLastError() }.to_string();
+        log_event(
+            LogLevel::Warn,
+            LogTopic::App,
+            "activate_event_missing",
+            &[("os_error", detail.as_str())],
+        );
         return false;
     }
-    unsafe {
+
+    let mut error = 0;
+    let signalled = unsafe {
         // 前台权限只能「交接」：后来者是用户刚启动的，有资格转交，首实例才抢得到前台。
         win::AllowSetForegroundWindow(win::ASFW_ANY);
-        win::SetEvent(event);
+        let signalled = win::SetEvent(event) != 0;
+        if !signalled {
+            error = win::GetLastError();
+        }
         win::CloseHandle(event);
+        signalled
+    };
+    if !signalled {
+        let detail = error.to_string();
+        log_event(
+            LogLevel::Warn,
+            LogTopic::App,
+            "activate_event_set_failed",
+            &[("os_error", detail.as_str())],
+        );
     }
-    true
+    signalled
 }
 
 /// 锁机制不可用时的降级（Windows）：照常启动，只是不防多开。
@@ -437,7 +465,7 @@ mod windows_tests {
         let waiter = spawn_activation_waiter(win::SendHandle(activate), win::SendHandle(stop), tx)
             .expect("等待线程应能启动");
 
-        assert!(set_named_event(&name), "后来者应能打开并置位事件");
+        assert!(signal_named_event(&name), "后来者应能打开并置位事件");
         assert!(
             rx.recv_timeout(std::time::Duration::from_secs(2)).is_ok(),
             "首实例应收到一次激活信号"
