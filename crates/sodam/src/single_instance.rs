@@ -26,7 +26,7 @@ pub enum Instance {
         _guard: Guard,
         activations: std::sync::mpsc::Receiver<()>,
     },
-    /// 已经有实例在跑：已尽力把它提到前台，本进程应当直接退出。
+    /// 已经有实例在跑：`acquire` 已经叫醒它的窗口（Windows），本进程应当直接退出。
     Secondary,
 }
 
@@ -297,10 +297,16 @@ fn acquire_windows() -> Instance {
     }
     if unsafe { win::GetLastError() } == win::ERROR_ALREADY_EXISTS {
         close_handle(handle);
-        // 叫醒首实例这一步留给调用方（见 `wake_primary`）：它要先把后来者自己的
-        // 日志出口开好，失败线索才落得下盘。
+        // 先把后来者自己的日志开好，叫醒失败的线索才落得下盘；叫醒本身也是
+        // `acquire` 的承诺，不能留给调用方去记。
+        sodam_core::log_outlet::init_secondary();
+        activate_primary();
         return Instance::Secondary;
     }
+
+    // 抢到互斥体之后、建事件之前开日志出口：下面这些失败告警只有落进
+    // `sodam.log` 才查得到，而出口没开时 `log_event` 是静默丢掉的。
+    sodam_core::log_outlet::init();
 
     // 抢到互斥体之后才建事件：后来者不会自己造一个没人收的事件、误当成通知成功。
     // 它到得比这里早的话，signal_named_event 会短暂重试等这个事件出现。
@@ -399,15 +405,6 @@ fn spawn_activation_waiter(
             close_handle(handles[0]);
         })
         .ok()
-}
-
-/// 叫醒已经在跑的首实例；Unix 下 `acquire` 里 connect 就是通知，这里什么也不做。
-///
-/// Windows 下由调用方在拿到 [`Instance::Secondary`] 之后调用：先把后来者自己的
-/// 日志出口开好，失败线索才落得下盘。
-pub fn wake_primary() {
-    #[cfg(target_os = "windows")]
-    activate_primary();
 }
 
 /// 通知已经在跑的首实例：优先走命名事件（先交接前台权限，再置位）。

@@ -322,16 +322,14 @@ fn main() {
         activations,
     } = instance
     else {
-        // 后来者的日志单独一份：不碰首实例的 sodam.log，也不会把它的文件改名轮转。
-        // 建出口只起写盘线程、不等磁盘，所以叫醒这一步不会被日志拖住。
-        sodam_core::log_outlet::init_secondary();
-        // 叫醒首实例：事件打不开、置位失败这类线索会落在这份日志里。
-        single_instance::wake_primary();
+        // 后来者的日志和叫醒都在 acquire 里做完（Windows 走命名事件，Unix 是连一下
+        // socket）：失败线索落在 sodam-secondary.log，没话要说就不建这个文件。
         // 退出前刷一次，最多等两秒：写盘线程卡在慢盘上时，静默退出也比留个僵尸启动器强。
         sodam_core::log_outlet::flush_global_timeout(std::time::Duration::from_secs(2));
         return;
     };
-    // 首实例：日志出口只起写盘线程，不等磁盘；启动行等信息拿到身份之后再补记。
+    // 首实例：日志出口在 Windows 上已经于建事件之前开好，这里补 Unix 与降级路径。
+    // 启动行等信息拿到身份之后再记，免得第二个进程也往首实例的日志里写一行。
     sodam_core::log_outlet::init();
     sodam_core::log_outlet::record_startup_global();
 
