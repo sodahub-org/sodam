@@ -233,14 +233,14 @@ mod win {
 #[cfg(target_os = "windows")]
 const ACTIVATE_EVENT: &str = r"Local\SodaM-activate";
 
-/// 后来者等首实例把事件建好：抢到互斥体到建好事件之间只有几微秒，几次就够。
+/// 连窗口都提不到时，等首实例把事件建出来的耐心：一次线程时间片 15~45ms，
+/// 冷启动、杀毒扫描都可能把首实例换下 CPU，等太短会静默失败。
 ///
-/// 对面是没建事件的老版本时，这几次重试全是白等；次数和间隔都压到最小，
-/// 等不到就早点退回按标题找窗口。
+/// 这段只在确实没有现成窗口可提时才付：对面是有窗口的老版本时，早提窗口走了。
 #[cfg(target_os = "windows")]
-const ACTIVATE_RETRIES: u32 = 3;
+const ACTIVATE_RETRIES: u32 = 10;
 #[cfg(target_os = "windows")]
-const ACTIVATE_RETRY_DELAY: std::time::Duration = std::time::Duration::from_millis(5);
+const ACTIVATE_RETRY_DELAY: std::time::Duration = std::time::Duration::from_millis(20);
 
 /// 首实例持有的 Windows 资源：互斥体、退出闸门、等待线程。
 ///
@@ -417,37 +417,47 @@ fn spawn_activation_waiter(
 
 /// 通知已经在跑的首实例：优先走命名事件（先交接前台权限，再置位）。
 ///
-/// 置位成功只说明信号写进了事件，不代表有人收：等待线程可能压根没起来
-/// （见 [`acquire_windows`] 的失败分支），那时后来者手里握着的句柄会让事件
-/// 活过首实例的句柄关闭，`SetEvent` 照样成功。所以不管置位结果如何，都再按
-/// 标题找一遍窗口——窗口已被销毁时这步是空操作，交给首实例自己重建；窗口
-/// 还在（最小化或被压在后面）就顺手提上来。
+/// 两段式：先不等就试一次事件，同时按标题找一遍窗口。
+///
+/// * 事件在 → 置位，首实例收到后自己重建窗口；置位成功也可能没人收（等待线程
+///   没起来，见 [`acquire_windows`] 的失败分支），所以窗口还在也顺手提上来。
+/// * 事件不在但窗口在 → 老版本首实例没有这个事件，提窗口就够了，不用干等。
+/// * 两样都没有 → 窗口被收进托盘时是真销毁的，唯一通路是事件。首实例可能刚抢到
+///   互斥体就被换下 CPU，这时才值得按时间片等一会儿。
 #[cfg(target_os = "windows")]
 fn activate_primary() {
-    signal_named_event(&win::wide(ACTIVATE_EVENT));
-    focus_existing_window();
+    let name = win::wide(ACTIVATE_EVENT);
+    let signalled = signal_named_event(&name, 1, std::time::Duration::ZERO);
+    let raised = focus_existing_window();
+    if signalled || raised {
+        return;
+    }
+    if signal_named_event(&name, ACTIVATE_RETRIES, ACTIVATE_RETRY_DELAY) {
+        return;
+    }
+    warn_os_error("activate_event_missing", win::ERROR_FILE_NOT_FOUND);
 }
 
-/// 打开命名事件并置位；失败时自己留一条带 Win32 错误码的日志。
+/// 打开命名事件并置位；置位成功返回 `true`。
 ///
-/// 只有「事件还没建出来」才短暂重试几次（首实例刚抢到互斥体、事件还没建好），
-/// 别的错误等下去也不会变。成没成这里都不做分支：调用方不管结果都会再按标题
-/// 找一遍窗口，失败线索只落在日志里。
+/// 只有「事件还没建出来」才按 `retries` / `delay` 重试，别的错误等下去也不会变，
+/// 记一条带错误码的日志就收工。打不开事件本身不算错误：对面可能是没有这个事件的
+/// 老版本，由调用方决定是先提窗口还是再等一会儿。
 #[cfg(target_os = "windows")]
-fn signal_named_event(name: &[u16]) {
-    for attempt in 0..ACTIVATE_RETRIES {
+fn signal_named_event(name: &[u16], retries: u32, delay: std::time::Duration) -> bool {
+    for attempt in 0..retries {
         let event = unsafe { win::OpenEventW(win::EVENT_MODIFY_STATE, 0, name.as_ptr()) };
         if event.is_null() {
             let error = unsafe { win::GetLastError() };
             // 只有「事件还没建出来」值得再等一会儿；权限之类的错误等多少次都一样。
             if error != win::ERROR_FILE_NOT_FOUND {
                 warn_os_error("activate_event_open_failed", error);
-                return;
+                return false;
             }
-            if attempt + 1 == ACTIVATE_RETRIES {
-                break;
+            if attempt + 1 == retries {
+                return false;
             }
-            std::thread::sleep(ACTIVATE_RETRY_DELAY);
+            std::thread::sleep(delay);
             continue;
         }
 
@@ -463,13 +473,12 @@ fn signal_named_event(name: &[u16]) {
             signalled
         };
         if signalled {
-            return;
+            return true;
         }
         warn_os_error("activate_event_set_failed", error);
-        return;
+        return false;
     }
-
-    warn_os_error("activate_event_missing", win::ERROR_FILE_NOT_FOUND);
+    false
 }
 
 /// 锁机制不可用时的降级（Windows）：照常启动，只是不防多开。
@@ -484,13 +493,13 @@ fn degraded() -> Instance {
     }
 }
 
-/// 把已经在跑的那个窗口提到前台（Windows）。
+/// 把已经在跑的那个窗口提到前台（Windows）；找到并提了窗口返回 `true`。
 #[cfg(target_os = "windows")]
-fn focus_existing_window() {
+fn focus_existing_window() -> bool {
     let title = win::wide("SodaM");
     let hwnd = unsafe { win::FindWindowW(std::ptr::null(), title.as_ptr()) };
     if hwnd.is_null() {
-        return;
+        return false;
     }
     // 只在最小化时还原：`SW_RESTORE` 对最大化的窗口同样会把它缩回原来的尺寸。
     // SetForegroundWindow 被前台锁挡住时 BringWindowToTop 兜底。
@@ -501,6 +510,7 @@ fn focus_existing_window() {
         win::BringWindowToTop(hwnd);
         win::SetForegroundWindow(hwnd);
     }
+    true
 }
 
 #[cfg(all(test, target_os = "windows"))]
@@ -532,7 +542,10 @@ mod windows_tests {
         let waiter = spawn_activation_waiter(win::SendHandle(activate), win::SendHandle(stop), tx)
             .expect("等待线程应能启动");
 
-        signal_named_event(&name);
+        assert!(
+            signal_named_event(&name, 3, std::time::Duration::from_millis(5)),
+            "置位应成功"
+        );
         assert!(
             rx.recv_timeout(std::time::Duration::from_secs(2)).is_ok(),
             "首实例应收到一次激活信号"
