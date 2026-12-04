@@ -207,7 +207,6 @@ mod win {
     }
 
     /// 内核对象句柄可以跨线程用；包一层只是为了让等待线程能捕获它（裸指针不是 `Send`）。
-    #[derive(Clone, Copy)]
     pub struct SendHandle(pub Handle);
 
     // SAFETY: HANDLE 是进程级的，同一个内核对象允许在任意线程上等待和置位。
@@ -229,11 +228,9 @@ const ACTIVATE_EVENT: &str = r"Local\SodaM-activate";
 struct WindowsGuard {
     /// 互斥体句柄：进程活着就一直拿着。
     mutex: win::Handle,
-    /// 激活事件：后来者置位，等待线程把它转成 `activations` 的一次信号。建不出来时为空。
-    activate: win::Handle,
     /// 退出闸门：析构时置位，让等待线程从 `WaitForMultipleObjects` 醒过来。
     stop: win::Handle,
-    /// 等待线程；事件没建齐或线程起不来时为空。
+    /// 等待线程；事件没建齐或线程起不来时为空。激活事件句柄归这条线程所有。
     waiter: Option<std::thread::JoinHandle<()>>,
 }
 
@@ -248,7 +245,6 @@ impl Drop for WindowsGuard {
             let _ = waiter.join();
         }
         close_handle(self.mutex);
-        close_handle(self.activate);
         close_handle(self.stop);
     }
 }
@@ -266,11 +262,12 @@ fn acquire_windows() -> Instance {
     let event_name = win::wide(ACTIVATE_EVENT);
     let activate = unsafe { win::CreateEventW(std::ptr::null_mut(), 0, 0, event_name.as_ptr()) };
     if activate.is_null() {
+        let detail = unsafe { win::GetLastError() }.to_string();
         log_event(
             LogLevel::Warn,
             LogTopic::App,
             "activate_event_create_failed",
-            &[],
+            &[("os_error", detail.as_str())],
         );
     }
 
@@ -291,28 +288,34 @@ fn acquire_windows() -> Instance {
 
     let stop = unsafe { win::CreateEventW(std::ptr::null_mut(), 1, 0, std::ptr::null()) };
     if stop.is_null() {
+        let detail = unsafe { win::GetLastError() }.to_string();
         log_event(
             LogLevel::Warn,
             LogTopic::App,
             "stop_event_create_failed",
-            &[],
+            &[("os_error", detail.as_str())],
         );
     }
     let (tx, rx) = std::sync::mpsc::channel();
     let waiter = if activate.is_null() || stop.is_null() {
         // 事件没建齐就只能退回旧行为：收不到激活信号，但应用照常能用。
+        close_handle(activate);
         None
     } else {
-        let waiter = spawn_activation_waiter(win::SendHandle(activate), win::SendHandle(stop), tx);
-        if waiter.is_none() {
-            log_event(
-                LogLevel::Warn,
-                LogTopic::App,
-                "activate_waiter_spawn_failed",
-                &[],
-            );
+        match spawn_activation_waiter(win::SendHandle(activate), win::SendHandle(stop), tx) {
+            Some(waiter) => Some(waiter),
+            None => {
+                log_event(
+                    LogLevel::Warn,
+                    LogTopic::App,
+                    "activate_waiter_spawn_failed",
+                    &[],
+                );
+                // 线程没起来，事件就没人收：关掉它，让后来者退回按标题找窗口。
+                close_handle(activate);
+                None
+            }
         }
-        waiter
     };
 
     Instance::Primary {
@@ -320,7 +323,6 @@ fn acquire_windows() -> Instance {
             _backend: Backend::Windows {
                 _guard: WindowsGuard {
                     mutex: handle,
-                    activate,
                     stop,
                     waiter,
                 },
@@ -350,23 +352,41 @@ fn spawn_activation_waiter(
                         win::INFINITE,
                     )
                 };
-                // 0 = 激活事件；1 = 退出闸门；其它（含 WAIT_FAILED）一律收工，别空转。
-                if index != win::WAIT_OBJECT_0 || tx.send(()).is_err() {
-                    break;
+                if index == win::WAIT_OBJECT_0 {
+                    if tx.send(()).is_err() {
+                        break;
+                    }
+                    continue;
                 }
+                // 1 = 退出闸门，正常收工；其它（含 WAIT_FAILED）说明等待废了，留一条日志。
+                if index != win::WAIT_OBJECT_0 + 1 {
+                    let detail = index.to_string();
+                    log_event(
+                        LogLevel::Warn,
+                        LogTopic::App,
+                        "activate_waiter_failed",
+                        &[("wait_result", detail.as_str())],
+                    );
+                }
+                break;
             }
+            // 激活事件句柄只归这条线程：线程一退，命名事件就没了，后来者
+            // OpenEventW 会失败并退回按标题找窗口，不会把没人收的信号当成成功。
+            close_handle(activate.0);
         })
         .ok()
 }
 
-/// 通知已经在跑的首实例：先交接前台权限，再置位激活事件。
+/// 通知已经在跑的首实例：优先走命名事件（先交接前台权限，再置位）。
+///
+/// 事件打不开（对面是旧版首实例，或者等待线程没起来）或置位失败时，
+/// 退回按标题找窗口，行为不比以前差。
 #[cfg(target_os = "windows")]
 fn activate_primary() {
     let name = win::wide(ACTIVATE_EVENT);
     if signal_named_event(&name) {
         return;
     }
-    // 事件打不开（对面是旧版首实例）或置位失败：退回按标题找窗口，行为不比以前差。
     focus_existing_window();
 }
 
@@ -473,7 +493,7 @@ mod windows_tests {
 
         unsafe { win::SetEvent(stop) };
         assert!(waiter.join().is_ok(), "等待线程应随退出闸门收工");
-        close_handle(activate);
+        // 激活事件句柄由等待线程关闭，这里只关退出闸门。
         close_handle(stop);
     }
 }

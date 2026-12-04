@@ -17,8 +17,8 @@ mod loop_probe;
 mod media;
 // 播放控制快捷键（可重绑），见 shortcuts.rs。
 mod shortcuts;
-// 单实例防护：第二次启动只把已有窗口提到前台（窗口收进托盘时通知它重建），
-// 见 single_instance.rs。
+// 单实例防护：第二次启动不再单开窗口——已有窗口就提到前台，窗口收进托盘
+// （已销毁）就通知它重建，见 single_instance.rs。
 mod single_instance;
 // macOS 菜单栏与标准快捷键（⌘Q/⌘M/⌘W），见 menus.rs。
 #[cfg(target_os = "macos")]
@@ -321,9 +321,9 @@ fn main() {
     // 日志出口要赶在单实例判定之前开：叫不醒这类问题（#392）失败时只有这一条线索。
     sodam_core::log_outlet::init();
 
-    // 单实例：第二次启动不再开第二个窗口，只把已在跑的窗口提到前台；
-    // 窗口已经收进托盘（真的销毁了）时通知它重建。Secondary 时已经代为请求前台，
-    // 本进程直接退出（静默，符合 issue #14）。
+    // 单实例：第二次启动不再开第二个窗口——已有窗口就提前台，窗口收进托盘
+    // （真的销毁了）就通知它重建。Secondary 时已经代为请求前台，本进程直接退出
+    // （静默，符合 issue #14）。
     let instance = single_instance::acquire();
     let single_instance::Instance::Primary {
         _guard,
