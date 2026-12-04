@@ -1080,8 +1080,15 @@ impl WriterState {
         }
         let mut first_error = None;
         for name in names {
+            // 删谁的文件用谁的保留份数：后来者那份按默认上限轮转，借用首实例的
+            // 份数会漏掉多出来的备份。
+            let max_old_files = if name == self.file_name {
+                self.max_old_files
+            } else {
+                DEFAULT_MAX_OLD_FILES
+            };
             remove_log_file(&self.log_dir.join(name), &mut first_error);
-            for i in 1..=self.max_old_files {
+            for i in 1..=max_old_files {
                 remove_log_file(&self.log_dir.join(format!("{name}.{i}")), &mut first_error);
             }
         }
@@ -1186,7 +1193,7 @@ impl LogOutlet {
     /// 与 [`LogOutlet::new_named`] 相同，但日志文件推迟到第一次真正写入时才创建。
     ///
     /// 后来者每次点图标都会走一遍；叫醒顺利时它没有话要说，盘上就不该多一个空文件。
-    pub fn new_named_deferred(
+    fn new_named_deferred(
         log_dir: PathBuf,
         file_name: &'static str,
         max_file_size: u64,
@@ -1512,13 +1519,16 @@ pub fn init_secondary() -> &'static LogOutlet {
 fn init_with_file(dir: PathBuf, file_name: &'static str, create_file: bool) -> &'static LogOutlet {
     ensure_panic_hook_registered();
     GLOBAL_OUTLET.get_or_init(|| {
-        let outlet = LogOutlet::new_named_opening(
-            dir,
-            file_name,
-            DEFAULT_MAX_FILE_SIZE,
-            DEFAULT_MAX_OLD_FILES,
-            create_file,
-        );
+        let outlet = if create_file {
+            LogOutlet::new_named(dir, file_name, DEFAULT_MAX_FILE_SIZE, DEFAULT_MAX_OLD_FILES)
+        } else {
+            LogOutlet::new_named_deferred(
+                dir,
+                file_name,
+                DEFAULT_MAX_FILE_SIZE,
+                DEFAULT_MAX_OLD_FILES,
+            )
+        };
         outlet.apply_env_verbosity();
         outlet
     })
