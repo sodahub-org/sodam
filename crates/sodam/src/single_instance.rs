@@ -206,11 +206,20 @@ mod win {
         pub fn AllowSetForegroundWindow(pid: u32) -> i32;
     }
 
-    /// 内核对象句柄可以跨线程用；包一层只是为了让等待线程能捕获它（裸指针不是 `Send`）。
+    /// 内核对象句柄可以跨线程用；包一层只是为了让等待线程能按整个结构体捕获它。
+    ///
+    /// 直接用 `.0` 会被闭包按字段捕获成裸指针，裸指针不是 `Send`——所以取句柄走
+    /// [`SendHandle::raw`]，让闭包捕获整个结构体。
     pub struct SendHandle(pub Handle);
 
     // SAFETY: HANDLE 是进程级的，同一个内核对象允许在任意线程上等待和置位。
     unsafe impl Send for SendHandle {}
+
+    impl SendHandle {
+        pub fn raw(self) -> Handle {
+            self.0
+        }
+    }
 
     pub fn wide(text: &str) -> Vec<u16> {
         text.encode_utf16().chain(std::iter::once(0)).collect()
@@ -348,7 +357,7 @@ fn spawn_activation_waiter(
     std::thread::Builder::new()
         .name("sodam-single-instance".to_string())
         .spawn(move || {
-            let handles = [activate.0, stop.0];
+            let handles = [activate.raw(), stop.raw()];
             loop {
                 let index = unsafe {
                     win::WaitForMultipleObjects(
@@ -378,7 +387,7 @@ fn spawn_activation_waiter(
             }
             // 激活事件句柄只归这条线程：线程一退，命名事件就没了，后来者
             // OpenEventW 会失败并退回按标题找窗口，不会把没人收的信号当成成功。
-            close_handle(activate.0);
+            close_handle(handles[0]);
         })
         .ok()
 }
