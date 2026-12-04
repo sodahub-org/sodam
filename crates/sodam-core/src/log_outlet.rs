@@ -25,6 +25,9 @@ use std::time::{Duration, SystemTime};
 pub const DEFAULT_MAX_FILE_SIZE: u64 = 5 * 1024 * 1024; // 5 MB
 pub const DEFAULT_MAX_OLD_FILES: usize = 5;
 pub const LOG_FILE_NAME: &str = "sodam.log";
+/// 后来者（第二次启动的进程）自己的日志：它不碰首实例的 `sodam.log`，
+/// 免得两个进程同时写一个文件、还互相把对方正握着的文件改名轮转。
+pub const SECONDARY_LOG_FILE_NAME: &str = "sodam-secondary.log";
 pub const MEMORY_BUFFER_LIMIT: usize = 500;
 
 /// 话题级覆盖的「未设置」哨兵：`LogLevel` 从 1 开始，0 不会与任何级别冲突。
@@ -844,28 +847,28 @@ impl PendingRecord {
     }
 }
 
-fn rotate_files(log_dir: &Path, max_old_files: usize) -> std::io::Result<()> {
+fn rotate_files(log_dir: &Path, file_name: &str, max_old_files: usize) -> std::io::Result<()> {
     if max_old_files > 0 {
-        let oldest = log_dir.join(format!("{LOG_FILE_NAME}.{max_old_files}"));
+        let oldest = log_dir.join(format!("{file_name}.{max_old_files}"));
         if oldest.exists() {
             let _ = fs::remove_file(&oldest);
         }
         for i in (1..max_old_files).rev() {
-            let src = log_dir.join(format!("{LOG_FILE_NAME}.{i}"));
+            let src = log_dir.join(format!("{file_name}.{i}"));
             if src.exists() {
-                let dst = log_dir.join(format!("{LOG_FILE_NAME}.{}", i + 1));
+                let dst = log_dir.join(format!("{file_name}.{}", i + 1));
                 let _ = fs::remove_file(&dst);
                 fs::rename(&src, &dst)?;
             }
         }
-        let active = log_dir.join(LOG_FILE_NAME);
+        let active = log_dir.join(file_name);
         if active.exists() {
-            let dst = log_dir.join(format!("{LOG_FILE_NAME}.1"));
+            let dst = log_dir.join(format!("{file_name}.1"));
             let _ = fs::remove_file(&dst);
             fs::rename(&active, &dst)?;
         }
     } else {
-        let active = log_dir.join(LOG_FILE_NAME);
+        let active = log_dir.join(file_name);
         if active.exists() {
             let _ = fs::remove_file(&active);
         }
@@ -906,6 +909,8 @@ enum OutletState {
 /// 每行 `flush()` 且全程持锁的写法放在播放路径上，就是让渲染线程做同步文件 IO。
 struct WriterState {
     log_dir: PathBuf,
+    /// 本出口负责的文件名：首实例写 `sodam.log`，后来者写自己那份。
+    file_name: &'static str,
     max_file_size: u64,
     max_old_files: usize,
     pending: Option<PendingRecord>,
@@ -913,9 +918,15 @@ struct WriterState {
 }
 
 impl WriterState {
-    fn new(log_dir: PathBuf, max_file_size: u64, max_old_files: usize) -> Self {
+    fn new(
+        log_dir: PathBuf,
+        file_name: &'static str,
+        max_file_size: u64,
+        max_old_files: usize,
+    ) -> Self {
         let mut state = Self {
             log_dir,
+            file_name,
             max_file_size,
             max_old_files,
             pending: None,
@@ -928,10 +939,9 @@ impl WriterState {
             return state;
         }
 
-        // 打开时不轮转：同一个文件可能被另一个进程（第二次启动的后来者）握着，
-        // 一进来就改名会把对方的写入挪到旧文件上。写满了在第一次真正写入时轮转，
-        // 见 `write_physical_line`。
-        let active = state.log_dir.join(LOG_FILE_NAME);
+        // 打开时不轮转：同一个文件可能被另一个进程握着，一进来就改名会把对方的
+        // 写入挪到旧文件上。写满了在第一次真正写入时轮转，见 `write_physical_line`。
+        let active = state.log_dir.join(file_name);
         if let Ok(file) = OpenOptions::new().create(true).append(true).open(&active) {
             let size = fs::metadata(&active).map(|m| m.len()).unwrap_or(0);
             state.inner = OutletState::File {
@@ -981,7 +991,7 @@ impl WriterState {
     fn write_physical_line(&mut self, line: String) {
         // 内存降级自愈检测
         if let OutletState::Memory { buffer } = &mut self.inner {
-            let active = self.log_dir.join(LOG_FILE_NAME);
+            let active = self.log_dir.join(self.file_name);
             if fs::create_dir_all(&self.log_dir).is_ok() {
                 if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(&active) {
                     let mut current_size = fs::metadata(&active).map(|m| m.len()).unwrap_or(0);
@@ -1017,8 +1027,8 @@ impl WriterState {
                 buffer: VecDeque::with_capacity(MEMORY_BUFFER_LIMIT),
             };
 
-            if rotate_files(&self.log_dir, self.max_old_files).is_ok() {
-                let active = self.log_dir.join(LOG_FILE_NAME);
+            if rotate_files(&self.log_dir, self.file_name, self.max_old_files).is_ok() {
+                let active = self.log_dir.join(self.file_name);
                 if let Ok(file) = OpenOptions::new().create(true).append(true).open(&active) {
                     self.inner = OutletState::File {
                         file,
@@ -1055,12 +1065,12 @@ impl WriterState {
         self.inner = OutletState::Memory {
             buffer: VecDeque::with_capacity(MEMORY_BUFFER_LIMIT),
         };
-        let active = self.log_dir.join(LOG_FILE_NAME);
+        let active = self.log_dir.join(self.file_name);
         let mut first_error = None;
         remove_log_file(&active, &mut first_error);
         for i in 1..=self.max_old_files {
             remove_log_file(
-                &self.log_dir.join(format!("{LOG_FILE_NAME}.{i}")),
+                &self.log_dir.join(format!("{}.{i}", self.file_name)),
                 &mut first_error,
             );
         }
@@ -1127,6 +1137,7 @@ fn writer_loop(rx: Receiver<WriterMsg>, mut state: WriterState) {
 /// 所有写盘动作都落在专用线程；这里的公开方法只做脱敏、投递与（需要时）等待确认。
 pub struct LogOutlet {
     log_dir: PathBuf,
+    file_name: &'static str,
     level: AtomicU8,
     /// 设置页的「详细日志」开关：开 = 六个话题全部提到 DEBUG。
     ///
@@ -1147,18 +1158,29 @@ impl LogOutlet {
 
     /// 以指定单文件大小与保留份数创建日志出口。
     pub fn new_with_limits(log_dir: PathBuf, max_file_size: u64, max_old_files: usize) -> Self {
+        Self::new_named(log_dir, LOG_FILE_NAME, max_file_size, max_old_files)
+    }
+
+    /// 以指定文件名创建日志出口：后来者用自己那份，不碰首实例的文件。
+    pub fn new_named(
+        log_dir: PathBuf,
+        file_name: &'static str,
+        max_file_size: u64,
+        max_old_files: usize,
+    ) -> Self {
         let (tx, rx) = mpsc::channel();
         // 目录创建、文件打开和轮转都放进写盘线程：调用方（启动路径、渲染线程）
-        // 不该为慢盘买单，创建出口这一步必须是纯内存操作。
+        // 不该为慢盘买单，创建出口这一步不碰磁盘。
         let writer_dir = log_dir.clone();
         match std::thread::Builder::new()
             .name("sodam-log-writer".to_string())
             .spawn(move || {
-                let state = WriterState::new(writer_dir, max_file_size, max_old_files);
+                let state = WriterState::new(writer_dir, file_name, max_file_size, max_old_files);
                 writer_loop(rx, state);
             }) {
             Ok(handle) => Self {
                 log_dir,
+                file_name,
                 level: AtomicU8::new(LogLevel::Info as u8),
                 detailed: AtomicBool::new(false),
                 topic_levels: std::array::from_fn(|_| AtomicU8::new(NO_TOPIC_OVERRIDE)),
@@ -1167,6 +1189,7 @@ impl LogOutlet {
             },
             Err(_) => Self {
                 log_dir,
+                file_name,
                 level: AtomicU8::new(LogLevel::Info as u8),
                 detailed: AtomicBool::new(false),
                 topic_levels: std::array::from_fn(|_| AtomicU8::new(NO_TOPIC_OVERRIDE)),
@@ -1181,7 +1204,7 @@ impl LogOutlet {
     }
 
     pub fn log_file_path(&self) -> PathBuf {
-        self.log_dir.join(LOG_FILE_NAME)
+        self.log_dir.join(self.file_name)
     }
 
     fn send_line(&self, line: String) {
@@ -1436,9 +1459,19 @@ pub fn init() -> &'static LogOutlet {
 
 /// 使用指定日志目录初始化全局日志出口。
 pub fn init_with_dir(dir: PathBuf) -> &'static LogOutlet {
+    init_with_file(dir, LOG_FILE_NAME)
+}
+
+/// 后来者（第二次启动的进程）的日志出口：写自己那份，不碰首实例的 `sodam.log`。
+pub fn init_secondary() -> &'static LogOutlet {
+    init_with_file(log_dir(), SECONDARY_LOG_FILE_NAME)
+}
+
+fn init_with_file(dir: PathBuf, file_name: &'static str) -> &'static LogOutlet {
     ensure_panic_hook_registered();
     GLOBAL_OUTLET.get_or_init(|| {
-        let outlet = LogOutlet::new(dir);
+        let outlet =
+            LogOutlet::new_named(dir, file_name, DEFAULT_MAX_FILE_SIZE, DEFAULT_MAX_OLD_FILES);
         outlet.apply_env_verbosity();
         outlet
     })
@@ -1596,6 +1629,32 @@ mod tests {
         assert!(b2.exists(), "旧文件 2 必须存在");
         assert!(b3.exists(), "旧文件 3 必须存在");
         assert!(!b4.exists(), "旧文件数量不能超过保留份数 3");
+    }
+
+    /// 后来者的出口写自己那份：首实例的 sodam.log 一个字节都不动。
+    #[test]
+    fn secondary_outlet_writes_its_own_file() {
+        let temp = tempfile::tempdir().unwrap();
+        let log_dir = temp.path().join("logs");
+        fs::create_dir_all(&log_dir).unwrap();
+        fs::write(log_dir.join(LOG_FILE_NAME), "primary-line\n").unwrap();
+
+        let outlet = LogOutlet::new_named(
+            log_dir.clone(),
+            SECONDARY_LOG_FILE_NAME,
+            DEFAULT_MAX_FILE_SIZE,
+            DEFAULT_MAX_OLD_FILES,
+        );
+        outlet.write_line("secondary-line");
+        outlet.flush();
+
+        let primary = fs::read_to_string(log_dir.join(LOG_FILE_NAME)).unwrap();
+        assert_eq!(primary, "primary-line\n", "首实例的日志不能被后来者碰");
+        let secondary = fs::read_to_string(log_dir.join(SECONDARY_LOG_FILE_NAME)).unwrap();
+        assert!(
+            secondary.contains("secondary-line"),
+            "后来者的记录要落在自己那份里：{secondary}"
+        );
     }
 
     /// 打开一份已经写满的日志时不能立刻轮转：文件可能正被首实例握着，

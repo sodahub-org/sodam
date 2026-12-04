@@ -314,25 +314,25 @@ fn open_main_window(cx: &mut App, app: &Entity<app::Root>) -> anyhow::Result<()>
 }
 
 fn main() {
-    // 日志出口先开：建出口只是起写盘线程，不碰磁盘；后来者叫不醒首实例时，
-    // 这里留下的就是唯一的现场（#392）。
-    sodam_core::log_outlet::init();
-
     // 单实例：第二次启动不再开第二个窗口——已有窗口就提前台，窗口收进托盘
-    // （真的销毁了）就通知它重建。Secondary 时已经代为请求前台，本进程直接退出
-    // （静默，符合 issue #14）。
+    // （真的销毁了）就通知它重建。后来者叫醒首实例后直接退出（静默，符合 issue #14）。
     let instance = single_instance::acquire();
     let single_instance::Instance::Primary {
         _guard,
         activations,
     } = instance
     else {
-        // 后来者只留下单实例判定这一段，启动行是首实例的事。退出前刷一次，
-        // 最多等两秒：写盘线程卡在慢盘上时，静默退出也比留个僵尸启动器强。
+        // 后来者的日志单独一份：不碰首实例的 sodam.log，也不会把它的文件改名轮转。
+        // 建出口只起写盘线程、不等磁盘，所以叫醒这一步不会被日志拖住。
+        sodam_core::log_outlet::init_secondary();
+        // 叫醒首实例：事件打不开、置位失败这类线索会落在这份日志里。
+        single_instance::wake_primary();
+        // 退出前刷一次，最多等两秒：写盘线程卡在慢盘上时，静默退出也比留个僵尸启动器强。
         sodam_core::log_outlet::flush_global_timeout(std::time::Duration::from_secs(2));
         return;
     };
-    // 启动行等拿到首实例身份再记：后来者每点一次图标就往日志里加一行没意义。
+    // 首实例：日志出口只起写盘线程，不等磁盘；启动行等信息拿到身份之后再补记。
+    sodam_core::log_outlet::init();
     sodam_core::log_outlet::record_startup_global();
 
     gpui_platform::application()
