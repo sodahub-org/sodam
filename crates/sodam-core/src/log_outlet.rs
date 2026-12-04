@@ -30,6 +30,10 @@ pub const MEMORY_BUFFER_LIMIT: usize = 500;
 /// 话题级覆盖的「未设置」哨兵：`LogLevel` 从 1 开始，0 不会与任何级别冲突。
 const NO_TOPIC_OVERRIDE: u8 = 0;
 
+/// 等启动记录落盘的上限：写盘线程卡在慢盘上时，启动流程不能被它一起拖住
+/// （后来者要先叫醒首实例，见 issue #392）。
+const STARTUP_FLUSH_TIMEOUT: Duration = Duration::from_secs(1);
+
 /// 旧的环境变量开关，现在的语义是「把所属话题提到 DEBUG」（默认 INFO）。
 ///
 /// 粒度是话题而不是事件：`scene / theme / cover / frame` 都归 `app`，
@@ -924,12 +928,10 @@ impl WriterState {
             return state;
         }
 
+        // 打开时不轮转：同一个文件可能被另一个进程（第二次启动的后来者）握着，
+        // 一进来就改名会把对方的写入挪到旧文件上。写满了在第一次真正写入时轮转，
+        // 见 `write_physical_line`。
         let active = state.log_dir.join(LOG_FILE_NAME);
-        let existing_size = fs::metadata(&active).map(|m| m.len()).unwrap_or(0);
-        if existing_size >= max_file_size && rotate_files(&state.log_dir, max_old_files).is_err() {
-            return state;
-        }
-
         if let Ok(file) = OpenOptions::new().create(true).append(true).open(&active) {
             let size = fs::metadata(&active).map(|m| m.len()).unwrap_or(0);
             state.inner = OutletState::File {
@@ -1145,12 +1147,16 @@ impl LogOutlet {
 
     /// 以指定单文件大小与保留份数创建日志出口。
     pub fn new_with_limits(log_dir: PathBuf, max_file_size: u64, max_old_files: usize) -> Self {
-        let state = WriterState::new(log_dir.clone(), max_file_size, max_old_files);
         let (tx, rx) = mpsc::channel();
+        // 目录创建、文件打开和轮转都放进写盘线程：调用方（启动路径、渲染线程）
+        // 不该为慢盘买单，创建出口这一步必须是纯内存操作。
+        let writer_dir = log_dir.clone();
         match std::thread::Builder::new()
             .name("sodam-log-writer".to_string())
-            .spawn(move || writer_loop(rx, state))
-        {
+            .spawn(move || {
+                let state = WriterState::new(writer_dir, max_file_size, max_old_files);
+                writer_loop(rx, state);
+            }) {
             Ok(handle) => Self {
                 log_dir,
                 level: AtomicU8::new(LogLevel::Info as u8),
@@ -1359,13 +1365,16 @@ impl LogOutlet {
     }
 
     /// 记录应用启动第一行诊断记录。
+    ///
+    /// 刷盘最多等一秒（`STARTUP_FLUSH_TIMEOUT`）：写盘线程卡在慢盘上时，启动流程
+    /// （后来者要先叫醒首实例）不能被这条记录拖住；等不到就让它留在写队列里。
     pub fn record_startup(&self) {
         let record = LogRecord::new(LogLevel::Info, LogTopic::App, "startup")
             .field("version", env!("CARGO_PKG_VERSION"))
             .field("os", std::env::consts::OS)
             .field("arch", std::env::consts::ARCH);
         self.record(&record);
-        self.flush();
+        self.flush_timeout(STARTUP_FLUSH_TIMEOUT);
     }
 
     /// 清理所有日志文件（sodam.log 与所有轮转备份），供诊断清理功能使用。
@@ -1424,7 +1433,10 @@ fn ensure_panic_hook_registered() {
     });
 }
 
-/// 初始化全局默认日志出口并记录启动首行记录。
+/// 初始化全局默认日志出口。
+///
+/// 这一步只起写盘线程，不碰磁盘；启动首行记录由调用方在确定自己是首实例之后
+/// 用 [`record_startup_global`] 补记，免得第二个进程也往首实例的日志里写一行。
 pub fn init() -> &'static LogOutlet {
     init_with_dir(log_dir())
 }
@@ -1435,9 +1447,15 @@ pub fn init_with_dir(dir: PathBuf) -> &'static LogOutlet {
     GLOBAL_OUTLET.get_or_init(|| {
         let outlet = LogOutlet::new(dir);
         outlet.apply_env_verbosity();
-        outlet.record_startup();
         outlet
     })
+}
+
+/// 记录启动首行记录（全局出口已初始化时）。
+pub fn record_startup_global() {
+    if let Some(outlet) = global() {
+        outlet.record_startup();
+    }
 }
 
 /// 获取已初始化的全局日志出口引用。
@@ -1583,6 +1601,35 @@ mod tests {
         assert!(b2.exists(), "旧文件 2 必须存在");
         assert!(b3.exists(), "旧文件 3 必须存在");
         assert!(!b4.exists(), "旧文件数量不能超过保留份数 3");
+    }
+
+    /// 打开一份已经写满的日志时不能立刻轮转：文件可能正被首实例握着，
+    /// 一改名就会把它的写入挪到旧文件上。轮转要等第一次真正写入。
+    #[test]
+    fn opening_a_full_log_waits_for_the_first_write_to_rotate() {
+        let temp = tempfile::tempdir().unwrap();
+        let log_dir = temp.path().join("logs");
+        fs::create_dir_all(&log_dir).unwrap();
+        fs::write(log_dir.join(LOG_FILE_NAME), "x".repeat(64)).unwrap();
+
+        let outlet = LogOutlet::new_with_limits(log_dir.clone(), 40, 2);
+        // flush 只是个屏障：等写盘线程把状态建好，什么都不写。
+        outlet.flush();
+        assert!(
+            log_dir.join(LOG_FILE_NAME).exists(),
+            "打开后活跃文件还在原处"
+        );
+        assert!(
+            !log_dir.join(format!("{LOG_FILE_NAME}.1")).exists(),
+            "只是打开，不该把活跃文件改成旧文件"
+        );
+
+        outlet.write_line("after-open");
+        outlet.flush();
+        assert!(
+            log_dir.join(format!("{LOG_FILE_NAME}.1")).exists(),
+            "真正写入超限时才轮转"
+        );
     }
 
     #[test]

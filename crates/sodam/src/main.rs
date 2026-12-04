@@ -330,11 +330,13 @@ fn main() {
         activations,
     } = instance
     else {
-        // Secondary 的失败线索刚进写队列，退出前刷一次，别让它随进程一起丢。
+        // 后来者只留下单实例判定这一段，启动行是首实例的事。退出前刷一次，
         // 最多等两秒：写盘线程卡在慢盘上时，静默退出也比留个僵尸启动器强。
         sodam_core::log_outlet::flush_global_timeout(std::time::Duration::from_secs(2));
         return;
     };
+    // 启动行等拿到首实例身份再记：后来者每点一次图标就往日志里加一行没意义。
+    sodam_core::log_outlet::record_startup_global();
 
     gpui_platform::application()
         .with_assets(ui::icons::Assets)
