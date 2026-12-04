@@ -427,24 +427,41 @@ fn spawn_activation_waiter(
 #[cfg(target_os = "windows")]
 fn activate_primary() {
     let name = win::wide(ACTIVATE_EVENT);
-    let signalled = signal_named_event(&name, 1, std::time::Duration::ZERO);
+    let outcome = signal_named_event(&name, 1, std::time::Duration::ZERO);
     let raised = focus_existing_window();
-    if signalled || raised {
+    if outcome == WakeOutcome::Signalled || raised {
         return;
     }
-    if signal_named_event(&name, ACTIVATE_RETRIES, ACTIVATE_RETRY_DELAY) {
+    if outcome != WakeOutcome::Missing {
+        // 打不开或置位失败已经记过一条带错误码的日志，再等也不会变。
         return;
     }
-    warn_os_error("activate_event_missing", win::ERROR_FILE_NOT_FOUND);
+    // 两样都没有：只剩事件这一条路，给首实例一两个时间片的余量。
+    match signal_named_event(&name, ACTIVATE_RETRIES, ACTIVATE_RETRY_DELAY) {
+        WakeOutcome::Missing => warn_os_error("activate_event_missing", win::ERROR_FILE_NOT_FOUND),
+        WakeOutcome::Signalled | WakeOutcome::Failed => {}
+    }
 }
 
-/// 打开命名事件并置位；置位成功返回 `true`。
+/// 一次叫醒尝试的结果。
+#[cfg(target_os = "windows")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WakeOutcome {
+    /// 事件置位成功。
+    Signalled,
+    /// 事件不存在：可能还没建好，也可能是没有这个事件的老版本。
+    Missing,
+    /// 打不开或置位失败；已经记过一条带错误码的日志。
+    Failed,
+}
+
+/// 打开命名事件并置位。
 ///
 /// 只有「事件还没建出来」才按 `retries` / `delay` 重试，别的错误等下去也不会变，
 /// 记一条带错误码的日志就收工。打不开事件本身不算错误：对面可能是没有这个事件的
 /// 老版本，由调用方决定是先提窗口还是再等一会儿。
 #[cfg(target_os = "windows")]
-fn signal_named_event(name: &[u16], retries: u32, delay: std::time::Duration) -> bool {
+fn signal_named_event(name: &[u16], retries: u32, delay: std::time::Duration) -> WakeOutcome {
     for attempt in 0..retries {
         let event = unsafe { win::OpenEventW(win::EVENT_MODIFY_STATE, 0, name.as_ptr()) };
         if event.is_null() {
@@ -452,10 +469,10 @@ fn signal_named_event(name: &[u16], retries: u32, delay: std::time::Duration) ->
             // 只有「事件还没建出来」值得再等一会儿；权限之类的错误等多少次都一样。
             if error != win::ERROR_FILE_NOT_FOUND {
                 warn_os_error("activate_event_open_failed", error);
-                return false;
+                return WakeOutcome::Failed;
             }
             if attempt + 1 == retries {
-                return false;
+                return WakeOutcome::Missing;
             }
             std::thread::sleep(delay);
             continue;
@@ -473,12 +490,12 @@ fn signal_named_event(name: &[u16], retries: u32, delay: std::time::Duration) ->
             signalled
         };
         if signalled {
-            return true;
+            return WakeOutcome::Signalled;
         }
         warn_os_error("activate_event_set_failed", error);
-        return false;
+        return WakeOutcome::Failed;
     }
-    false
+    WakeOutcome::Missing
 }
 
 /// 锁机制不可用时的降级（Windows）：照常启动，只是不防多开。
@@ -493,10 +510,18 @@ fn degraded() -> Instance {
     }
 }
 
-/// 把已经在跑的那个窗口提到前台（Windows）；找到并提了窗口返回 `true`。
+/// 把已经在跑的那个窗口提到前台（Windows）；找到窗口返回 `true`。
+///
+/// 只保证「找到了」：前台锁挡着时 `SetForegroundWindow` 会失败。这个返回值只用来
+/// 判断还要不要等激活事件——有窗口可提就不必等。
 #[cfg(target_os = "windows")]
 fn focus_existing_window() -> bool {
-    let title = win::wide("SodaM");
+    focus_window_titled(&win::wide("SodaM"))
+}
+
+/// 按标题找窗口并提到前台；找到窗口返回 `true`。
+#[cfg(target_os = "windows")]
+fn focus_window_titled(title: &[u16]) -> bool {
     let hwnd = unsafe { win::FindWindowW(std::ptr::null(), title.as_ptr()) };
     if hwnd.is_null() {
         return false;
@@ -542,8 +567,9 @@ mod windows_tests {
         let waiter = spawn_activation_waiter(win::SendHandle(activate), win::SendHandle(stop), tx)
             .expect("等待线程应能启动");
 
-        assert!(
+        assert_eq!(
             signal_named_event(&name, 3, std::time::Duration::from_millis(5)),
+            WakeOutcome::Signalled,
             "置位应成功"
         );
         assert!(
@@ -555,6 +581,23 @@ mod windows_tests {
         assert!(waiter.join().is_ok(), "等待线程应随退出闸门收工");
         // 激活事件句柄由等待线程关闭，这里只关退出闸门。
         close_handle(stop);
+    }
+
+    /// 事件根本不存在时叫醒应当直接报 Missing：既不死等，也不 panic。
+    #[test]
+    fn missing_event_is_reported_as_missing() {
+        let name = unique_event_name();
+        assert_eq!(
+            signal_named_event(&name, 3, std::time::Duration::from_millis(5)),
+            WakeOutcome::Missing
+        );
+    }
+
+    /// 没有同名窗口时提窗口返回 false：这就是「窗口收进托盘、只能靠事件」那条路。
+    #[test]
+    fn focusing_a_missing_window_reports_false() {
+        let title = unique_event_name();
+        assert!(!focus_window_titled(&title));
     }
 }
 
