@@ -297,7 +297,8 @@ fn acquire_windows() -> Instance {
     }
     if unsafe { win::GetLastError() } == win::ERROR_ALREADY_EXISTS {
         close_handle(handle);
-        activate_primary();
+        // 叫醒首实例这一步留给调用方（见 `wake_primary`）：它要先把后来者自己的
+        // 日志出口开好，失败线索才落得下盘。
         return Instance::Secondary;
     }
 
@@ -400,6 +401,15 @@ fn spawn_activation_waiter(
         .ok()
 }
 
+/// 叫醒已经在跑的首实例；Unix 下 `acquire` 里 connect 就是通知，这里什么也不做。
+///
+/// Windows 下由调用方在拿到 [`Instance::Secondary`] 之后调用：先把后来者自己的
+/// 日志出口开好，失败线索才落得下盘。
+pub fn wake_primary() {
+    #[cfg(target_os = "windows")]
+    activate_primary();
+}
+
 /// 通知已经在跑的首实例：优先走命名事件（先交接前台权限，再置位）。
 ///
 /// 置位成功只说明信号写进了事件，不代表有人收：等待线程可能压根没起来
@@ -416,17 +426,18 @@ fn activate_primary() {
 /// 打开命名事件并置位；失败时自己留一条带 Win32 错误码的日志。
 ///
 /// 只有「事件还没建出来」才短暂重试几次（首实例刚抢到互斥体、事件还没建好），
-/// 别的错误等下去也不会变，立刻返回让调用方退回按标题找窗口。
+/// 别的错误等下去也不会变。成没成这里都不做分支：调用方不管结果都会再按标题
+/// 找一遍窗口，失败线索只落在日志里。
 #[cfg(target_os = "windows")]
-fn signal_named_event(name: &[u16]) -> bool {
+fn signal_named_event(name: &[u16]) {
     for attempt in 0..ACTIVATE_RETRIES {
         let event = unsafe { win::OpenEventW(win::EVENT_MODIFY_STATE, 0, name.as_ptr()) };
         if event.is_null() {
             let error = unsafe { win::GetLastError() };
             // 只有「事件还没建出来」值得再等一会儿；权限之类的错误等多少次都一样。
             if error != win::ERROR_FILE_NOT_FOUND {
-                warn_os_error("activate_event_missing", error);
-                return false;
+                warn_os_error("activate_event_open_failed", error);
+                return;
             }
             if attempt + 1 == ACTIVATE_RETRIES {
                 break;
@@ -447,14 +458,13 @@ fn signal_named_event(name: &[u16]) -> bool {
             signalled
         };
         if signalled {
-            return true;
+            return;
         }
         warn_os_error("activate_event_set_failed", error);
-        return false;
+        return;
     }
 
     warn_os_error("activate_event_missing", win::ERROR_FILE_NOT_FOUND);
-    false
 }
 
 /// 锁机制不可用时的降级（Windows）：照常启动，只是不防多开。
@@ -504,16 +514,6 @@ mod windows_tests {
         ))
     }
 
-    /// 事件不存在时必须说「没成」：否则后来者不会退回按标题找窗口，点图标就没反应。
-    #[test]
-    fn missing_event_reports_failure() {
-        let name = unique_event_name();
-        assert!(
-            !signal_named_event(&name),
-            "打不开事件就得返回 false，不能假装送出去了"
-        );
-    }
-
     /// 后来者置位事件后，首实例的 `activations` 应当收到一次信号。
     #[test]
     fn second_instance_wakes_the_first_through_the_event() {
@@ -527,7 +527,7 @@ mod windows_tests {
         let waiter = spawn_activation_waiter(win::SendHandle(activate), win::SendHandle(stop), tx)
             .expect("等待线程应能启动");
 
-        assert!(signal_named_event(&name), "后来者应能打开并置位事件");
+        signal_named_event(&name);
         assert!(
             rx.recv_timeout(std::time::Duration::from_secs(2)).is_ok(),
             "首实例应收到一次激活信号"
