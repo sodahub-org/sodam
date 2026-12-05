@@ -202,7 +202,7 @@ impl SceneItem {
         }
     }
 
-    /// 是不是本地拼的那两格：判据与 [`LOCAL_SEED_ID`] 只有这一处。
+    /// 是不是本地拼的那两格（熟悉 / 新鲜）：`scene_mode_id` 是负数就是，服务端不给负数。
     pub fn is_local_seed(&self) -> bool {
         self.scene_mode_id == LOCAL_SEED_ID
     }

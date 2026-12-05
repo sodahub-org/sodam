@@ -757,7 +757,7 @@ pub struct Root {
     /// 退出登录的落盘还在队列里排着：这段时间里再点登出直接忽略，
     /// 免得连点起两次保存、把状态清理跑两遍（#197）。
     pub(crate) logout_in_flight: bool,
-    /// 登出时清模式快照的活还有几件在跑：退出闸门也等这一格，别把旧身份的缓存留在盘上。
+    /// 登出这一路还有几件没走完（落盘后的界面清理、删旧身份快照）：退出闸门等它归零。
     pub(crate) scene_cleanup_pending: Arc<AtomicUsize>,
     /// 预取管线的挂起状态（规则见 `sodam_core::prefetch`）。
     ///

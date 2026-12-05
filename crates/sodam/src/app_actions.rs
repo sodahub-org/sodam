@@ -47,8 +47,27 @@ use super::{
     QUEUE_STOPPED_TEXT, REMOTE_TEXT, RETRY_TEXT, ROW_BATCH, SAVE_TEXT, SIGNER_MEASURE_TIMEOUT_TEXT,
     STARTUP_SAVE_TEXT,
 };
+
 use sodam_core::queue::{PlayMode, Queue};
 use sodam_core::scene_cache::SceneModesLoad;
+
+/// 登出这一路还没走完的件数挂在 `Root::scene_cleanup_pending` 上：退出闸门等它归零。
+///
+/// 用 Drop 而不是在任务末尾减：任务被取消时也得减，否则退出会白等到超时。
+struct SceneCleanupGuard(std::sync::Arc<std::sync::atomic::AtomicUsize>);
+
+impl SceneCleanupGuard {
+    fn begin(pending: &std::sync::Arc<std::sync::atomic::AtomicUsize>) -> Self {
+        pending.fetch_add(1, Ordering::AcqRel);
+        Self(pending.clone())
+    }
+}
+
+impl Drop for SceneCleanupGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
 
 /// 单首 / 批量两条路各自的日志级别。
 ///
@@ -3977,6 +3996,9 @@ impl Root {
             .settings_writer
             .sign_out(logout_snapshot, expected_cookie);
         self.logout_in_flight = true;
+        // 点下去就记进退出闸门的账：落盘、清界面、删旧身份快照都算这一件。
+        // 只在落盘回调里记的话，「点完登出立刻退」会从缝里漏掉（#394 审计）。
+        let quit_guard = SceneCleanupGuard::begin(&self.scene_cleanup_pending);
         // 慢盘时保存要等一会儿，先给一句反馈，别让点击看起来没反应。
         self.set_status_text(self.tr("正在退出登录…"));
         cx.notify();
@@ -4047,6 +4069,8 @@ impl Root {
                 }
                 cx.notify();
             });
+            // 界面清理已经交接完（清快照自己有下一件挂在账上），这一件划掉。
+            drop(quit_guard);
         })
         .detach();
     }
@@ -4099,16 +4123,6 @@ impl Root {
     /// 快照清理排后台、detach 掉：不占渲染线程，也不会被谁顺手丢掉而悄悄不删。
     /// 退出闸门（`request_quit`）数着还没跑完的清理任务，退出前等它。
     fn clear_identity_state(&mut self, departing_login: &str, cx: &mut Context<Self>) {
-        // 清快照的活跑完（或被丢掉）就把计数减回去：退出闸门靠它判断还要不要等。
-        // 用 Drop 而不是在任务末尾减：任务被取消时也得减，否则退出会白等到超时。
-        struct SceneCleanupGuard(std::sync::Arc<std::sync::atomic::AtomicUsize>);
-
-        impl Drop for SceneCleanupGuard {
-            fn drop(&mut self) {
-                self.0.fetch_sub(1, Ordering::AcqRel);
-            }
-        }
-
         // 播放侧的动作和重新登录共用一个入口：连快照里的曲目身份一起清，
         // 在途装载（点播 / 换队）也一并按序号作废。
         self.reset_playback_for_new_identity();
@@ -4122,9 +4136,7 @@ impl Root {
         // 听歌模式快照是身份私有数据：排后台删，不占渲染线程。
         // 只删离开的那一份（同一个缓存根下可能刚有别的账号写了自己的快照）；
         // 退出闸门数着还没跑完的个数，退出前一定等它。
-        let pending = self.scene_cleanup_pending.clone();
-        pending.fetch_add(1, Ordering::AcqRel);
-        let guard = SceneCleanupGuard(pending);
+        let guard = SceneCleanupGuard::begin(&self.scene_cleanup_pending);
         let departing_login = departing_login.to_owned();
         cx.background_spawn(async move {
             let _guard = guard;
@@ -8512,7 +8524,7 @@ mod scene_modes_gate_tests {
             .expect("clear_identity_state 应当存在");
         let clear = &clear[..clear.find("\n    fn ").unwrap_or(clear.len())];
         assert!(
-            clear.contains("departing_login"),
+            clear.contains("remove_scene_modes_for(&departing_login)"),
             "清快照要用离开的那个身份算键，只清自己那一份"
         );
         assert!(

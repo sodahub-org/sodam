@@ -147,7 +147,7 @@ pub fn remove_all_scene_modes() -> crate::cache::ClearReport {
     report
 }
 
-/// 删掉某个登录身份的快照，返回这一份的账。
+/// 删掉某个登录身份的快照。
 ///
 /// 登出只清离开的那一份：同一个缓存根下可能刚有别的账号写了自己的快照，
 /// 按整目录清会把人家的一起带走（#394 审计）。登出流程手里有旧 Cookie，
@@ -155,31 +155,30 @@ pub fn remove_all_scene_modes() -> crate::cache::ClearReport {
 ///
 /// 走和写盘同一把写锁：排队的旧写盘要么在锁外被代数挡掉，要么在锁内写完、
 /// 被这一轮一起删掉。锁是进程内的，多实例共用缓存根时不互斥。
-pub fn remove_scene_modes_for(login_key: &str) -> Option<crate::cache::ClearReport> {
+pub fn remove_scene_modes_for(login_key: &str) {
     // 先换代再进锁：排队中的写盘不能把删掉的文件写回来。
     SNAPSHOT_GENERATION.fetch_add(1, Ordering::AcqRel);
     let _guard = lock_writes();
-    let path = scene_modes_path_in(&crate::cache::root_dir(), login_key)?;
-    let mut report = crate::cache::ClearReport::default();
+    let Some(path) = scene_modes_path_in(&crate::cache::root_dir(), login_key) else {
+        return;
+    };
     match std::fs::remove_file(&path) {
-        Ok(()) => report.removed = 1,
-        // 本来就没有：登出也是正常状态，不算没清掉。
+        Ok(()) => {}
+        // 本来就没有：登出也是正常状态。
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
         Err(error) => {
             let error = error.to_string();
             crate::cache::log_rejected(
-                "scenes_modes_cache_rejected",
-                "logout_cleanup",
+                "scenes_modes_cleanup_remove_failed",
+                "logout",
                 Some(error.as_str()),
             );
-            report.refused = 1;
         }
     }
     // 清完是空目录就收掉；删不掉不算问题，下次写入会直接用。
     if let Some(dir) = path.parent() {
         let _ = std::fs::remove_dir(dir);
     }
-    Some(report)
 }
 
 fn scene_modes_path_in(root: &Path, login_key: &str) -> Option<PathBuf> {
@@ -269,13 +268,7 @@ mod tests {
 
     fn scenes() -> Vec<SceneItem> {
         vec![
-            SceneItem {
-                text: "熟悉模式".into(),
-                entry_type: "scene_mode".into(),
-                scene_mode_id: -1,
-                sub_queue_type: "familiar".into(),
-                cover: String::new(),
-            },
+            SceneItem::local_seed("熟悉模式", "familiar"),
             SceneItem {
                 text: "专注".into(),
                 entry_type: "scene_mode".into(),
@@ -382,6 +375,36 @@ mod tests {
             SceneModesLoad::Missing
         );
         assert!(path.exists(), "别的版本写的快照不能删");
+    }
+
+    /// 登出只删离开身份那一份：同一个缓存根下别的账号的快照要留着（#394 审计）。
+    #[test]
+    fn removing_one_login_keeps_the_other() {
+        let _lock = crate::env_test_lock();
+        let dir = tempfile::tempdir().unwrap();
+        let _guard = crate::EnvGuard::set(crate::cache::CACHE_DIR_ENV_KEY, dir.path().as_os_str());
+
+        save_scene_modes(LOGIN, &scenes(), generation()).unwrap();
+        save_scene_modes(OTHER_LOGIN, &scenes(), generation()).unwrap();
+
+        remove_scene_modes_for(LOGIN);
+        assert_eq!(load_scene_modes(LOGIN), SceneModesLoad::Missing);
+        assert!(
+            matches!(load_scene_modes(OTHER_LOGIN), SceneModesLoad::Fresh(..)),
+            "别的账号的快照不该被一起清掉"
+        );
+        assert!(
+            dir.path().join(SCENE_MODES_DIR).exists(),
+            "还有别人的快照在，目录不能收"
+        );
+
+        // 最后一份删掉后，空目录一起收掉。
+        remove_scene_modes_for(OTHER_LOGIN);
+        assert_eq!(load_scene_modes(OTHER_LOGIN), SceneModesLoad::Missing);
+        assert!(
+            !dir.path().join(SCENE_MODES_DIR).exists(),
+            "一份不剩就该收掉空目录"
+        );
     }
 
     #[test]
