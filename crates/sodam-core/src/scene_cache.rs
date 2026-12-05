@@ -67,8 +67,8 @@ struct SnapshotFile {
     scenes: Vec<SceneItem>,
 }
 
-/// 只用来先看一眼版本号：新版本改了 `scenes` 的形状时，全量解析会失败，
-/// 但版本号本身总是这个结构里的第一个字段（serde 默认忽略多余字段）。
+/// 只用来先看一眼版本号：这里只解析 `version`，其余字段这一趟不碰
+/// （serde 默认忽略不认识的字段），所以新版本改了 `scenes` 的形状也不会被判成坏文件。
 #[derive(serde::Deserialize)]
 struct SnapshotVersion {
     version: u32,
@@ -156,18 +156,22 @@ fn scene_modes_path_in(root: &Path, login_key: &str) -> Option<PathBuf> {
 }
 
 fn read_snapshot(path: &Path) -> Option<(Vec<SceneItem>, SystemTime)> {
+    // 读和「判坏就删」一起锁住：和进程内的写者排同一把锁，判完删掉的
+    // 一定是刚才读到的那一份，不会被别人刚换上的新文件顶包。
+    let lock = crate::cache::download_lock(path);
+    let _guard = lock.lock().unwrap_or_else(|err| err.into_inner());
     // 没成功写过是首次启动的正常状态，不记日志。
     let meta = std::fs::metadata(path).ok()?;
     if meta.len() == 0 || meta.len() > MAX_SNAPSHOT_BYTES {
         let reason = if meta.len() == 0 { "empty" } else { "oversize" };
-        reject(path, reason, None, &meta);
+        reject(path, reason, None);
         return None;
     }
     let modified = match meta.modified() {
         Ok(modified) => modified,
         Err(err) => {
             let error = err.to_string();
-            reject(path, "no_mtime", Some(error.as_str()), &meta);
+            reject(path, "no_mtime", Some(error.as_str()));
             return None;
         }
     };
@@ -175,7 +179,7 @@ fn read_snapshot(path: &Path) -> Option<(Vec<SceneItem>, SystemTime)> {
         Ok(bytes) => bytes,
         Err(err) => {
             let error = err.to_string();
-            reject(path, "read_error", Some(error.as_str()), &meta);
+            reject(path, "read_error", Some(error.as_str()));
             return None;
         }
     };
@@ -183,13 +187,13 @@ fn read_snapshot(path: &Path) -> Option<(Vec<SceneItem>, SystemTime)> {
         Ok(version) => version,
         Err(err) => {
             let error = err.to_string();
-            reject(path, "parse_error", Some(error.as_str()), &meta);
+            reject(path, "parse_error", Some(error.as_str()));
             return None;
         }
     };
     if version.version != SNAPSHOT_VERSION {
-        // 不删：可能是更新版本的程序写的，人家还要用。这次当没命中就行。
-        // 必须只解析版本号：新版本一改字段形状，全量解析就先失败了，会误当坏文件删掉。
+        // 当没命中，但不在失败路径上删掉别人的缓存：这份可能是更新版本写的，
+        // 而我们随后若刷新成功会整份覆盖它——那是正常换新，不是「判它坏」。
         crate::cache::log_rejected("scenes_modes_cache_rejected", "version", None);
         return None;
     }
@@ -197,7 +201,7 @@ fn read_snapshot(path: &Path) -> Option<(Vec<SceneItem>, SystemTime)> {
         Ok(parsed) => parsed,
         Err(err) => {
             let error = err.to_string();
-            reject(path, "parse_error", Some(error.as_str()), &meta);
+            reject(path, "parse_error", Some(error.as_str()));
             return None;
         }
     };
@@ -207,7 +211,7 @@ fn read_snapshot(path: &Path) -> Option<(Vec<SceneItem>, SystemTime)> {
             .iter()
             .any(|scene| scene.text.trim().is_empty() || scene.sub_queue_type.trim().is_empty())
     {
-        reject(path, "content", None, &meta);
+        reject(path, "content", None);
         return None;
     }
     Some((parsed.scenes, modified))
@@ -215,18 +219,10 @@ fn read_snapshot(path: &Path) -> Option<(Vec<SceneItem>, SystemTime)> {
 
 /// 不合格的文件读一次就删：留着只会每次进页都读满再拒，白等一轮 IO。
 ///
-/// 删之前和写者排同一把锁（`write_cache_file_atomic` 用的就是它），锁内再确认
-/// 还是刚才读到的那一份：期间被换掉的新文件不能算在它头上。
-fn reject(path: &Path, reason: &str, error: Option<&str>, seen: &std::fs::Metadata) {
+/// 调用方持有这条路径的锁，删的就是它刚才读到的那一份。
+fn reject(path: &Path, reason: &str, error: Option<&str>) {
     crate::cache::log_rejected("scenes_modes_cache_rejected", reason, error);
-    let lock = crate::cache::download_lock(path);
-    let _guard = lock.lock().unwrap_or_else(|err| err.into_inner());
-    let same = std::fs::metadata(path)
-        .map(|now| now.len() == seen.len() && now.modified().ok() == seen.modified().ok())
-        .unwrap_or(false);
-    if same {
-        let _ = std::fs::remove_file(path);
-    }
+    let _ = std::fs::remove_file(path);
 }
 
 #[cfg(test)]
@@ -344,9 +340,8 @@ mod tests {
         assert!(!path.exists(), "超上限的文件不该反复读进内存");
 
         // 新版本写的文件：当没命中，但不删——人家还要用。
-        save_scene_modes_in(dir.path(), LOGIN, &scenes()).unwrap();
-        let text = std::fs::read_to_string(&path).unwrap();
-        std::fs::write(&path, text.replace("\"version\":1", "\"version\":2")).unwrap();
+        // 故意把 scenes 换成另一种形状：全量解析必然失败，只有先探版本才不会被当坏文件删。
+        std::fs::write(&path, b"{\"version\":2,\"scenes\":{\"list\":[]}}").unwrap();
         assert_eq!(
             load_scene_modes_in(dir.path(), LOGIN),
             SceneModesLoad::Missing

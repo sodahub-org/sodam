@@ -187,12 +187,24 @@ pub struct SceneItem {
     pub cover: String,
 }
 
+/// 本地拼的模式（熟悉 / 新鲜）用的 id：服务端不会给负数。
+pub const LOCAL_SEED_ID: i64 = -1;
+
 impl SceneItem {
-    /// 本地拼的那两格（熟悉 / 新鲜）：没有服务端 id，播放走偏好模式。
-    ///
-    /// 判据只有这一处：`scene_mode_id` 的负数约定变了，调用方跟着变。
+    /// 造一条本地模式：没有服务端 id，播放走偏好模式。
+    pub fn local_seed(text: impl Into<String>, sub_queue_type: impl Into<String>) -> Self {
+        Self {
+            text: text.into(),
+            entry_type: "scene_mode".to_string(),
+            scene_mode_id: LOCAL_SEED_ID,
+            sub_queue_type: sub_queue_type.into(),
+            cover: String::new(),
+        }
+    }
+
+    /// 是不是本地拼的那两格：判据与 [`LOCAL_SEED_ID`] 只有这一处。
     pub fn is_local_seed(&self) -> bool {
-        self.scene_mode_id < 0
+        self.scene_mode_id == LOCAL_SEED_ID
     }
 }
 

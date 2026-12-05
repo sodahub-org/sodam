@@ -260,20 +260,8 @@ pub fn recommended_scene_start(
 /// 接口回来了再整份换掉（#394）。以后要加别的本地模式，也只改这一处。
 pub fn scene_modes_seed() -> Vec<SceneItem> {
     vec![
-        SceneItem {
-            text: "熟悉模式".to_string(),
-            entry_type: "scene_mode".to_string(),
-            scene_mode_id: -1,
-            sub_queue_type: "familiar".to_string(),
-            cover: String::new(),
-        },
-        SceneItem {
-            text: "新鲜模式".to_string(),
-            entry_type: "scene_mode".to_string(),
-            scene_mode_id: -1,
-            sub_queue_type: "fresh".to_string(),
-            cover: String::new(),
-        },
+        SceneItem::local_seed("熟悉模式", "familiar"),
+        SceneItem::local_seed("新鲜模式", "fresh"),
     ]
 }
 

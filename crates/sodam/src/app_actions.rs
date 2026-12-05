@@ -4030,11 +4030,11 @@ impl Root {
                         false
                     }
                 };
-                if done {
+                let scene_cleanup = if done {
                     // 登出已落盘：播放、上报账本、队列和账号态都由
                     // clear_identity_state 一次清干净，旧账号的曲目和历史
                     // 不跟着下一个登录的人走。
-                    root.clear_identity_state(cx);
+                    let cleanup = root.clear_identity_state(cx);
                     // 备份不用在这里再写一次：保存本身在写锁内已经刷新过（#185）。
                     if sodam_core::config::env_cookie_present() {
                         root.set_status_text(root.tr(
@@ -4043,9 +4043,17 @@ impl Root {
                     } else {
                         root.set_status_text(root.tr("已退出登录"));
                     }
-                }
+                    Some(cleanup)
+                } else {
+                    None
+                };
                 cx.notify();
+                scene_cleanup
             });
+            // 等快照清理落地再算这次登出结束：用户点完就关窗口也不会留残留。
+            if let Ok(Some(cleanup)) = scene_cleanup {
+                cleanup.await;
+            }
         })
         .detach();
     }
@@ -4093,7 +4101,11 @@ impl Root {
     /// 旧身份的界面状态清理：播放停住、队列与账号/收藏清空、回到设置页。
     ///
     /// 退出登录与「外部把 Cookie 清空了」（热重载）共用这一份，不做保存。
-    fn clear_identity_state(&mut self, cx: &mut Context<Self>) {
+    /// 返回听歌模式快照的清理任务：磁盘活排后台，等不等由调用方决定。
+    fn clear_identity_state(
+        &mut self,
+        cx: &mut Context<Self>,
+    ) -> gpui::Task<sodam_core::cache::ClearReport> {
         // 播放侧的动作和重新登录共用一个入口：连快照里的曲目身份一起清，
         // 在途装载（点播 / 换队）也一并按序号作废。
         self.reset_playback_for_new_identity();
@@ -4104,8 +4116,10 @@ impl Root {
         self.played_history.clear();
         self.sync_queue_cache();
 
-        // 就地删，别排后台任务：赶不上用户立刻关窗口，也可能晚到删掉刚登录的新账号。
-        sodam_core::scene_cache::remove_all_scene_modes();
+        // 听歌模式快照是身份私有数据：排后台删，不占渲染线程。
+        // 登出那条路会等它跑完，所以既不会赶不上关窗口，也不会晚到删掉刚登录的新账号。
+        let scene_cleanup =
+            cx.background_spawn(async { sodam_core::scene_cache::remove_all_scene_modes() });
         self.account = None;
         if self.nav == Nav::Settings {
             self.refresh_upgrade_estimate(cx);
@@ -4126,6 +4140,7 @@ impl Root {
         // 听歌模式是按账号给的内容：换号不清，新账号会先看到上一个账号的常用模式。
         self.reset_scene_state();
         self.set_nav(Nav::Settings, cx);
+        scene_cleanup
     }
 
     /// 详情列表内的加载更多分发。
@@ -6166,7 +6181,7 @@ impl Root {
         // Cookie 变了就是换了身份：旧身份的结论全部作废，账号与「我喜欢的」按新身份刷新。
         if cookie_changed {
             if incoming.cookie.trim().is_empty() {
-                self.clear_identity_state(cx);
+                self.clear_identity_state(cx).detach();
             } else {
                 // 换号但保留当前播放：队列不清，可在飞的歌单 / 电台装载必须作废。
                 // 不推这一格的话，旧账号的装载回来照样认领得到，把旧队列顶掉。
