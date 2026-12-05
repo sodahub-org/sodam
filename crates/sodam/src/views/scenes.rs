@@ -60,7 +60,7 @@ pub(crate) fn scenes_view(root: &Root, cx: &mut Context<Root>) -> AnyElement {
             let row = index - 1;
             if scenes.is_empty() {
                 // 失败给「不可用 + 重试」，其余（含刚进页）就说实话：这会儿确实没内容。
-                // 拿转圈顶替失败会让页面永远像在加载，用户没有可点的恢复动作（#213）。
+                // 拿转圈顶替失败会让页面永远像在加载，用户没有可点的恢复动作。
                 let state = if modes_state == SceneModesState::Failed {
                     div()
                         .flex()

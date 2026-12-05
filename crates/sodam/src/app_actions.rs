@@ -154,10 +154,10 @@ fn keep_modes_on_failure(origin: SceneModesOrigin) -> bool {
     origin == SceneModesOrigin::Snapshot
 }
 
-/// 清单里有没有服务端给的模式：本地「熟悉 / 新鲜」用 `-1` 占位，只有它们的
-/// 清单不值得落快照——存下来下次冷启动会把它当结果，6 小时都不出网。
+/// 清单里有没有服务端给的模式：只有本地「熟悉 / 新鲜」的清单不值得落快照，
+/// 存下来下次冷启动会把它当结果，6 小时都不出网。
 fn has_server_modes(modes: &[SceneItem]) -> bool {
-    modes.iter().any(|scene| scene.scene_mode_id != -1)
+    modes.iter().any(|scene| !scene.is_local_seed())
 }
 
 /// 后台装载回来的这份结果，还归不归用户此刻在用的东西。
@@ -4104,10 +4104,7 @@ impl Root {
         self.played_history.clear();
         self.sync_queue_cache();
 
-        // 听歌模式快照是身份私有数据，退出就要当场清掉：这里只删一个目录里的
-        // 几个小文件，比排后台任务更稳——后台任务可能赶不上用户立刻关窗口，
-        // 也可能晚到把刚登录的新账号快照一起删了。Cookie 已经摘了、算不出键，
-        // 所以整目录清，代价是别的账号下次多等一条请求。
+        // 就地删，别排后台任务：赶不上用户立刻关窗口，也可能晚到删掉刚登录的新账号。
         sodam_core::scene_cache::remove_all_scene_modes();
         self.account = None;
         if self.nav == Nav::Settings {

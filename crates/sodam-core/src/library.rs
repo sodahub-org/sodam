@@ -207,11 +207,11 @@ fn recommended_page(
         );
     }
     if let Some(scene) = &source.scene {
-        if scene.scene_mode_id >= 0 {
-            body["feed_preference"] = serde_json::json!({ "scene_mode_id": scene.scene_mode_id });
-        } else {
+        if scene.is_local_seed() {
             body["feed_preference"] =
                 serde_json::json!({ "preference_mode": scene.sub_queue_type });
+        } else {
+            body["feed_preference"] = serde_json::json!({ "scene_mode_id": scene.scene_mode_id });
         }
     }
     let value = session

@@ -31,7 +31,7 @@ const SCENE_MODES_DIR: &str = "scenes";
 const SNAPSHOT_VERSION: u32 = 1;
 /// 文件名里的分域盐：与不可播探测等其它身份指纹互不串。
 const FINGERPRINT_DOMAIN: &str = "sodam-scene-modes-v1";
-/// 落盘与整目录清理互斥：两边都是后台任务，谁也不等谁。
+/// 落盘与整目录清理互斥：清理会走到同步的登出代码里，不能和写盘交叉。
 static SNAPSHOT_WRITE_LOCK: Mutex<()> = Mutex::new(());
 /// 清理代数：登出/清缓存每清一次加一，早先排队的写盘看到变化就不再落盘。
 ///
@@ -50,7 +50,7 @@ fn lock_writes() -> std::sync::MutexGuard<'static, ()> {
         .unwrap_or_else(|err| err.into_inner())
 }
 
-/// 读盘的三种结论：命中且新、命中但旧、没命中（#394）。
+/// 读盘的三种结论：命中且新、命中但旧、没命中。
 #[derive(Debug, PartialEq)]
 pub enum SceneModesLoad {
     /// 盘上命中且没满 [`SCENE_MODES_TTL`]：直接显示，这一轮不必出网。
@@ -65,6 +65,13 @@ pub enum SceneModesLoad {
 struct SnapshotFile {
     version: u32,
     scenes: Vec<SceneItem>,
+}
+
+/// 只用来先看一眼版本号：新版本改了 `scenes` 的形状时，全量解析会失败，
+/// 但版本号本身总是这个结构里的第一个字段（serde 默认忽略多余字段）。
+#[derive(serde::Deserialize)]
+struct SnapshotVersion {
+    version: u32,
 }
 
 /// 读快照：登录身份空着（未登录）就当没命中，绝不猜。
@@ -153,14 +160,14 @@ fn read_snapshot(path: &Path) -> Option<(Vec<SceneItem>, SystemTime)> {
     let meta = std::fs::metadata(path).ok()?;
     if meta.len() == 0 || meta.len() > MAX_SNAPSHOT_BYTES {
         let reason = if meta.len() == 0 { "empty" } else { "oversize" };
-        reject(path, reason, None, Some(&meta));
+        reject(path, reason, None, &meta);
         return None;
     }
     let modified = match meta.modified() {
         Ok(modified) => modified,
         Err(err) => {
             let error = err.to_string();
-            reject(path, "no_mtime", Some(error.as_str()), Some(&meta));
+            reject(path, "no_mtime", Some(error.as_str()), &meta);
             return None;
         }
     };
@@ -168,30 +175,39 @@ fn read_snapshot(path: &Path) -> Option<(Vec<SceneItem>, SystemTime)> {
         Ok(bytes) => bytes,
         Err(err) => {
             let error = err.to_string();
-            reject(path, "read_error", Some(error.as_str()), Some(&meta));
+            reject(path, "read_error", Some(error.as_str()), &meta);
             return None;
         }
     };
+    let version: SnapshotVersion = match serde_json::from_slice(&bytes) {
+        Ok(version) => version,
+        Err(err) => {
+            let error = err.to_string();
+            reject(path, "parse_error", Some(error.as_str()), &meta);
+            return None;
+        }
+    };
+    if version.version != SNAPSHOT_VERSION {
+        // 不删：可能是更新版本的程序写的，人家还要用。这次当没命中就行。
+        // 必须只解析版本号：新版本一改字段形状，全量解析就先失败了，会误当坏文件删掉。
+        crate::cache::log_rejected("scenes_modes_cache_rejected", "version", None);
+        return None;
+    }
     let parsed: SnapshotFile = match serde_json::from_slice(&bytes) {
         Ok(parsed) => parsed,
         Err(err) => {
             let error = err.to_string();
-            reject(path, "parse_error", Some(error.as_str()), Some(&meta));
+            reject(path, "parse_error", Some(error.as_str()), &meta);
             return None;
         }
     };
-    if parsed.version != SNAPSHOT_VERSION {
-        // 不删：可能是更新版本的程序写的，人家还要用。这次当没命中就行。
-        crate::cache::log_rejected("scenes_modes_cache_rejected", "version", None);
-        return None;
-    }
     if parsed.scenes.is_empty()
         || parsed
             .scenes
             .iter()
             .any(|scene| scene.text.trim().is_empty() || scene.sub_queue_type.trim().is_empty())
     {
-        reject(path, "content", None, Some(&meta));
+        reject(path, "content", None, &meta);
         return None;
     }
     Some((parsed.scenes, modified))
@@ -199,18 +215,18 @@ fn read_snapshot(path: &Path) -> Option<(Vec<SceneItem>, SystemTime)> {
 
 /// 不合格的文件读一次就删：留着只会每次进页都读满再拒，白等一轮 IO。
 ///
-/// 只删「刚才读到的那一份」：期间被别的写者换掉的新文件不能算在它头上。
-fn reject(path: &Path, reason: &str, error: Option<&str>, seen: Option<&std::fs::Metadata>) {
+/// 删之前和写者排同一把锁（`write_cache_file_atomic` 用的就是它），锁内再确认
+/// 还是刚才读到的那一份：期间被换掉的新文件不能算在它头上。
+fn reject(path: &Path, reason: &str, error: Option<&str>, seen: &std::fs::Metadata) {
     crate::cache::log_rejected("scenes_modes_cache_rejected", reason, error);
-    if let Some(seen) = seen {
-        let same = std::fs::metadata(path)
-            .map(|now| now.len() == seen.len() && now.modified().ok() == seen.modified().ok())
-            .unwrap_or(false);
-        if !same {
-            return;
-        }
+    let lock = crate::cache::download_lock(path);
+    let _guard = lock.lock().unwrap_or_else(|err| err.into_inner());
+    let same = std::fs::metadata(path)
+        .map(|now| now.len() == seen.len() && now.modified().ok() == seen.modified().ok())
+        .unwrap_or(false);
+    if same {
+        let _ = std::fs::remove_file(path);
     }
-    let _ = std::fs::remove_file(path);
 }
 
 #[cfg(test)]

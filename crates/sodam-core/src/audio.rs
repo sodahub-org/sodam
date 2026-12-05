@@ -1005,8 +1005,10 @@ pub fn cache_stats() -> crate::cache::CacheUsageSummary {
 ///
 /// 贡献者图是缓存根下的单个文件，单独删，删掉了才计数，删不掉不改「没读全」的提示。
 ///
-/// audio、covers、scenes 各过一次 [`crate::cache::clear_subdir`]：只认缓存根的直接子目录，
-/// 软链、越界、读不全都按同一套护栏拒绝并记进 `refused`。
+/// audio、covers 走 [`crate::cache::clear_subdir`]：越界、软链、不是目录这几类目标记进
+/// `refused`；目录打得开但有条目读不到，记的是 `incomplete`，界面上是另一套提示。
+/// 听歌模式快照走 [`crate::scene_cache::remove_all_scene_modes`]，先加清理代数再进写锁，
+/// 顺手挡住还在排队的写盘。
 pub fn clear_cache() -> crate::cache::ClearReport {
     let audio = crate::cache::clear_subdir(&cache_dir());
     let covers = crate::cache::clear_subdir(&cover_cache_dir());

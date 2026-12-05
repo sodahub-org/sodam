@@ -187,6 +187,15 @@ pub struct SceneItem {
     pub cover: String,
 }
 
+impl SceneItem {
+    /// 本地拼的那两格（熟悉 / 新鲜）：没有服务端 id，播放走偏好模式。
+    ///
+    /// 判据只有这一处：`scene_mode_id` 的负数约定变了，调用方跟着变。
+    pub fn is_local_seed(&self) -> bool {
+        self.scene_mode_id < 0
+    }
+}
+
 /// 逐字歌词里的一个字/词。
 #[derive(Debug, Clone, PartialEq)]
 pub struct LyricWord {
