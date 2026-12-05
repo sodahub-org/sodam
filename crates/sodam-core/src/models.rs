@@ -176,7 +176,9 @@ pub struct AlbumDetail {
 }
 
 /// 听歌模式（场景模式）条目。
-#[derive(Debug, Clone, Default, PartialEq)]
+///
+/// 可序列化只为一件事：整份清单要按账号落到盘上当快照（#394）。
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct SceneItem {
     pub text: String,
     pub entry_type: String,

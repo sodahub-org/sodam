@@ -41,6 +41,39 @@ impl UnknownProbe {
     }
 }
 
+/// 两路 FNV-1a 把任意字节压成 32 位十六进制。两路初值不同、同一个质数，
+/// 长度翻倍只为少撞车；它不是密码学哈希，不能当安全边界用。
+pub(crate) fn fnv_lanes_hex(chunks: &[&[u8]]) -> String {
+    let mut lanes = [
+        (0xcbf29ce484222325u64, 0x100000001b3u64),
+        (0x9e3779b97f4a7c15u64, 0x100000001b3u64),
+    ];
+    for chunk in chunks {
+        for byte in chunk.iter() {
+            for (hash, prime) in &mut lanes {
+                *hash = (*hash ^ u64::from(*byte)).wrapping_mul(*prime);
+            }
+        }
+    }
+    format!("{:016x}{:016x}", lanes[0].0, lanes[1].0)
+}
+
+/// 账号等本地身份做成文件名用的稳定指纹：原始 ID 不落盘，但可被枚举，
+/// 只负责把不同身份的数据彼此隔开。`domain` 是分域盐，不同用途互不串文件。
+pub(crate) fn identity_fingerprint(domain: &str, user_id: &str) -> Option<String> {
+    let user_id = user_id.trim();
+    if user_id.is_empty() {
+        return None;
+    }
+    let len = (user_id.len() as u64).to_le_bytes();
+    Some(fnv_lanes_hex(&[
+        domain.as_bytes(),
+        b"\0".as_slice(),
+        len.as_slice(),
+        user_id.as_bytes(),
+    ]))
+}
+
 /// 账号与会员状态的稳定本地区分指纹；不落原始账号 ID 或 Cookie，但可被枚举，不是匿名化或安全哈希。
 pub fn unknown_probe_scope(user_id: Option<&str>, is_vip: Option<bool>) -> Option<String> {
     let user_id = user_id?.trim();
@@ -52,21 +85,13 @@ pub fn unknown_probe_scope(user_id: Option<&str>, is_vip: Option<bool>) -> Optio
         Some(false) => 0,
         None => 2,
     };
-    let mut lanes = [
-        (0xcbf29ce484222325u64, 0x100000001b3u64),
-        (0x9e3779b97f4a7c15u64, 0x100000001b3u64),
-    ];
-    for byte in b"sodam-unknown-probe-v1\0"
-        .iter()
-        .chain((user_id.len() as u64).to_le_bytes().iter())
-        .chain(user_id.as_bytes())
-        .chain(std::iter::once(&vip))
-    {
-        for (hash, prime) in &mut lanes {
-            *hash = (*hash ^ u64::from(*byte)).wrapping_mul(*prime);
-        }
-    }
-    Some(format!("{:016x}{:016x}", lanes[0].0, lanes[1].0))
+    let len = (user_id.len() as u64).to_le_bytes();
+    Some(fnv_lanes_hex(&[
+        b"sodam-unknown-probe-v1\0".as_slice(),
+        len.as_slice(),
+        user_id.as_bytes(),
+        &[vip][..],
+    ]))
 }
 
 /// 「上次为补整曲重新取流」记录的有效期。

@@ -192,6 +192,10 @@ TrackItem + cache path
   真目录」，挡不住「缓存根本身指错」：`SODAM_CACHE_DIR` 指到家目录时，清的仍是
   `<家目录>/audio` 这一层。根下的贡献者图 `contributors.svg` 不走这道闸，它由
   `contributors::remove_contributors_svg` 按缓存根拼固定文件名。
+  听歌模式「常用模式」快照落在 `<缓存根>/scenes/<账号指纹>.json`（`scene_cache`）：按账号
+  隔离、单文件整份覆盖、mtime 就是拿到时刻、6 小时过期，过期先显旧清单再后台换新（#394）。
+  它同样不参与音频/封面两棵树的配额淘汰，登出时按账号删掉；文件里只有模式清单，没有
+  账号 id、Cookie 或签名材料。
   规模基准一条命令：`cargo run --release -p sodam-core --example cache_bench`，造
   1000 / 5000 / 20000 个文件各跑一轮，输出耗时、扫描文件数、删除数、歌曲数、封面数；入口
   `cache::maintain_in` 使用指定临时目录，不碰全局缓存根、不清账本、不写维护日志/mark，也不

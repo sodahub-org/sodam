@@ -233,6 +233,23 @@ impl SceneModesState {
     }
 }
 
+/// 页面上这排「常用模式」是哪儿来的（#394）。
+///
+/// 状态机只说请求走到哪一步，这个说此刻显示的内容是谁；两者分开之后，
+/// 请求失败时才知道该不该保住列表：快照是上次真拿到的结果，种子的两格只是占位。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SceneModesOrigin {
+    /// 什么都没有（新登录、刚失败清空）。
+    #[default]
+    Empty,
+    /// 本地的熟悉 / 新鲜，接口还没回来。
+    Seed,
+    /// 上次成功结果的盘上快照。
+    Snapshot,
+    /// 这次请求拿回来的服务端清单。
+    Server,
+}
+
 /// 登录状态机。
 pub enum LoginState {
     /// 还没开始
@@ -576,6 +593,8 @@ pub struct Root {
     pub scenes: Arc<Vec<SceneItem>>,
     /// 常用模式自己的状态：请求失败要能停留在页面上，不和探索卡混在一起。
     pub scene_modes_state: SceneModesState,
+    /// 这排模式此刻显示的是快照、种子还是服务端结果：失败时决定保不保列表。
+    pub(crate) scene_modes_origin: SceneModesOrigin,
     /// 模式请求序号：登出 / 换号后，在飞的回调按序号丢弃，不能把旧账号的模式写回来。
     scene_modes_seq: u64,
     /// 探索卡请求序号：与模式各记各的，谁先回来谁先落，互不挡住对方。
@@ -1079,6 +1098,7 @@ impl Root {
             search_keyword: String::new(),
             scenes: Arc::new(Vec::new()),
             scene_modes_state: SceneModesState::Idle,
+            scene_modes_origin: SceneModesOrigin::Empty,
             scene_modes_seq: 0,
             scene_cards_seq: 0,
             scene_cards: Arc::new(Vec::new()),
