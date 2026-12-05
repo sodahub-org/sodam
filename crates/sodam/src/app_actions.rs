@@ -3983,7 +3983,7 @@ impl Root {
         // 任务不留在 `Root` 上：落盘本身排在队列里，退出时 `flush()` 会等到它写完。
         cx.spawn(async move |this, cx| {
             let outcome = save.await;
-            let scene_cleanup = this.update(cx, |root, cx| {
+            let _ = this.update(cx, |root, cx| {
                 root.logout_in_flight = false;
                 if root.settings.cookie != logout_cookie {
                     // 保存期间换过身份：这份结果已经过期，丢掉，不能拿来清身份。
@@ -3993,7 +3993,7 @@ impl Root {
                         root.set_status_text(root.tr("已退出登录"));
                     }
                     cx.notify();
-                    return None;
+                    return;
                 }
                 let done = match outcome {
                     Ok(SignOut::Done) => {
