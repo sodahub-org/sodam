@@ -58,19 +58,19 @@ pub(crate) fn fnv_lanes_hex(chunks: &[&[u8]]) -> String {
     format!("{:016x}{:016x}", lanes[0].0, lanes[1].0)
 }
 
-/// 账号等本地身份做成文件名用的稳定指纹：原始 ID 不落盘，但可被枚举，
+/// 本地身份做成文件名用的稳定指纹：原值不落盘，但可被枚举，
 /// 只负责把不同身份的数据彼此隔开。`domain` 是分域盐，不同用途互不串文件。
-pub(crate) fn identity_fingerprint(domain: &str, user_id: &str) -> Option<String> {
-    let user_id = user_id.trim();
-    if user_id.is_empty() {
+pub(crate) fn identity_fingerprint(domain: &str, identity: &str) -> Option<String> {
+    let identity = identity.trim();
+    if identity.is_empty() {
         return None;
     }
-    let len = (user_id.len() as u64).to_le_bytes();
+    let len = (identity.len() as u64).to_le_bytes();
     Some(fnv_lanes_hex(&[
         domain.as_bytes(),
         b"\0".as_slice(),
         len.as_slice(),
-        user_id.as_bytes(),
+        identity.as_bytes(),
     ]))
 }
 

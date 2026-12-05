@@ -148,6 +148,14 @@ fn should_auto_load_scene_page(
     cards_empty && !cards_loading && !matches!(modes, SceneModesState::Failed)
 }
 
+/// 刷新失败时该不该保住页面上的列表（#394）。
+///
+/// 只有快照算「有旧内容」：那是上次真拿到的结果，刷新失败不该把它收走。
+/// 种子的两格只是等待期的占位，失败时要跟列表一起收起，落回「暂不可用 + 重试」。
+fn keep_modes_on_failure(origin: SceneModesOrigin) -> bool {
+    origin == SceneModesOrigin::Snapshot
+}
+
 /// 后台装载回来的这份结果，还归不归用户此刻在用的东西。
 ///
 /// 用类型不用裸 `bool`：它和 `autoplay` 并排，两个开关在两个调用点上读不出谁是谁。
@@ -2691,7 +2699,7 @@ impl Root {
         cx.notify();
         // 两条请求各跑各的：模式慢或失败都不用等探索卡（#213）。
         if needs_modes {
-            self.start_scene_modes_request(false, false, cx);
+            self.start_scene_modes_request(false, cx);
         }
         self.start_scene_cards_request(existing_ids, cx);
     }
@@ -2701,28 +2709,27 @@ impl Root {
     /// 顺序是 #394 定的：进页先画上次的快照（没有快照就画本地那两格），
     /// 快照还新鲜就到此为止；过期或没有才后台换新。换新失败时旧内容原地留着。
     ///
-    /// `announce` 控制成功时要不要写状态行：首屏加载由探索卡那条收尾，
-    /// 重试路径自己说一句「常用模式已更新」。`force` 是用户点了重试：
-    /// 现在就要新的，不读快照，也不被新鲜度挡住。
-    fn start_scene_modes_request(&mut self, announce: bool, force: bool, cx: &mut Context<Self>) {
+    /// `retry` 是用户点了重试：现在就要新的，不读快照、不被新鲜度挡住，
+    /// 成功后自己写一句「常用模式已更新」。普通进页由探索卡那条收尾状态行。
+    fn start_scene_modes_request(&mut self, retry: bool, cx: &mut Context<Self>) {
         self.scene_modes_state = SceneModesState::Loading;
         self.scene_modes_seq = self.scene_modes_seq.wrapping_add(1);
         let request_seq = self.scene_modes_seq;
         // 手上什么都没有：先把「熟悉 / 新鲜」亮出来，请求再慢也不挡首屏。
         if self.scenes.is_empty() {
-            self.show_scene_modes_seed();
+            self.show_scene_modes_seed(cx);
         }
-        let account = if force {
+        let login_key = if retry {
             None
         } else {
-            self.scene_modes_account()
+            self.scene_modes_login_key()
         };
-        let Some(user_id) = account else {
-            self.spawn_scene_modes_request(request_seq, announce, cx);
+        let Some(login_key) = login_key else {
+            self.spawn_scene_modes_request(request_seq, retry, cx);
             return;
         };
-        let read =
-            cx.background_spawn(async move { sodam_core::scene_cache::load_scene_modes(&user_id) });
+        let read = cx
+            .background_spawn(async move { sodam_core::scene_cache::load_scene_modes(&login_key) });
         cx.spawn(async move |this, cx| {
             let snapshot = read.await;
             let _ = this.update(cx, |root, cx| {
@@ -2745,16 +2752,18 @@ impl Root {
                     );
                 }
                 match snapshot {
-                    SceneModesLoad::Fresh(scenes, _) => {
-                        root.apply_scene_modes_snapshot(scenes, cx);
+                    SceneModesLoad::Fresh(scenes) => {
+                        // 还新鲜：这次连签名请求都不用打，页面上就是上次的结果。
+                        root.install_scene_modes(scenes, SceneModesOrigin::Snapshot, cx);
                         root.scene_modes_state = SceneModesState::Ready;
                     }
-                    SceneModesLoad::Stale(scenes, _) => {
-                        root.apply_scene_modes_snapshot(scenes, cx);
-                        root.spawn_scene_modes_request(request_seq, announce, cx);
+                    SceneModesLoad::Stale(scenes) => {
+                        // 过期也得先亮旧的，再去换新；换新失败时它继续留在页面上。
+                        root.install_scene_modes(scenes, SceneModesOrigin::Snapshot, cx);
+                        root.spawn_scene_modes_request(request_seq, retry, cx);
                     }
                     SceneModesLoad::Missing => {
-                        root.spawn_scene_modes_request(request_seq, announce, cx);
+                        root.spawn_scene_modes_request(request_seq, retry, cx);
                     }
                 }
                 cx.notify();
@@ -2764,12 +2773,7 @@ impl Root {
     }
 
     /// 真正出网的那一条：结果回来按序号认领，再交给 `apply_scene_modes`。
-    fn spawn_scene_modes_request(
-        &mut self,
-        request_seq: u64,
-        announce: bool,
-        cx: &mut Context<Self>,
-    ) {
+    fn spawn_scene_modes_request(&mut self, request_seq: u64, retry: bool, cx: &mut Context<Self>) {
         let settings = self.settings.clone();
         let work = cx.background_spawn(async move {
             sodam_core::library::scene_modes(&Session::new(settings))
@@ -2781,30 +2785,33 @@ impl Root {
                 if root.scene_modes_seq != request_seq {
                     return;
                 }
-                root.apply_scene_modes(result, announce, cx);
+                root.apply_scene_modes(result, retry, cx);
                 cx.notify();
             });
         })
         .detach();
     }
 
-    /// 快照按账号隔离：账号信息还没回来时不读也不写盘上缓存，宁可这次慢一点。
-    fn scene_modes_account(&self) -> Option<String> {
-        self.account
-            .as_ref()
-            .map(|account| account.user_id.trim().to_string())
-            .filter(|user_id| !user_id.is_empty())
+    /// 快照按登录身份分文件：键就是当前的 Cookie，未登录时没有键。
+    ///
+    /// 不用账号 id：那要等 `/luna/pc/me` 回来，而它同样走签名服务——
+    /// 离线或签名慢的时候正好拿不到，快照就白存了（#394）。
+    fn scene_modes_login_key(&self) -> Option<String> {
+        let cookie = self.settings.cookie.trim();
+        if cookie.is_empty() {
+            None
+        } else {
+            Some(cookie.to_string())
+        }
     }
 
-    /// 先把本地那两格亮出来：它们本来就不依赖接口，没理由陪请求一起等。
-    fn show_scene_modes_seed(&mut self) {
-        self.scenes = Arc::new(sodam_core::library::scene_modes_seed());
-        self.scene_modes_origin = SceneModesOrigin::Seed;
-        self.sync_scenes_list();
-    }
-
-    /// 快照落回：当成一份可用结果处理，请求失败时靠它撑住页面。
-    fn apply_scene_modes_snapshot(&mut self, modes: Vec<SceneItem>, cx: &mut Context<Self>) {
+    /// 把一份清单换上页面：封面、行数、内容来源一起更新，三个入口共用这一处。
+    fn install_scene_modes(
+        &mut self,
+        modes: Vec<SceneItem>,
+        origin: SceneModesOrigin,
+        cx: &mut Context<Self>,
+    ) {
         if modes.is_empty() {
             return;
         }
@@ -2814,21 +2821,31 @@ impl Root {
             .filter(|cover| !cover.is_empty())
             .collect();
         self.scenes = Arc::new(modes);
-        self.scene_modes_origin = SceneModesOrigin::Snapshot;
+        self.scene_modes_origin = origin;
         self.sync_scenes_list();
         self.ensure_covers(&covers, cx);
+    }
+
+    /// 先把本地那两格亮出来：它们本来就不依赖接口，没理由陪请求一起等。
+    fn show_scene_modes_seed(&mut self, cx: &mut Context<Self>) {
+        self.install_scene_modes(
+            sodam_core::library::scene_modes_seed(),
+            SceneModesOrigin::Seed,
+            cx,
+        );
     }
 
     /// 成功拿到整份清单后落一份快照：下次冷启动进页不用再等签名。
     ///
     /// 写盘在后台；失败只记一条日志，界面上的列表不受影响。
     fn save_scene_modes_snapshot(&mut self, cx: &mut Context<Self>) {
-        let Some(user_id) = self.scene_modes_account() else {
+        let Some(login_key) = self.scene_modes_login_key() else {
             return;
         };
         let scenes = self.scenes.clone();
         cx.background_spawn(async move {
-            if let Err(err) = sodam_core::scene_cache::save_scene_modes(&user_id, scenes.as_slice())
+            if let Err(err) =
+                sodam_core::scene_cache::save_scene_modes(&login_key, scenes.as_slice())
             {
                 let error = err.to_string();
                 log_event(
@@ -2850,7 +2867,7 @@ impl Root {
     fn apply_scene_modes(
         &mut self,
         result: anyhow::Result<Vec<SceneItem>>,
-        announce: bool,
+        retry: bool,
         cx: &mut Context<Self>,
     ) {
         match result {
@@ -2866,27 +2883,19 @@ impl Root {
                     );
                 }
                 if modes.is_empty() {
-                    if announce {
+                    if retry {
                         self.set_status_text(self.tr("暂无常用模式"));
                     }
                     return;
                 }
-                let covers: Vec<String> = modes
-                    .iter()
-                    .map(|scene| scene.cover.clone())
-                    .filter(|cover| !cover.is_empty())
-                    .collect();
-                self.scenes = Arc::new(modes);
-                self.scene_modes_origin = SceneModesOrigin::Server;
-                self.sync_scenes_list();
-                self.ensure_covers(&covers, cx);
+                self.install_scene_modes(modes, SceneModesOrigin::Server, cx);
                 self.save_scene_modes_snapshot(cx);
-                if announce {
+                if retry {
                     self.set_status_text(self.tr("常用模式已更新"));
                 }
             }
             Err(err) => {
-                let keep_snapshot = self.scene_modes_origin == SceneModesOrigin::Snapshot;
+                let keep_snapshot = keep_modes_on_failure(self.scene_modes_origin);
                 // 失败默认可见：只开到 DEBUG 才记等于报障时又是空白。
                 let error = err.to_string();
                 log_event(
@@ -3007,7 +3016,7 @@ impl Root {
         }
         self.set_status_text(self.tr("正在读取听歌模式…"));
         cx.notify();
-        self.start_scene_modes_request(true, true, cx);
+        self.start_scene_modes_request(true, cx);
     }
 
     pub fn start_scene_queue(&mut self, scene: SceneItem, cx: &mut Context<Self>) {
@@ -4088,14 +4097,11 @@ impl Root {
         self.played_history.clear();
         self.sync_queue_cache();
 
-        // 听歌模式快照是按账号落的盘：退出之后这台机器上不该还留着这个账号的
-        // 常用模式清单。删完再清 `account`，否则拿不到该删哪个账号的（#394）。
-        if let Some(user_id) = self.scene_modes_account() {
-            cx.background_spawn(
-                async move { sodam_core::scene_cache::clear_scene_modes(&user_id) },
-            )
+        // 听歌模式快照也是身份私有数据：退出之后这台机器上不该还留着。
+        // 走到这一步 Cookie 已经从内存里摘掉了、算不出文件的键，所以整目录清；
+        // 代价只是别的账号下次多等一条请求，换来的是不留残留（#394）。
+        cx.background_spawn(async { sodam_core::scene_cache::remove_all_scene_modes() })
             .detach();
-        }
         self.account = None;
         if self.nav == Nav::Settings {
             self.refresh_upgrade_estimate(cx);
@@ -8412,8 +8418,8 @@ mod scene_modes_gate_tests {
             .expect("retry_scene_modes 应当存在");
         let body = &body[..body.find("pub fn start_scene_queue").unwrap_or(body.len())];
         assert!(
-            body.contains("start_scene_modes_request(true, true"),
-            "重试要带 force，不能被还新鲜的快照挡住"
+            body.contains("start_scene_modes_request(true,"),
+            "重试要标明是重试：不读快照，也不被新鲜度挡住"
         );
     }
 
@@ -8430,8 +8436,8 @@ mod scene_modes_gate_tests {
             .unwrap_or(body.len())];
 
         assert!(
-            body.contains("self.scene_modes_origin == SceneModesOrigin::Snapshot"),
-            "失败分支要先看手上是不是快照"
+            body.contains("keep_modes_on_failure(self.scene_modes_origin)"),
+            "失败分支要先问一句手上是不是快照"
         );
         assert!(
             body.contains("SceneModesState::Ready"),
@@ -8447,9 +8453,9 @@ mod scene_modes_gate_tests {
         );
     }
 
-    /// 快照按账号落盘、登出时删掉这个账号的那一份（#394）。
+    /// 快照按登录身份分文件，登出时整目录清掉（#394）。
     #[test]
-    fn snapshots_are_account_scoped_and_removed_on_logout() {
+    fn snapshots_are_login_scoped_and_removed_on_logout() {
         let source = include_str!("app_actions.rs");
 
         let read = source
@@ -8460,8 +8466,12 @@ mod scene_modes_gate_tests {
             .find("fn spawn_scene_modes_request")
             .unwrap_or(read.len())];
         assert!(
-            read.contains("scene_modes_account()"),
-            "读快照前要按账号取 key，账号没回来就不读"
+            read.contains("scene_modes_login_key()"),
+            "读快照要用本地就能算出的登录身份，别等账号信息回来"
+        );
+        assert!(
+            !read.contains("self.account"),
+            "账号 id 要等签名请求回来才知道，不能拿来当快照的键"
         );
 
         let clear = source
@@ -8469,11 +8479,19 @@ mod scene_modes_gate_tests {
             .nth(1)
             .expect("clear_identity_state 应当存在");
         let clear = &clear[..clear.find("\n    fn ").unwrap_or(clear.len())];
-        let delete_at = clear
-            .find("scene_cache::clear_scene_modes")
-            .expect("登出要删这个账号的快照");
-        let account_at = clear.find("self.account = None;").expect("要清账号");
-        assert!(delete_at < account_at, "删快照要用清账号之前的 user_id");
+        assert!(
+            clear.contains("scene_cache::remove_all_scene_modes"),
+            "登出要把这台机器上的模式快照清干净"
+        );
+    }
+
+    /// 「有旧内容才保列表」只有快照算数，种子只是等待期的占位（#394）。
+    #[test]
+    fn only_a_snapshot_survives_a_failed_refresh() {
+        assert!(keep_modes_on_failure(SceneModesOrigin::Snapshot));
+        assert!(!keep_modes_on_failure(SceneModesOrigin::Seed));
+        assert!(!keep_modes_on_failure(SceneModesOrigin::Empty));
+        assert!(!keep_modes_on_failure(SceneModesOrigin::Server));
     }
 }
 

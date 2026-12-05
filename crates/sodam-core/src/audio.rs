@@ -1001,19 +1001,21 @@ pub fn cache_stats() -> crate::cache::CacheUsageSummary {
     }
 }
 
-/// 清空缓存（音频 + 封面 + 贡献者图），返回删除的文件数与这轮读没读全（#342）。
+/// 清空缓存（音频 + 封面 + 贡献者图 + 听歌模式快照），返回删除的文件数与这轮读没读全（#342 / #394）。
 ///
 /// 贡献者图是缓存根下的单个文件，不在音频/封面的统计和清理范围里；这里
 /// 单独删，删掉了才计数，删不掉不改「没读全」的提示。
 ///
 /// 两个目录都过 [`crate::cache::clear_subdir`]：只有 `<缓存根>/audio` 与
 /// `<缓存根>/covers` 会被递归删除，被拒的那几个记在 `refused` 里。
+/// 听歌模式快照在 `<缓存根>/scenes`，只删这一层里的文件，同样按实际删掉的计数。
 pub fn clear_cache() -> crate::cache::ClearReport {
     let audio = crate::cache::clear_subdir(&cache_dir());
     let covers = crate::cache::clear_subdir(&cover_cache_dir());
     let contributors = usize::from(crate::contributors::remove_contributors_svg());
+    let scene_modes = crate::scene_cache::remove_all_scene_modes();
     crate::cache::ClearReport {
-        removed: audio.removed + covers.removed + contributors,
+        removed: audio.removed + covers.removed + contributors + scene_modes,
         incomplete: audio.incomplete || covers.incomplete,
         refused: audio.refused + covers.refused,
     }
@@ -1051,6 +1053,24 @@ mod tests {
         let report = clear_cache();
         assert_eq!(report.removed, 0);
         assert!(!report.incomplete);
+    }
+
+    /// 「清空缓存」把听歌模式快照一起删掉，按实际删掉的文件计数（#394）。
+    #[test]
+    fn clear_cache_also_drops_the_scene_modes_snapshots() {
+        let _lock = crate::env_test_lock();
+        let dir = tempfile::tempdir().unwrap();
+        let _guard = crate::EnvGuard::set(crate::cache::CACHE_DIR_ENV_KEY, dir.path().as_os_str());
+
+        let scenes = dir.path().join("scenes");
+        std::fs::create_dir_all(&scenes).unwrap();
+        std::fs::write(scenes.join("a.json"), b"{}").unwrap();
+        std::fs::write(scenes.join("b.json"), b"{}").unwrap();
+
+        let report = clear_cache();
+        assert_eq!(report.removed, 2, "两份快照都要算进删除数");
+        assert!(!report.incomplete);
+        assert!(!scenes.exists(), "目录里的东西删完，空目录也收掉");
     }
 
     /// 图删不掉（位置上是个目录，remove_file 必然失败）时：不计入 removed，

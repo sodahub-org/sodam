@@ -1,9 +1,15 @@
-//! 听歌模式「常用模式」的账号级盘上快照（#394）。
+//! 听歌模式「常用模式」的盘上快照（#394）。
 //!
 //! 冷启动第一次进听歌模式页要等两条签名请求，而模式清单本身变得很慢。这里把
-//! 上次成功拿到的整份清单按账号落到缓存根下：进页先亮快照，过期了再后台换新。
+//! 上次成功拿到的整份清单落到缓存根下：进页先亮快照，过期了再后台换新。
 //! shape 跟贡献者墙（#342）一致——单文件、mtime 就是「拿到时刻」、坏文件读一次
 //! 就删，失败只影响这次换新，绝不碰已经能显示的内容。
+//!
+//! 分文件用**登录 Cookie 的摘要**做键，不用账号 id：账号 id 要等 `/luna/pc/me`
+//! 回来才知道，而那条请求同样走签名服务——离线或签名服务慢时正好拿不到，
+//! 快照就白存了。Cookie 在本地配置里一直有，冷启动当场就能算键。摘要只是两路
+//! FNV-1a 的十六进制，原值不落盘、不进日志，也不能拿来登录；换账号/重新登录
+//! 都是新 Cookie，自然换键，不会读到上一个账号的清单。
 
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
@@ -28,10 +34,10 @@ const FINGERPRINT_DOMAIN: &str = "sodam-scene-modes-v1";
 /// 读盘的三种结论：命中且新、命中但旧、没命中（#394）。
 #[derive(Debug, PartialEq)]
 pub enum SceneModesLoad {
-    /// 盘上命中且没满 [`SCENE_MODES_TTL`]：直接显示，不必出网。
-    Fresh(Vec<SceneItem>, SystemTime),
+    /// 盘上命中且没满 [`SCENE_MODES_TTL`]：直接显示，这一轮不必出网。
+    Fresh(Vec<SceneItem>),
     /// 盘上命中但过期了：先把旧清单挂出来，这一轮接着出网。
-    Stale(Vec<SceneItem>, SystemTime),
+    Stale(Vec<SceneItem>),
     /// 没命中（没成功写过、或内容过不了门槛）：直接出网。
     Missing,
 }
@@ -42,35 +48,35 @@ struct SnapshotFile {
     scenes: Vec<SceneItem>,
 }
 
-/// 读快照：账号 id 空着就当没命中，绝不跨账号猜。
-pub fn load_scene_modes(user_id: &str) -> SceneModesLoad {
-    load_scene_modes_in(&crate::cache::root_dir(), user_id)
+/// 读快照：登录身份空着（未登录）就当没命中，绝不猜。
+pub fn load_scene_modes(login_key: &str) -> SceneModesLoad {
+    load_scene_modes_in(&crate::cache::root_dir(), login_key)
 }
 
-fn load_scene_modes_in(root: &Path, user_id: &str) -> SceneModesLoad {
-    let Some(path) = scene_modes_path_in(root, user_id) else {
+fn load_scene_modes_in(root: &Path, login_key: &str) -> SceneModesLoad {
+    let Some(path) = scene_modes_path_in(root, login_key) else {
         return SceneModesLoad::Missing;
     };
     let Some((scenes, modified)) = read_snapshot(&path) else {
         return SceneModesLoad::Missing;
     };
     if aged_out(modified, SCENE_MODES_TTL, SystemTime::now()) {
-        SceneModesLoad::Stale(scenes, modified)
+        SceneModesLoad::Stale(scenes)
     } else {
-        SceneModesLoad::Fresh(scenes, modified)
+        SceneModesLoad::Fresh(scenes)
     }
 }
 
 /// 写快照：整份覆盖，成功这一下就是新的「拿到时刻」。
-pub fn save_scene_modes(user_id: &str, scenes: &[SceneItem]) -> std::io::Result<()> {
-    save_scene_modes_in(&crate::cache::root_dir(), user_id, scenes)
+pub fn save_scene_modes(login_key: &str, scenes: &[SceneItem]) -> std::io::Result<()> {
+    save_scene_modes_in(&crate::cache::root_dir(), login_key, scenes)
 }
 
-fn save_scene_modes_in(root: &Path, user_id: &str, scenes: &[SceneItem]) -> std::io::Result<()> {
-    let Some(path) = scene_modes_path_in(root, user_id) else {
+fn save_scene_modes_in(root: &Path, login_key: &str, scenes: &[SceneItem]) -> std::io::Result<()> {
+    let Some(path) = scene_modes_path_in(root, login_key) else {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
-            "账号指纹缺失，快照不落盘",
+            "登录身份缺失，快照不落盘",
         ));
     };
     let bytes = serde_json::to_vec(&SnapshotFile {
@@ -83,6 +89,31 @@ fn save_scene_modes_in(root: &Path, user_id: &str, scenes: &[SceneItem]) -> std:
         sweep_orphaned_parts_in(parent);
     }
     write_cache_file_atomic(&path, &bytes)
+}
+
+/// 删掉这台机器上所有账号的常用模式快照，返回删了几个文件。
+///
+/// 登出时按整目录清，不按单个 Cookie 摘要找：登出流程走到清理那一步时 Cookie
+/// 已经从内存里摘掉了，算不出键；而且留着的也只是缓存，删多一份的代价只是
+/// 下次多等一条请求（#394）。
+pub fn remove_all_scene_modes() -> usize {
+    remove_all_scene_modes_in(&crate::cache::root_dir())
+}
+
+fn remove_all_scene_modes_in(root: &Path) -> usize {
+    let dir = root.join(SCENE_MODES_DIR);
+    let Ok(entries) = std::fs::read_dir(&dir) else {
+        return 0;
+    };
+    let mut removed = 0;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_file() && std::fs::remove_file(&path).is_ok() {
+            removed += 1;
+        }
+    }
+    let _ = std::fs::remove_dir(&dir);
+    removed
 }
 
 /// 进程在换文件途中被干掉会留下 `.part`；这个目录没有别的清扫会碰它。
@@ -99,30 +130,8 @@ fn sweep_orphaned_parts_in(dir: &Path) {
     }
 }
 
-/// 登出时删掉这个账号的快照：盘上不留身份私有数据。
-pub fn clear_scene_modes(user_id: &str) {
-    clear_scene_modes_in(&crate::cache::root_dir(), user_id)
-}
-
-fn clear_scene_modes_in(root: &Path, user_id: &str) {
-    let Some(path) = scene_modes_path_in(root, user_id) else {
-        return;
-    };
-    if let Err(err) = std::fs::remove_file(&path) {
-        if err.kind() != std::io::ErrorKind::NotFound {
-            let error = err.to_string();
-            log_event(
-                LogLevel::Warn,
-                LogTopic::App,
-                "scenes_modes_cache_remove_failed",
-                &[("error", error.as_str())],
-            );
-        }
-    }
-}
-
-fn scene_modes_path_in(root: &Path, user_id: &str) -> Option<PathBuf> {
-    let fingerprint = identity_fingerprint(FINGERPRINT_DOMAIN, user_id)?;
+fn scene_modes_path_in(root: &Path, login_key: &str) -> Option<PathBuf> {
+    let fingerprint = identity_fingerprint(FINGERPRINT_DOMAIN, login_key)?;
     Some(
         root.join(SCENE_MODES_DIR)
             .join(format!("{fingerprint}.json")),
@@ -193,8 +202,8 @@ fn reject(path: &Path, reason: &str, error: Option<&str>) {
 mod tests {
     use super::*;
 
-    const ACCOUNT: &str = "account-a";
-    const OTHER_ACCOUNT: &str = "account-b";
+    const LOGIN: &str = "cookie-value-a";
+    const OTHER_LOGIN: &str = "cookie-value-b";
 
     fn scenes() -> Vec<SceneItem> {
         vec![
@@ -216,9 +225,9 @@ mod tests {
     }
 
     /// 落一份快照，把 mtime 拨回 `age_seconds` 之前；0 表示保持写入时刻。
-    fn stored(root: &Path, user_id: &str, scenes: &[SceneItem], age_seconds: u64) -> PathBuf {
-        save_scene_modes_in(root, user_id, scenes).unwrap();
-        let path = scene_modes_path_in(root, user_id).unwrap();
+    fn stored(root: &Path, login_key: &str, scenes: &[SceneItem], age_seconds: u64) -> PathBuf {
+        save_scene_modes_in(root, login_key, scenes).unwrap();
+        let path = scene_modes_path_in(root, login_key).unwrap();
         if age_seconds != 0 {
             let backdated = SystemTime::now() - Duration::from_secs(age_seconds);
             std::fs::OpenOptions::new()
@@ -234,9 +243,9 @@ mod tests {
     #[test]
     fn saved_snapshot_round_trips_as_fresh() {
         let dir = tempfile::tempdir().unwrap();
-        stored(dir.path(), ACCOUNT, &scenes(), 0);
-        match load_scene_modes_in(dir.path(), ACCOUNT) {
-            SceneModesLoad::Fresh(loaded, _) => assert_eq!(loaded, scenes()),
+        stored(dir.path(), LOGIN, &scenes(), 0);
+        match load_scene_modes_in(dir.path(), LOGIN) {
+            SceneModesLoad::Fresh(loaded) => assert_eq!(loaded, scenes()),
             other => panic!("应命中新鲜快照，实际 {other:?}"),
         }
     }
@@ -245,50 +254,50 @@ mod tests {
     fn aged_snapshot_comes_back_stale_not_missing() {
         let dir = tempfile::tempdir().unwrap();
         let ttl = SCENE_MODES_TTL.as_secs();
-        stored(dir.path(), ACCOUNT, &scenes(), ttl + 60);
-        match load_scene_modes_in(dir.path(), ACCOUNT) {
-            SceneModesLoad::Stale(loaded, _) => assert_eq!(loaded, scenes()),
+        stored(dir.path(), LOGIN, &scenes(), ttl + 60);
+        match load_scene_modes_in(dir.path(), LOGIN) {
+            SceneModesLoad::Stale(loaded) => assert_eq!(loaded, scenes()),
             other => panic!("过期快照还得能撑页面，实际 {other:?}"),
         }
     }
 
     #[test]
-    fn accounts_do_not_see_each_other() {
+    fn different_logins_do_not_see_each_other() {
         let dir = tempfile::tempdir().unwrap();
-        let path = stored(dir.path(), ACCOUNT, &scenes(), 0);
+        let path = stored(dir.path(), LOGIN, &scenes(), 0);
         assert_eq!(
-            load_scene_modes_in(dir.path(), OTHER_ACCOUNT),
+            load_scene_modes_in(dir.path(), OTHER_LOGIN),
             SceneModesLoad::Missing
         );
         let name = path.file_name().unwrap().to_string_lossy().into_owned();
-        assert!(!name.contains(ACCOUNT), "文件名里不能出现原始账号 id");
+        assert!(!name.contains(LOGIN), "文件名里不能出现原始登录凭据");
     }
 
     #[test]
-    fn logout_removes_only_that_accounts_snapshot() {
+    fn removing_all_clears_every_login() {
         let dir = tempfile::tempdir().unwrap();
-        stored(dir.path(), ACCOUNT, &scenes(), 0);
-        stored(dir.path(), OTHER_ACCOUNT, &scenes(), 0);
-        clear_scene_modes_in(dir.path(), ACCOUNT);
+        stored(dir.path(), LOGIN, &scenes(), 0);
+        stored(dir.path(), OTHER_LOGIN, &scenes(), 0);
+        assert_eq!(remove_all_scene_modes_in(dir.path()), 2);
         assert_eq!(
-            load_scene_modes_in(dir.path(), ACCOUNT),
+            load_scene_modes_in(dir.path(), LOGIN),
             SceneModesLoad::Missing
         );
-        assert!(matches!(
-            load_scene_modes_in(dir.path(), OTHER_ACCOUNT),
-            SceneModesLoad::Fresh(..)
-        ));
+        assert_eq!(
+            load_scene_modes_in(dir.path(), OTHER_LOGIN),
+            SceneModesLoad::Missing
+        );
         // 再删一次不报错：登出流程重入不该炸。
-        clear_scene_modes_in(dir.path(), ACCOUNT);
+        assert_eq!(remove_all_scene_modes_in(dir.path()), 0);
     }
 
     #[test]
     fn broken_file_is_rejected_and_removed() {
         let dir = tempfile::tempdir().unwrap();
-        let path = stored(dir.path(), ACCOUNT, &scenes(), 0);
+        let path = stored(dir.path(), LOGIN, &scenes(), 0);
         std::fs::write(&path, b"{ not json").unwrap();
         assert_eq!(
-            load_scene_modes_in(dir.path(), ACCOUNT),
+            load_scene_modes_in(dir.path(), LOGIN),
             SceneModesLoad::Missing
         );
         assert!(!path.exists(), "坏文件读一次就该清掉");
@@ -297,23 +306,23 @@ mod tests {
     #[test]
     fn empty_or_contentless_lists_are_not_snapshots() {
         let dir = tempfile::tempdir().unwrap();
-        save_scene_modes_in(dir.path(), ACCOUNT, &[]).unwrap();
+        save_scene_modes_in(dir.path(), LOGIN, &[]).unwrap();
         assert_eq!(
-            load_scene_modes_in(dir.path(), ACCOUNT),
+            load_scene_modes_in(dir.path(), LOGIN),
             SceneModesLoad::Missing
         );
 
         let mut blank = scenes();
         blank[0].sub_queue_type = "  ".into();
-        save_scene_modes_in(dir.path(), ACCOUNT, &blank).unwrap();
+        save_scene_modes_in(dir.path(), LOGIN, &blank).unwrap();
         assert_eq!(
-            load_scene_modes_in(dir.path(), ACCOUNT),
+            load_scene_modes_in(dir.path(), LOGIN),
             SceneModesLoad::Missing
         );
     }
 
     #[test]
-    fn blank_account_writes_nothing() {
+    fn blank_login_writes_nothing() {
         let dir = tempfile::tempdir().unwrap();
         assert!(save_scene_modes_in(dir.path(), "  ", &scenes()).is_err());
         assert_eq!(load_scene_modes_in(dir.path(), ""), SceneModesLoad::Missing);

@@ -32,9 +32,15 @@ pub(crate) fn scenes_view(root: &Root, cx: &mut Context<Root>) -> AnyElement {
     let card_rows = cards.len().div_ceil(card_columns).max(1);
     let width_slot = root.scenes_width.clone();
 
-    // 整页加载只在常用模式正在读、探索卡也还空着时出现：探索卡单独在飞
-    // 就留在列表里，让卡区自己显示加载态，别把整页伪装成「正在读取听歌模式」（#213）。
-    if loading_cards && cards.is_empty() && modes_state == SceneModesState::Loading {
+    // 整页加载只在常用模式正在读、探索卡也还空着、而且手上连占位都没有时出现：
+    // 探索卡单独在飞就留在列表里，让卡区自己显示加载态，别把整页伪装成
+    // 「正在读取听歌模式」（#213）；有快照或本地两格时也不能盖住——那正是
+    // 不必等请求的部分（#394）。
+    if loading_cards
+        && cards.is_empty()
+        && modes_state == SceneModesState::Loading
+        && scenes.is_empty()
+    {
         return div()
             .size_full()
             .flex()
