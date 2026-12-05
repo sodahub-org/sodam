@@ -156,12 +156,13 @@ pub fn remove_all_scene_modes() -> crate::cache::ClearReport {
 /// 走和写盘同一把写锁：排队的旧写盘要么在锁外被代数挡掉，要么在锁内写完、
 /// 被这一轮一起删掉。锁是进程内的，多实例共用缓存根时不互斥。
 pub fn remove_scene_modes_for(login_key: &str) {
-    // 先换代再进锁：排队中的写盘不能把删掉的文件写回来。
-    SNAPSHOT_GENERATION.fetch_add(1, Ordering::AcqRel);
-    let _guard = lock_writes();
+    // 先算路径：键算不出来就什么都不做，别白换一次代把别人排队的写盘一起作废。
     let Some(path) = scene_modes_path_in(&crate::cache::root_dir(), login_key) else {
         return;
     };
+    // 再换代、进锁：排队中的写盘不能把删掉的文件写回来。
+    SNAPSHOT_GENERATION.fetch_add(1, Ordering::AcqRel);
+    let _guard = lock_writes();
     match std::fs::remove_file(&path) {
         Ok(()) => {}
         // 本来就没有：登出也是正常状态。
@@ -407,7 +408,7 @@ mod tests {
         );
     }
 
-    /// 删不掉（比如同名目录）时不 panic、不动别的东西：失败只记一条日志。
+    /// 删不掉（比如同名目录）时不 panic、目标留在原地、同轮别的账号的快照不受影响。
     #[test]
     fn an_undeletable_snapshot_stays_put_and_spares_the_rest() {
         let _lock = crate::env_test_lock();
