@@ -2842,10 +2842,12 @@ impl Root {
         let Some(login_key) = self.scene_modes_login_key() else {
             return;
         };
+        // 排队那一刻的清理代数：期间登出或清过缓存，这次写就作废（scene_cache 内比）。
+        let generation = sodam_core::scene_cache::generation();
         let scenes = self.scenes.clone();
         cx.background_spawn(async move {
             if let Err(err) =
-                sodam_core::scene_cache::save_scene_modes(&login_key, scenes.as_slice())
+                sodam_core::scene_cache::save_scene_modes(&login_key, scenes.as_slice(), generation)
             {
                 let error = err.to_string();
                 log_event(

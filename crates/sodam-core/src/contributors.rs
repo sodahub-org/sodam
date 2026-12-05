@@ -485,7 +485,9 @@ pub fn remove_contributors_svg() -> bool {
 /// 没有别的清扫会碰它。图本体不带 `.part` 尾巴，不会被误伤；清到正在写
 /// 的那个，写者就换不上了，图照常显示。
 fn sweep_orphaned_parts_in(root: &Path) {
-    crate::cache::sweep_orphaned_parts(root, |name| name.starts_with(CONTRIBUTORS_FILE_NAME));
+    crate::cache::sweep_orphaned_parts(root, Duration::ZERO, |name| {
+        name.starts_with(CONTRIBUTORS_FILE_NAME)
+    });
 }
 
 fn remove_contributors_svg_in(root: &Path) -> bool {

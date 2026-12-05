@@ -12,6 +12,8 @@
 //! 都是新 Cookie，自然换键，不会读到上一个账号的清单。
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Mutex;
 use std::time::{Duration, SystemTime};
 
 use crate::cache::{aged_out, identity_fingerprint, write_cache_file_atomic};
@@ -30,6 +32,26 @@ const SCENE_MODES_DIR: &str = "scenes";
 const SNAPSHOT_VERSION: u32 = 1;
 /// 文件名里的分域盐：与不可播探测等其它身份指纹互不串。
 const FINGERPRINT_DOMAIN: &str = "sodam-scene-modes-v1";
+/// 落盘与整目录清理互斥：两边都是后台任务，谁也不等谁。
+static SNAPSHOT_WRITE_LOCK: Mutex<()> = Mutex::new(());
+/// 残留临时文件放多久才允许清：正在写的那一个刚创建，不能碰。
+const ORPHAN_PART_AGE: Duration = Duration::from_secs(10 * 60);
+/// 清理代数：登出/清缓存每清一次加一，早先排队的写盘看到变化就不再落盘。
+///
+/// 光有锁不够：一次「登出前排队、登出后才开始跑」的写盘会在清理之后把文件
+/// 重新写回来。代数在锁里比一次，才能保证「清理完成之后不会再有那次写」。
+static SNAPSHOT_GENERATION: AtomicU64 = AtomicU64::new(0);
+
+/// 此刻的清理代数。排一次写盘时记下它，落盘前再对一次。
+pub fn generation() -> u64 {
+    SNAPSHOT_GENERATION.load(Ordering::Acquire)
+}
+
+fn lock_writes() -> std::sync::MutexGuard<'static, ()> {
+    SNAPSHOT_WRITE_LOCK
+        .lock()
+        .unwrap_or_else(|err| err.into_inner())
+}
 
 /// 读盘的三种结论：命中且新、命中但旧、没命中（#394）。
 #[derive(Debug, PartialEq)]
@@ -68,7 +90,18 @@ fn load_scene_modes_in(root: &Path, login_key: &str) -> SceneModesLoad {
 }
 
 /// 写快照：整份覆盖，成功这一下就是新的「拿到时刻」。
-pub fn save_scene_modes(login_key: &str, scenes: &[SceneItem]) -> std::io::Result<()> {
+///
+/// `scheduled_generation` 是排队时 [`generation`] 的值：期间清理过一次（登出、清空缓存），
+/// 这次写就作废——不然它会把刚清掉的文件重新写回来。
+pub fn save_scene_modes(
+    login_key: &str,
+    scenes: &[SceneItem],
+    scheduled_generation: u64,
+) -> std::io::Result<()> {
+    let _guard = lock_writes();
+    if generation() != scheduled_generation {
+        return Ok(());
+    }
     save_scene_modes_in(&crate::cache::root_dir(), login_key, scenes)
 }
 
@@ -86,7 +119,7 @@ fn save_scene_modes_in(root: &Path, login_key: &str, scenes: &[SceneItem]) -> st
     .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))?;
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
-        crate::cache::sweep_orphaned_parts(parent, |_| true);
+        crate::cache::sweep_orphaned_parts(parent, ORPHAN_PART_AGE, |_| true);
     }
     write_cache_file_atomic(&path, &bytes)
 }
@@ -100,6 +133,10 @@ fn save_scene_modes_in(root: &Path, login_key: &str, scenes: &[SceneItem]) -> st
 /// 走 [`crate::cache::clear_subdir`] 而不是自己枚举：`scenes` 要是指向别处的
 /// 软链，自己删就成了删别人的树；被拒/读不全也要如实报给「清空缓存」。
 pub fn remove_all_scene_modes() -> crate::cache::ClearReport {
+    // 先换代再进锁：已经在排队的写盘要么在锁外被代数挡掉，
+    // 要么在锁内已经写完、被这一轮清理一起删掉。
+    SNAPSHOT_GENERATION.fetch_add(1, Ordering::AcqRel);
+    let _guard = lock_writes();
     let dir = crate::cache::root_dir().join(SCENE_MODES_DIR);
     let report = crate::cache::clear_subdir(&dir);
     // 清完是空目录就收掉；删不掉不算问题，下次写入会直接用。
@@ -255,8 +292,8 @@ mod tests {
         let _lock = crate::env_test_lock();
         let dir = tempfile::tempdir().unwrap();
         let _guard = crate::EnvGuard::set(crate::cache::CACHE_DIR_ENV_KEY, dir.path().as_os_str());
-        save_scene_modes(LOGIN, &scenes()).unwrap();
-        save_scene_modes(OTHER_LOGIN, &scenes()).unwrap();
+        save_scene_modes(LOGIN, &scenes(), generation()).unwrap();
+        save_scene_modes(OTHER_LOGIN, &scenes(), generation()).unwrap();
 
         let report = remove_all_scene_modes();
         assert_eq!(report.removed, 2);
@@ -297,6 +334,24 @@ mod tests {
             load_scene_modes_in(dir.path(), LOGIN),
             SceneModesLoad::Missing
         );
+    }
+
+    /// 登出前排队、登出后才跑起来的写盘：清理过一次就不再落盘（#394 review）。
+    #[test]
+    fn a_save_queued_before_removal_does_not_come_back() {
+        let _lock = crate::env_test_lock();
+        let dir = tempfile::tempdir().unwrap();
+        let _guard = crate::EnvGuard::set(crate::cache::CACHE_DIR_ENV_KEY, dir.path().as_os_str());
+
+        let queued = generation();
+        assert_eq!(remove_all_scene_modes().removed, 0);
+        // 这里就是「登出后才开始跑的那次写」：代数对不上，一个字都不写。
+        save_scene_modes(LOGIN, &scenes(), queued).unwrap();
+        assert_eq!(load_scene_modes(LOGIN), SceneModesLoad::Missing);
+
+        // 新代数下照常能写：清理不该把之后的正常保存一起挡掉。
+        save_scene_modes(LOGIN, &scenes(), generation()).unwrap();
+        assert!(matches!(load_scene_modes(LOGIN), SceneModesLoad::Fresh(..)));
     }
 
     #[test]

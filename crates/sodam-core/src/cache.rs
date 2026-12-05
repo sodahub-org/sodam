@@ -76,14 +76,26 @@ pub(crate) fn identity_fingerprint(domain: &str, identity: &str) -> Option<Strin
 
 /// 清掉 `dir` 里残留的 `*.part` 临时文件。`accept` 只放行自己那一族的名字：
 /// 同一个目录里可能还有别人的临时文件（贡献者图、听歌模式快照），别误伤。
-pub(crate) fn sweep_orphaned_parts(dir: &Path, accept: impl Fn(&str) -> bool) {
+///
+/// 只清放了 `min_age` 以上的：另一个写者可能正写到一半，删掉它这次就白写了。
+/// 调用方按自己的写入节奏给这个数（贡献者图取 0，它一次只写一个文件）。
+pub(crate) fn sweep_orphaned_parts(dir: &Path, min_age: Duration, accept: impl Fn(&str) -> bool) {
+    let now = SystemTime::now();
     if let Ok(entries) = std::fs::read_dir(dir) {
         for entry in entries.flatten() {
             let file_name = entry.file_name();
             let name = file_name.to_str().unwrap_or_default();
-            if name.ends_with(".part") && accept(name) {
-                let _ = std::fs::remove_file(entry.path());
+            if !name.ends_with(".part") || !accept(name) {
+                continue;
             }
+            let modified = entry.metadata().and_then(|meta| meta.modified());
+            match modified {
+                Ok(modified) if !aged_out(modified, min_age, now) => continue,
+                Ok(_) => {}
+                // 读不出 mtime 的照旧清：多半是上次崩溃留下的，留着也没用。
+                Err(_) => {}
+            }
+            let _ = std::fs::remove_file(entry.path());
         }
     }
 }
