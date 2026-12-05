@@ -8454,12 +8454,27 @@ mod scene_modes_gate_tests {
             "有快照时失败只提醒一句，不回失败终态"
         );
         assert!(
-            body.contains("SceneModesState::Failed"),
+            body.contains("self.fail_scene_modes()"),
             "没快照时仍要落到可重试的失败终态"
         );
+
+        // 失败终态的具体写法收在 fail_scene_modes 里：列表、来源、状态一处改完。
+        let fail = source
+            .split("fn fail_scene_modes")
+            .nth(1)
+            .expect("fail_scene_modes 应当存在");
+        let fail = &fail[..fail.find("\n    fn ").unwrap_or(fail.len())];
         assert!(
-            body.contains("SceneModesOrigin::Empty"),
+            fail.contains("SceneModesState::Failed"),
+            "失败终态要落在 Failed"
+        );
+        assert!(
+            fail.contains("SceneModesOrigin::Empty"),
             "种子只是占位，失败时要跟列表一起收起"
+        );
+        assert!(
+            fail.contains("Arc::new(Vec::new())"),
+            "失败时列表要清空，不能留占位"
         );
     }
 
