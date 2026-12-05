@@ -485,15 +485,7 @@ pub fn remove_contributors_svg() -> bool {
 /// 没有别的清扫会碰它。图本体不带 `.part` 尾巴，不会被误伤；清到正在写
 /// 的那个，写者就换不上了，图照常显示。
 fn sweep_orphaned_parts_in(root: &Path) {
-    if let Ok(entries) = std::fs::read_dir(root) {
-        for entry in entries.flatten() {
-            let file_name = entry.file_name();
-            let name = file_name.to_str().unwrap_or_default();
-            if name.starts_with(CONTRIBUTORS_FILE_NAME) && name.ends_with(".part") {
-                let _ = std::fs::remove_file(entry.path());
-            }
-        }
-    }
+    crate::cache::sweep_orphaned_parts(root, |name| name.starts_with(CONTRIBUTORS_FILE_NAME));
 }
 
 fn remove_contributors_svg_in(root: &Path) -> bool {

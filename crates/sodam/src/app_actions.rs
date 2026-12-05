@@ -2049,10 +2049,6 @@ impl Root {
                                 // `refresh_account` 里，但账号信息读取失败时拿不到
                                 // 新身份，这里先保守作废。
                                 root.invalidate_identity_conclusions();
-                                // 新 Cookie 已生效，旧账号 id 不能再和它配对；范围缺失时按放行处理。
-                                // 必须在下面的 `load_scenes` 之前清：听歌模式要按账号读盘上快照，
-                                // 拿着旧 id 会先把上一个账号的清单亮给新登录的人（#394）。
-                                root.account = None;
                                 // 听歌模式同样按账号给：登录前留下的模式、探索卡和
                                 // 失败终态不能带进新会话，在飞的请求也按序号丢掉。
                                 root.reset_scene_state();
@@ -2061,6 +2057,8 @@ impl Root {
                                 if root.nav == Nav::Scenes {
                                     root.load_scenes(cx);
                                 }
+                                // 新 Cookie 已生效，旧账号 id 不能再和它配对；范围缺失时按放行处理。
+                                root.account = None;
                                 if root.nav == Nav::Settings {
                                     root.refresh_upgrade_estimate(cx);
                                 }
@@ -2713,6 +2711,7 @@ impl Root {
     /// 成功后自己写一句「常用模式已更新」。普通进页由探索卡那条收尾状态行。
     fn start_scene_modes_request(&mut self, retry: bool, cx: &mut Context<Self>) {
         self.scene_modes_state = SceneModesState::Loading;
+        self.scene_modes_refresh_failed = false;
         self.scene_modes_seq = self.scene_modes_seq.wrapping_add(1);
         let request_seq = self.scene_modes_seq;
         // 手上什么都没有：先把「熟悉 / 新鲜」亮出来，请求再慢也不挡首屏。
@@ -2822,6 +2821,7 @@ impl Root {
             .collect();
         self.scenes = Arc::new(modes);
         self.scene_modes_origin = origin;
+        self.scene_modes_refresh_failed = false;
         self.sync_scenes_list();
         self.ensure_covers(&covers, cx);
     }
@@ -2857,6 +2857,15 @@ impl Root {
             }
         })
         .detach();
+    }
+
+    /// 落到「常用模式暂不可用」：列表、来源、状态一起收，别只改一半。
+    fn fail_scene_modes(&mut self) {
+        self.scene_modes_state = SceneModesState::Failed;
+        self.scene_modes_origin = SceneModesOrigin::Empty;
+        self.scene_modes_refresh_failed = false;
+        self.scenes = Arc::new(Vec::new());
+        self.sync_scenes_list();
     }
 
     /// 模式结果落回：成功就换列表刷封面并落快照；失败看手上有没有旧内容。
@@ -2907,12 +2916,12 @@ impl Root {
                 let message = self.failure_text("读取听歌模式失败", &err, REMOTE_TEXT);
                 self.notify_warning_once("scenes-load-failed", message);
                 if keep_snapshot {
+                    // 列表留着，但把「这次没换成」记下来：页头据此给一颗重试，
+                    // 否则整个会话都没有再拉一次的入口（#394）。
+                    self.scene_modes_refresh_failed = true;
                     self.scene_modes_state = SceneModesState::Ready;
                 } else {
-                    self.scene_modes_state = SceneModesState::Failed;
-                    self.scenes = Arc::new(Vec::new());
-                    self.scene_modes_origin = SceneModesOrigin::Empty;
-                    self.sync_scenes_list();
+                    self.fail_scene_modes();
                 }
             }
         }
@@ -4052,6 +4061,7 @@ impl Root {
         self.scene_cards = Arc::new(Vec::new());
         self.scene_modes_state = SceneModesState::Idle;
         self.scene_modes_origin = SceneModesOrigin::Empty;
+        self.scene_modes_refresh_failed = false;
         self.loading_scene_cards = false;
         self.scene_cards_failed = false;
         self.sync_scenes_list();

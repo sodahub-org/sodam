@@ -86,48 +86,25 @@ fn save_scene_modes_in(root: &Path, login_key: &str, scenes: &[SceneItem]) -> st
     .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))?;
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
-        sweep_orphaned_parts_in(parent);
+        crate::cache::sweep_orphaned_parts(parent, |_| true);
     }
     write_cache_file_atomic(&path, &bytes)
 }
 
-/// 删掉这台机器上所有账号的常用模式快照，返回删了几个文件。
+/// 删掉这台机器上所有账号的常用模式快照，返回这轮清空的账。
 ///
 /// 登出时按整目录清，不按单个 Cookie 摘要找：登出流程走到清理那一步时 Cookie
 /// 已经从内存里摘掉了，算不出键；而且留着的也只是缓存，删多一份的代价只是
 /// 下次多等一条请求（#394）。
-pub fn remove_all_scene_modes() -> usize {
-    remove_all_scene_modes_in(&crate::cache::root_dir())
-}
-
-fn remove_all_scene_modes_in(root: &Path) -> usize {
-    let dir = root.join(SCENE_MODES_DIR);
-    let Ok(entries) = std::fs::read_dir(&dir) else {
-        return 0;
-    };
-    let mut removed = 0;
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if path.is_file() && std::fs::remove_file(&path).is_ok() {
-            removed += 1;
-        }
-    }
+///
+/// 走 [`crate::cache::clear_subdir`] 而不是自己枚举：`scenes` 要是指向别处的
+/// 软链，自己删就成了删别人的树；被拒/读不全也要如实报给「清空缓存」。
+pub fn remove_all_scene_modes() -> crate::cache::ClearReport {
+    let dir = crate::cache::root_dir().join(SCENE_MODES_DIR);
+    let report = crate::cache::clear_subdir(&dir);
+    // 清完是空目录就收掉；删不掉不算问题，下次写入会直接用。
     let _ = std::fs::remove_dir(&dir);
-    removed
-}
-
-/// 进程在换文件途中被干掉会留下 `.part`；这个目录没有别的清扫会碰它。
-/// 清到正在写的那一个也没关系：这次写失败只记日志，下次刷新会重来（#342 同款）。
-fn sweep_orphaned_parts_in(dir: &Path) {
-    if let Ok(entries) = std::fs::read_dir(dir) {
-        for entry in entries.flatten() {
-            let file_name = entry.file_name();
-            let name = file_name.to_str().unwrap_or_default();
-            if name.ends_with(".part") {
-                let _ = std::fs::remove_file(entry.path());
-            }
-        }
-    }
+    report
 }
 
 fn scene_modes_path_in(root: &Path, login_key: &str) -> Option<PathBuf> {
@@ -275,20 +252,21 @@ mod tests {
 
     #[test]
     fn removing_all_clears_every_login() {
+        let _lock = crate::env_test_lock();
         let dir = tempfile::tempdir().unwrap();
-        stored(dir.path(), LOGIN, &scenes(), 0);
-        stored(dir.path(), OTHER_LOGIN, &scenes(), 0);
-        assert_eq!(remove_all_scene_modes_in(dir.path()), 2);
-        assert_eq!(
-            load_scene_modes_in(dir.path(), LOGIN),
-            SceneModesLoad::Missing
-        );
-        assert_eq!(
-            load_scene_modes_in(dir.path(), OTHER_LOGIN),
-            SceneModesLoad::Missing
-        );
+        let _guard = crate::EnvGuard::set(crate::cache::CACHE_DIR_ENV_KEY, dir.path().as_os_str());
+        save_scene_modes(LOGIN, &scenes()).unwrap();
+        save_scene_modes(OTHER_LOGIN, &scenes()).unwrap();
+
+        let report = remove_all_scene_modes();
+        assert_eq!(report.removed, 2);
+        assert!(!report.incomplete);
+        assert_eq!(report.refused, 0);
+        assert_eq!(load_scene_modes(LOGIN), SceneModesLoad::Missing);
+        assert_eq!(load_scene_modes(OTHER_LOGIN), SceneModesLoad::Missing);
+
         // 再删一次不报错：登出流程重入不该炸。
-        assert_eq!(remove_all_scene_modes_in(dir.path()), 0);
+        assert_eq!(remove_all_scene_modes().removed, 0);
     }
 
     #[test]

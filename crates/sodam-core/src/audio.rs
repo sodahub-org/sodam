@@ -1015,9 +1015,9 @@ pub fn clear_cache() -> crate::cache::ClearReport {
     let contributors = usize::from(crate::contributors::remove_contributors_svg());
     let scene_modes = crate::scene_cache::remove_all_scene_modes();
     crate::cache::ClearReport {
-        removed: audio.removed + covers.removed + contributors + scene_modes,
-        incomplete: audio.incomplete || covers.incomplete,
-        refused: audio.refused + covers.refused,
+        removed: audio.removed + covers.removed + contributors + scene_modes.removed,
+        incomplete: audio.incomplete || covers.incomplete || scene_modes.incomplete,
+        refused: audio.refused + covers.refused + scene_modes.refused,
     }
 }
 

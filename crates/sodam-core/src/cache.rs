@@ -74,6 +74,20 @@ pub(crate) fn identity_fingerprint(domain: &str, identity: &str) -> Option<Strin
     ]))
 }
 
+/// 清掉 `dir` 里残留的 `*.part` 临时文件。`accept` 只放行自己那一族的名字：
+/// 同一个目录里可能还有别人的临时文件（贡献者图、听歌模式快照），别误伤。
+pub(crate) fn sweep_orphaned_parts(dir: &Path, accept: impl Fn(&str) -> bool) {
+    if let Ok(entries) = std::fs::read_dir(dir) {
+        for entry in entries.flatten() {
+            let file_name = entry.file_name();
+            let name = file_name.to_str().unwrap_or_default();
+            if name.ends_with(".part") && accept(name) {
+                let _ = std::fs::remove_file(entry.path());
+            }
+        }
+    }
+}
+
 /// 账号与会员状态的稳定本地区分指纹；不落原始账号 ID 或 Cookie，但可被枚举，不是匿名化或安全哈希。
 pub fn unknown_probe_scope(user_id: Option<&str>, is_vip: Option<bool>) -> Option<String> {
     let user_id = user_id?.trim();

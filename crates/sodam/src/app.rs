@@ -595,6 +595,8 @@ pub struct Root {
     pub scene_modes_state: SceneModesState,
     /// 这排模式此刻显示的是快照、种子还是服务端结果：失败时决定保不保列表。
     pub(crate) scene_modes_origin: SceneModesOrigin,
+    /// 上一次「已经在看旧内容、换新失败」：页头据此亮一颗重试（#394）。
+    pub(crate) scene_modes_refresh_failed: bool,
     /// 模式请求序号：登出 / 换号后，在飞的回调按序号丢弃，不能把旧账号的模式写回来。
     scene_modes_seq: u64,
     /// 探索卡请求序号：与模式各记各的，谁先回来谁先落，互不挡住对方。
@@ -1099,6 +1101,7 @@ impl Root {
             scenes: Arc::new(Vec::new()),
             scene_modes_state: SceneModesState::Idle,
             scene_modes_origin: SceneModesOrigin::Empty,
+            scene_modes_refresh_failed: false,
             scene_modes_seq: 0,
             scene_cards_seq: 0,
             scene_cards: Arc::new(Vec::new()),
