@@ -37,7 +37,7 @@ use sodam_core::upgrade::{
 use sodam_core::Settings;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::SystemTime;
 
@@ -54,10 +54,10 @@ use sodam_core::scene_cache::SceneModesLoad;
 /// 登出这一路还没走完的件数挂在 `Root::scene_cleanup_pending` 上：退出闸门等它归零。
 ///
 /// 用 Drop 而不是在任务末尾减：任务被取消时也得减，否则退出会白等到超时。
-struct SceneCleanupGuard(std::sync::Arc<std::sync::atomic::AtomicUsize>);
+struct SceneCleanupGuard(Arc<AtomicUsize>);
 
 impl SceneCleanupGuard {
-    fn begin(pending: &std::sync::Arc<std::sync::atomic::AtomicUsize>) -> Self {
+    fn begin(pending: &Arc<AtomicUsize>) -> Self {
         pending.fetch_add(1, Ordering::AcqRel);
         Self(pending.clone())
     }
@@ -3997,7 +3997,7 @@ impl Root {
             .sign_out(logout_snapshot, expected_cookie);
         self.logout_in_flight = true;
         // 点下去就记进退出闸门的账：落盘、清界面、删旧身份快照都算这一件。
-        // 只在落盘回调里记的话，「点完登出立刻退」会从缝里漏掉（#394 审计）。
+        // 只在落盘回调里记的话，「点完登出立刻退」会从缝里漏掉。
         let quit_guard = SceneCleanupGuard::begin(&self.scene_cleanup_pending);
         // 慢盘时保存要等一会儿，先给一句反馈，别让点击看起来没反应。
         self.set_status_text(self.tr("正在退出登录…"));
@@ -8653,6 +8653,26 @@ mod queue_switch_callback_tests {
         // 撞上被改掉的全局。
         theme::set_theme(ThemeKind::Dark);
         root
+    }
+
+    /// 点登出就先记一笔退出账：落盘还没回来时，退出闸门也得看得见。
+    ///
+    /// 只在落盘回调里记的话，「点完登出立刻退」会从缝里漏掉，旧身份的快照留在盘上。
+    #[gpui::test]
+    async fn logout_books_the_quit_wait_before_the_save_returns(cx: &mut TestAppContext) {
+        let root = open_root(cx);
+        let pending = cx.update_entity(&root, |root, cx| {
+            root.logout(cx);
+            root.scene_cleanup_pending.clone()
+        });
+        assert!(
+            pending.load(Ordering::Acquire) > 0,
+            "落盘还没回来就得记上这一笔，否则点完立刻退会漏删旧身份的缓存"
+        );
+        assert!(
+            cx.update_entity(&root, |root, _| root.logout_in_flight),
+            "点登出要进排队态"
+        );
     }
 
     /// 等音频线程把音量命令取走（快照是异步更新的），最多等两秒。

@@ -17,6 +17,7 @@ use std::sync::Mutex;
 use std::time::{Duration, SystemTime};
 
 use crate::cache::{aged_out, identity_fingerprint, write_cache_file_atomic};
+use crate::log_outlet::{log_event, LogLevel, LogTopic};
 use crate::models::SceneItem;
 
 /// 快照算新鲜多久。满这个时长后进页才值得再打一条签名请求。
@@ -131,7 +132,7 @@ fn save_scene_modes_in(root: &Path, login_key: &str, scenes: &[SceneItem]) -> st
 ///
 /// 给「清空缓存」用：用户要的就是整份清掉，不分账号。
 /// 登出只清离开的那一份，走 [`remove_scene_modes_for`]——按目录清会把同一个
-/// 缓存根下别的账号刚写的快照一起带走（#394 审计）。
+/// 缓存根下别的账号刚写的快照一起带走。
 ///
 /// 走 [`crate::cache::clear_subdir`] 而不是自己枚举：`scenes` 要是指向别处的
 /// 软链，自己删就成了删别人的树；被拒/读不全也要如实报给「清空缓存」。
@@ -150,7 +151,7 @@ pub fn remove_all_scene_modes() -> crate::cache::ClearReport {
 /// 删掉某个登录身份的快照。
 ///
 /// 登出只清离开的那一份：同一个缓存根下可能刚有别的账号写了自己的快照，
-/// 按整目录清会把人家的一起带走（#394 审计）。登出流程手里有旧 Cookie，
+/// 按整目录清会把人家的一起带走。登出流程手里有旧 Cookie，
 /// 所以键算得出来；算不出来（Cookie 已经被摘掉）就什么都不做。
 ///
 /// 走和写盘同一把写锁：排队的旧写盘要么在锁外被代数挡掉，要么在锁内写完、
@@ -168,10 +169,11 @@ pub fn remove_scene_modes_for(login_key: &str) {
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
         Err(error) => {
             let error = error.to_string();
-            crate::cache::log_rejected(
+            log_event(
+                LogLevel::Warn,
+                LogTopic::App,
                 "scenes_modes_cleanup_remove_failed",
-                "logout",
-                Some(error.as_str()),
+                &[("reason", "logout"), ("error", error.as_str())],
             );
         }
     }
@@ -377,7 +379,7 @@ mod tests {
         assert!(path.exists(), "别的版本写的快照不能删");
     }
 
-    /// 登出只删离开身份那一份：同一个缓存根下别的账号的快照要留着（#394 审计）。
+    /// 登出只删离开身份那一份：同一个缓存根下别的账号的快照要留着。
     #[test]
     fn removing_one_login_keeps_the_other() {
         let _lock = crate::env_test_lock();
@@ -405,6 +407,20 @@ mod tests {
             !dir.path().join(SCENE_MODES_DIR).exists(),
             "一份不剩就该收掉空目录"
         );
+    }
+
+    /// 删不掉（比如同名目录）只记一条日志：不 panic，也别把别的东西带走。
+    #[test]
+    fn a_snapshot_that_cannot_be_removed_is_only_logged() {
+        let _lock = crate::env_test_lock();
+        let dir = tempfile::tempdir().unwrap();
+        let _guard = crate::EnvGuard::set(crate::cache::CACHE_DIR_ENV_KEY, dir.path().as_os_str());
+
+        let path = scene_modes_path_in(dir.path(), LOGIN).unwrap();
+        std::fs::create_dir_all(&path).unwrap();
+
+        remove_scene_modes_for(LOGIN);
+        assert!(path.is_dir(), "删不掉的目标要原地留着，日志里记一笔就够");
     }
 
     #[test]
