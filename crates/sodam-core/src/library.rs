@@ -277,7 +277,7 @@ pub fn scene_modes_seed() -> Vec<SceneItem> {
     ]
 }
 
-/// 官方听歌模式页常用模式：本地“熟悉/新鲜” + feed_mode 第一组前 6 项。
+/// 官方听歌模式页常用模式：本地“熟悉/新鲜” + feed_mode 里服务端下发的全部模式。
 pub fn scene_modes(session: &Session) -> anyhow::Result<Vec<SceneItem>> {
     let mode = session
         .soda()

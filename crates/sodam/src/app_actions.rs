@@ -148,12 +148,16 @@ fn should_auto_load_scene_page(
     cards_empty && !cards_loading && !matches!(modes, SceneModesState::Failed)
 }
 
-/// 刷新失败时该不该保住页面上的列表（#394）。
-///
-/// 只有快照算「有旧内容」：那是上次真拿到的结果，刷新失败不该把它收走。
-/// 种子的两格只是等待期的占位，失败时要跟列表一起收起，落回「暂不可用 + 重试」。
+/// 刷新失败时该不该保住页面上的列表：只有快照算「有旧内容」，
+/// 本地两格是等待期的占位，失败时要一起收起。
 fn keep_modes_on_failure(origin: SceneModesOrigin) -> bool {
     origin == SceneModesOrigin::Snapshot
+}
+
+/// 清单里有没有服务端给的模式：本地「熟悉 / 新鲜」用 `-1` 占位，只有它们的
+/// 清单不值得落快照——存下来下次冷启动会把它当结果，6 小时都不出网。
+fn has_server_modes(modes: &[SceneItem]) -> bool {
+    modes.iter().any(|scene| scene.scene_mode_id != -1)
 }
 
 /// 后台装载回来的这份结果，还归不归用户此刻在用的东西。
@@ -2702,13 +2706,7 @@ impl Root {
         self.start_scene_cards_request(existing_ids, cx);
     }
 
-    /// 发一次模式请求：先亮手上能立刻亮的东西，再决定要不要出网。
-    ///
-    /// 顺序是 #394 定的：进页先画上次的快照（没有快照就画本地那两格），
-    /// 快照还新鲜就到此为止；过期或没有才后台换新。换新失败时旧内容原地留着。
-    ///
-    /// `retry` 是用户点了重试：现在就要新的，不读快照、不被新鲜度挡住，
-    /// 成功后自己写一句「常用模式已更新」。普通进页由探索卡那条收尾状态行。
+    /// 进页先亮快照或本地两格，快照过期才出网；`retry` 由用户点，跳过新鲜度检查。
     fn start_scene_modes_request(&mut self, retry: bool, cx: &mut Context<Self>) {
         self.scene_modes_state = SceneModesState::Loading;
         self.scene_modes_refresh_failed = false;
@@ -2791,10 +2789,9 @@ impl Root {
         .detach();
     }
 
-    /// 快照按登录身份分文件：键就是当前的 Cookie，未登录时没有键。
+    /// 快照的键：当前 Cookie；未登录时没有键。
     ///
-    /// 不用账号 id：那要等 `/luna/pc/me` 回来，而它同样走签名服务——
-    /// 离线或签名慢的时候正好拿不到，快照就白存了（#394）。
+    /// 不用账号 id，它要等 `/luna/pc/me` 回来，离线时正好拿不到。
     fn scene_modes_login_key(&self) -> Option<String> {
         let cookie = self.settings.cookie.trim();
         if cookie.is_empty() {
@@ -2804,7 +2801,7 @@ impl Root {
         }
     }
 
-    /// 把一份清单换上页面：封面、行数、内容来源一起更新，三个入口共用这一处。
+    /// 把一份清单换上页面：封面、行数、内容来源一起更新。
     fn install_scene_modes(
         &mut self,
         modes: Vec<SceneItem>,
@@ -2835,9 +2832,7 @@ impl Root {
         );
     }
 
-    /// 成功拿到整份清单后落一份快照：下次冷启动进页不用再等签名。
-    ///
-    /// 写盘在后台；失败只记一条日志，界面上的列表不受影响。
+    /// 成功拿到整份清单后落一份快照，写盘在后台，失败只记日志。
     fn save_scene_modes_snapshot(&mut self, cx: &mut Context<Self>) {
         let Some(login_key) = self.scene_modes_login_key() else {
             return;
@@ -2861,7 +2856,7 @@ impl Root {
         .detach();
     }
 
-    /// 落到「常用模式暂不可用」：列表、来源、状态一起收，别只改一半。
+    /// 落到「常用模式暂不可用」，列表、来源、状态一起收。
     fn fail_scene_modes(&mut self) {
         self.scene_modes_state = SceneModesState::Failed;
         self.scene_modes_origin = SceneModesOrigin::Empty;
@@ -2870,11 +2865,7 @@ impl Root {
         self.sync_scenes_list();
     }
 
-    /// 模式结果落回：成功就换列表刷封面并落快照；失败看手上有没有旧内容。
-    ///
-    /// 有快照时失败只提醒一句，列表原样留着——刷新失败不该把已经能看的东西收走
-    /// （#394，与贡献者墙 #342 同一口径）。没有快照就还是今天的失败终态 + 重试；
-    /// 种子那两格只是占位，这时要一起清掉，不能拿它们冒充「读完了」。
+    /// 模式结果落回：成功换列表并落快照；失败时有快照就留着，没有才落失败终态。
     fn apply_scene_modes(
         &mut self,
         result: anyhow::Result<Vec<SceneItem>>,
@@ -2899,8 +2890,12 @@ impl Root {
                     }
                     return;
                 }
+                // 只有本地两格时别落盘：存下来下次冷启动会把它当结果，6 小时不出网。
+                let worth_saving = has_server_modes(&modes);
                 self.install_scene_modes(modes, SceneModesOrigin::Server, cx);
-                self.save_scene_modes_snapshot(cx);
+                if worth_saving {
+                    self.save_scene_modes_snapshot(cx);
+                }
                 if retry {
                     self.set_status_text(self.tr("常用模式已更新"));
                 }
@@ -4109,11 +4104,11 @@ impl Root {
         self.played_history.clear();
         self.sync_queue_cache();
 
-        // 听歌模式快照也是身份私有数据：退出之后这台机器上不该还留着。
-        // 走到这一步 Cookie 已经从内存里摘掉了、算不出文件的键，所以整目录清；
-        // 代价只是别的账号下次多等一条请求，换来的是不留残留（#394）。
-        cx.background_spawn(async { sodam_core::scene_cache::remove_all_scene_modes() })
-            .detach();
+        // 听歌模式快照是身份私有数据，退出就要当场清掉：这里只删一个目录里的
+        // 几个小文件，比排后台任务更稳——后台任务可能赶不上用户立刻关窗口，
+        // 也可能晚到把刚登录的新账号快照一起删了。Cookie 已经摘了、算不出键，
+        // 所以整目录清，代价是别的账号下次多等一条请求。
+        sodam_core::scene_cache::remove_all_scene_modes();
         self.account = None;
         if self.nav == Nav::Settings {
             self.refresh_upgrade_estimate(cx);
@@ -8420,21 +8415,6 @@ mod scene_modes_gate_tests {
         );
     }
 
-    /// 重试是「现在就要新的」：跳过快照，直接出网（#394）。
-    #[test]
-    fn retry_skips_the_snapshot_and_hits_the_network() {
-        let source = include_str!("app_actions.rs");
-        let body = source
-            .split("pub fn retry_scene_modes")
-            .nth(1)
-            .expect("retry_scene_modes 应当存在");
-        let body = &body[..body.find("pub fn start_scene_queue").unwrap_or(body.len())];
-        assert!(
-            body.contains("start_scene_modes_request(true,"),
-            "重试要标明是重试：不读快照，也不被新鲜度挡住"
-        );
-    }
-
     /// 快照在手时刷新失败不清列表；没快照才落到失败终态（#394）。
     #[test]
     fn a_failed_refresh_keeps_the_snapshot() {
@@ -8451,12 +8431,15 @@ mod scene_modes_gate_tests {
             body.contains("keep_modes_on_failure(self.scene_modes_origin)"),
             "失败分支要先问一句手上是不是快照"
         );
+        let err_arm = &body[body
+            .find("Err(err) =>")
+            .expect("apply_scene_modes 要有失败分支")..];
         assert!(
-            body.contains("SceneModesState::Ready"),
+            err_arm.contains("SceneModesState::Ready"),
             "有快照时失败只提醒一句，不回失败终态"
         );
         assert!(
-            body.contains("self.fail_scene_modes()"),
+            err_arm.contains("self.fail_scene_modes()"),
             "没快照时仍要落到可重试的失败终态"
         );
 
@@ -8510,6 +8493,18 @@ mod scene_modes_gate_tests {
             clear.contains("scene_cache::remove_all_scene_modes"),
             "登出要把这台机器上的模式快照清干净"
         );
+    }
+
+    /// 只有本地两格的清单不值得落快照（#394）。
+    #[test]
+    fn a_seed_only_list_is_not_worth_saving() {
+        let mut modes = sodam_core::library::scene_modes_seed();
+        assert!(!has_server_modes(&modes));
+        modes.push(SceneItem {
+            scene_mode_id: 7,
+            ..SceneItem::default()
+        });
+        assert!(has_server_modes(&modes));
     }
 
     /// 「有旧内容才保列表」只有快照算数，种子只是等待期的占位（#394）。

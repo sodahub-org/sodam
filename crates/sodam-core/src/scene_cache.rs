@@ -1,15 +1,15 @@
-//! 听歌模式「常用模式」的盘上快照（#394）。
+//! 听歌模式「常用模式」的盘上快照。
 //!
-//! 冷启动第一次进听歌模式页要等两条签名请求，而模式清单本身变得很慢。这里把
-//! 上次成功拿到的整份清单落到缓存根下：进页先亮快照，过期了再后台换新。
-//! shape 跟贡献者墙（#342）一致——单文件、mtime 就是「拿到时刻」、坏文件读一次
-//! 就删，失败只影响这次换新，绝不碰已经能显示的内容。
+//! 存哪：`<缓存根>/scenes/<登录身份指纹>.json`，单文件整份覆盖。
+//! 键是什么：登录 Cookie 的两路 FNV-1a 摘要。原值不落盘、不进日志，也不能拿来登录。
+//! 多久算新鲜：6 小时。没满就进页直接用，满了先显示旧的再后台换新。
+//! 什么时候删：内容不合格、整目录清理（登出、「清空缓存」）、格式版本对不上就不再用。
 //!
-//! 分文件用**登录 Cookie 的摘要**做键，不用账号 id：账号 id 要等 `/luna/pc/me`
-//! 回来才知道，而那条请求同样走签名服务——离线或签名服务慢时正好拿不到，
-//! 快照就白存了。Cookie 在本地配置里一直有，冷启动当场就能算键。摘要只是两路
-//! FNV-1a 的十六进制，原值不落盘、不进日志，也不能拿来登录；换账号/重新登录
-//! 都是新 Cookie，自然换键，不会读到上一个账号的清单。
+//! 不用账号 id 做键：它要等 `/luna/pc/me` 回来才知道，而那条请求同样走签名服务，
+//! 离线或签名慢的时候正好拿不到。Cookie 在本地配置里一直有，冷启动当场能算。
+//!
+//! 换 Cookie 但没走登出（重新扫码、环境变量变了）会留一份没人再读的旧文件，
+//! 一份几 KB，下次「清空缓存」时一起删掉。
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -17,7 +17,6 @@ use std::sync::Mutex;
 use std::time::{Duration, SystemTime};
 
 use crate::cache::{aged_out, identity_fingerprint, write_cache_file_atomic};
-use crate::log_outlet::{log_event, LogLevel, LogTopic};
 use crate::models::SceneItem;
 
 /// 快照算新鲜多久。满这个时长后进页才值得再打一条签名请求。
@@ -154,15 +153,22 @@ fn read_snapshot(path: &Path) -> Option<(Vec<SceneItem>, SystemTime)> {
     let meta = std::fs::metadata(path).ok()?;
     if meta.len() == 0 || meta.len() > MAX_SNAPSHOT_BYTES {
         let reason = if meta.len() == 0 { "empty" } else { "oversize" };
-        reject(path, reason, None);
+        reject(path, reason, None, Some(&meta));
         return None;
     }
-    let modified = meta.modified().ok()?;
+    let modified = match meta.modified() {
+        Ok(modified) => modified,
+        Err(err) => {
+            let error = err.to_string();
+            reject(path, "no_mtime", Some(error.as_str()), Some(&meta));
+            return None;
+        }
+    };
     let bytes = match std::fs::read(path) {
         Ok(bytes) => bytes,
         Err(err) => {
             let error = err.to_string();
-            reject(path, "read_error", Some(error.as_str()));
+            reject(path, "read_error", Some(error.as_str()), Some(&meta));
             return None;
         }
     };
@@ -170,12 +176,13 @@ fn read_snapshot(path: &Path) -> Option<(Vec<SceneItem>, SystemTime)> {
         Ok(parsed) => parsed,
         Err(err) => {
             let error = err.to_string();
-            reject(path, "parse_error", Some(error.as_str()));
+            reject(path, "parse_error", Some(error.as_str()), Some(&meta));
             return None;
         }
     };
     if parsed.version != SNAPSHOT_VERSION {
-        reject(path, "version", None);
+        // 不删：可能是更新版本的程序写的，人家还要用。这次当没命中就行。
+        crate::cache::log_rejected("scenes_modes_cache_rejected", "version", None);
         return None;
     }
     if parsed.scenes.is_empty()
@@ -184,27 +191,24 @@ fn read_snapshot(path: &Path) -> Option<(Vec<SceneItem>, SystemTime)> {
             .iter()
             .any(|scene| scene.text.trim().is_empty() || scene.sub_queue_type.trim().is_empty())
     {
-        reject(path, "content", None);
+        reject(path, "content", None, Some(&meta));
         return None;
     }
     Some((parsed.scenes, modified))
 }
 
 /// 不合格的文件读一次就删：留着只会每次进页都读满再拒，白等一轮 IO。
-fn reject(path: &Path, reason: &str, error: Option<&str>) {
-    match error {
-        Some(error) => log_event(
-            LogLevel::Warn,
-            LogTopic::App,
-            "scenes_modes_cache_rejected",
-            &[("reason", reason), ("error", error)],
-        ),
-        None => log_event(
-            LogLevel::Warn,
-            LogTopic::App,
-            "scenes_modes_cache_rejected",
-            &[("reason", reason)],
-        ),
+///
+/// 只删「刚才读到的那一份」：期间被别的写者换掉的新文件不能算在它头上。
+fn reject(path: &Path, reason: &str, error: Option<&str>, seen: Option<&std::fs::Metadata>) {
+    crate::cache::log_rejected("scenes_modes_cache_rejected", reason, error);
+    if let Some(seen) = seen {
+        let same = std::fs::metadata(path)
+            .map(|now| now.len() == seen.len() && now.modified().ok() == seen.modified().ok())
+            .unwrap_or(false);
+        if !same {
+            return;
+        }
     }
     let _ = std::fs::remove_file(path);
 }
@@ -301,6 +305,37 @@ mod tests {
 
         // 再删一次不报错：登出流程重入不该炸。
         assert_eq!(remove_all_scene_modes().removed, 0);
+    }
+
+    /// 0 字节 / 超上限 / 版本对不上：前两种读一次就删，版本对不上的留给新版本用。
+    #[test]
+    fn unreadable_snapshots_are_cleaned_up() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = stored(dir.path(), LOGIN, &scenes(), 0);
+
+        std::fs::write(&path, b"").unwrap();
+        assert_eq!(
+            load_scene_modes_in(dir.path(), LOGIN),
+            SceneModesLoad::Missing
+        );
+        assert!(!path.exists(), "0 字节的文件留着只会每次白读");
+
+        std::fs::write(&path, vec![b'{'; MAX_SNAPSHOT_BYTES as usize + 1]).unwrap();
+        assert_eq!(
+            load_scene_modes_in(dir.path(), LOGIN),
+            SceneModesLoad::Missing
+        );
+        assert!(!path.exists(), "超上限的文件不该反复读进内存");
+
+        // 新版本写的文件：当没命中，但不删——人家还要用。
+        save_scene_modes_in(dir.path(), LOGIN, &scenes()).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        std::fs::write(&path, text.replace("\"version\":1", "\"version\":2")).unwrap();
+        assert_eq!(
+            load_scene_modes_in(dir.path(), LOGIN),
+            SceneModesLoad::Missing
+        );
+        assert!(path.exists(), "别的版本写的快照不能删");
     }
 
     #[test]

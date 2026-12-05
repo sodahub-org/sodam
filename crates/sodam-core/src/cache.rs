@@ -41,6 +41,21 @@ impl UnknownProbe {
     }
 }
 
+/// 缓存文件被拒收时记一条 Warn：`reason` 说明为什么拒，`error` 带底层错误（有的话）。
+///
+/// 贡献者图与听歌模式快照共用这一份，免得两个文件各写一遍同样的分支。
+pub(crate) fn log_rejected(event: &str, reason: &str, error: Option<&str>) {
+    match error {
+        Some(error) => log_event(
+            LogLevel::Warn,
+            LogTopic::App,
+            event,
+            &[("reason", reason), ("error", error)],
+        ),
+        None => log_event(LogLevel::Warn, LogTopic::App, event, &[("reason", reason)]),
+    }
+}
+
 /// 两路 FNV-1a 把任意字节压成 32 位十六进制。两路初值不同、同一个质数，
 /// 长度翻倍只为少撞车；它不是密码学哈希，不能当安全边界用。
 pub(crate) fn fnv_lanes_hex(chunks: &[&[u8]]) -> String {
