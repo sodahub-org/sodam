@@ -176,13 +176,36 @@ pub struct AlbumDetail {
 }
 
 /// 听歌模式（场景模式）条目。
-#[derive(Debug, Clone, Default, PartialEq)]
+///
+/// 会落盘成快照，格式版本见 `scene_cache::SNAPSHOT_VERSION`：改字段就得换版本号。
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct SceneItem {
     pub text: String,
     pub entry_type: String,
     pub scene_mode_id: i64,
     pub sub_queue_type: String,
     pub cover: String,
+}
+
+/// 本地拼的模式（熟悉 / 新鲜）用的 id：服务端不会给负数。
+const LOCAL_SEED_ID: i64 = -1;
+
+impl SceneItem {
+    /// 造一条本地模式：没有服务端 id，播放走偏好模式。
+    pub fn local_seed(text: impl Into<String>, sub_queue_type: impl Into<String>) -> Self {
+        Self {
+            text: text.into(),
+            entry_type: "scene_mode".to_string(),
+            scene_mode_id: LOCAL_SEED_ID,
+            sub_queue_type: sub_queue_type.into(),
+            cover: String::new(),
+        }
+    }
+
+    /// 是不是本地拼的那两格（熟悉 / 新鲜）：`scene_mode_id` 是 -1 就是，服务端不给负数。
+    pub fn is_local_seed(&self) -> bool {
+        self.scene_mode_id == LOCAL_SEED_ID
+    }
 }
 
 /// 逐字歌词里的一个字/词。

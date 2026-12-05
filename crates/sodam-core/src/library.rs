@@ -207,11 +207,11 @@ fn recommended_page(
         );
     }
     if let Some(scene) = &source.scene {
-        if scene.scene_mode_id >= 0 {
-            body["feed_preference"] = serde_json::json!({ "scene_mode_id": scene.scene_mode_id });
-        } else {
+        if scene.is_local_seed() {
             body["feed_preference"] =
                 serde_json::json!({ "preference_mode": scene.sub_queue_type });
+        } else {
+            body["feed_preference"] = serde_json::json!({ "scene_mode_id": scene.scene_mode_id });
         }
     }
     let value = session
@@ -254,28 +254,24 @@ pub fn recommended_scene_start(
     Ok(RecommendedStart { source, tracks })
 }
 
-/// 官方听歌模式页常用模式：本地“熟悉/新鲜” + feed_mode 第一组前 6 项。
+/// 官方听歌模式页里不依赖接口的两格：熟悉 / 新鲜。
+///
+/// 它们本来就在本地拼，没理由陪网络请求一起等：进页先亮这两格，
+/// 接口回来了再整份换掉（#394）。以后要加别的本地模式，也只改这一处。
+pub fn scene_modes_seed() -> Vec<SceneItem> {
+    vec![
+        SceneItem::local_seed("熟悉模式", "familiar"),
+        SceneItem::local_seed("新鲜模式", "fresh"),
+    ]
+}
+
+/// 官方听歌模式页常用模式：本地“熟悉/新鲜” + feed_mode 里服务端下发的全部模式。
 pub fn scene_modes(session: &Session) -> anyhow::Result<Vec<SceneItem>> {
     let mode = session
         .soda()
         .feed_mode()
         .map_err(|err| wrap_err("读取听歌模式失败", err))?;
-    let mut local = vec![
-        SceneItem {
-            text: "熟悉模式".to_string(),
-            entry_type: "scene_mode".to_string(),
-            scene_mode_id: -1,
-            sub_queue_type: "familiar".to_string(),
-            cover: String::new(),
-        },
-        SceneItem {
-            text: "新鲜模式".to_string(),
-            entry_type: "scene_mode".to_string(),
-            scene_mode_id: -1,
-            sub_queue_type: "fresh".to_string(),
-            cover: String::new(),
-        },
-    ];
+    let mut local = scene_modes_seed();
     let server = mode
         .feed_mode_block
         .iter()

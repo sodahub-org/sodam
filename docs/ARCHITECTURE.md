@@ -192,6 +192,11 @@ TrackItem + cache path
   真目录」，挡不住「缓存根本身指错」：`SODAM_CACHE_DIR` 指到家目录时，清的仍是
   `<家目录>/audio` 这一层。根下的贡献者图 `contributors.svg` 不走这道闸，它由
   `contributors::remove_contributors_svg` 按缓存根拼固定文件名。
+  听歌模式「常用模式」快照落在 `<缓存根>/scenes/<登录身份指纹>.json`（`scene_cache`）：文件名
+  是登录 Cookie 的两路 FNV-1a 摘要（原值不落盘、不进日志，摘要也不能拿来登录），所以冷启动
+  不用等 `/luna/pc/me` 就能算出来；单文件整份覆盖、mtime 就是拿到时刻、6 小时过期，过期先显
+  旧清单再后台换新，进程内只在首次进页判一次新鲜度（#394）。它不参与音频/封面两棵树的配额
+  淘汰；登出只删离开身份的那份文件（同一个缓存根下别的账号的快照不动），设置页「清空缓存」清空整个 `scenes/`。
   规模基准一条命令：`cargo run --release -p sodam-core --example cache_bench`，造
   1000 / 5000 / 20000 个文件各跑一轮，输出耗时、扫描文件数、删除数、歌曲数、封面数；入口
   `cache::maintain_in` 使用指定临时目录，不碰全局缓存根、不清账本、不写维护日志/mark，也不

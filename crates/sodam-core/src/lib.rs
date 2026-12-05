@@ -25,6 +25,7 @@ pub mod prefetch;
 pub mod quality;
 pub mod queue;
 pub mod quit_gate;
+pub mod scene_cache;
 pub mod session;
 pub mod settings_writer;
 pub mod signers;

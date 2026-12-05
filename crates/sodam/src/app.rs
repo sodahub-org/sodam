@@ -31,7 +31,7 @@ use sodam_core::{
 };
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 gpui::actions!(sodam, [CloseRequested]);
@@ -231,6 +231,23 @@ impl SceneModesState {
     pub fn needs_request(self) -> bool {
         matches!(self, Self::Idle)
     }
+}
+
+/// 页面上这排「常用模式」是哪儿来的（#394）。
+///
+/// 状态机只说请求走到哪一步，这个说此刻显示的内容是谁；两者分开之后，
+/// 请求失败时才知道该不该保住列表：快照是上次真拿到的结果，种子的两格只是占位。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SceneModesOrigin {
+    /// 什么都没有（新登录、刚失败清空）。
+    #[default]
+    Empty,
+    /// 本地的熟悉 / 新鲜，接口还没回来。
+    Seed,
+    /// 上次成功结果的盘上快照。
+    Snapshot,
+    /// 这次请求拿回来的服务端清单。
+    Server,
 }
 
 /// 登录状态机。
@@ -576,6 +593,10 @@ pub struct Root {
     pub scenes: Arc<Vec<SceneItem>>,
     /// 常用模式自己的状态：请求失败要能停留在页面上，不和探索卡混在一起。
     pub scene_modes_state: SceneModesState,
+    /// 这排模式此刻显示的是快照、种子还是服务端结果：失败时决定保不保列表。
+    pub(crate) scene_modes_origin: SceneModesOrigin,
+    /// 上一次「已经在看旧内容、换新失败」：页头据此亮一颗重试（#394）。
+    pub(crate) scene_modes_refresh_failed: bool,
     /// 模式请求序号：登出 / 换号后，在飞的回调按序号丢弃，不能把旧账号的模式写回来。
     scene_modes_seq: u64,
     /// 探索卡请求序号：与模式各记各的，谁先回来谁先落，互不挡住对方。
@@ -736,6 +757,8 @@ pub struct Root {
     /// 退出登录的落盘还在队列里排着：这段时间里再点登出直接忽略，
     /// 免得连点起两次保存、把状态清理跑两遍（#197）。
     pub(crate) logout_in_flight: bool,
+    /// 登出这一路还有几件没走完（落盘后的界面清理、删旧身份快照）：退出闸门等它归零。
+    pub(crate) scene_cleanup_pending: Arc<AtomicUsize>,
     /// 预取管线的挂起状态（规则见 `sodam_core::prefetch`）。
     ///
     /// 与 `prefetch_cooldown_since`（逐曲冷却）正交，也与 `playback_halted`（播放落闸）
@@ -1079,6 +1102,8 @@ impl Root {
             search_keyword: String::new(),
             scenes: Arc::new(Vec::new()),
             scene_modes_state: SceneModesState::Idle,
+            scene_modes_origin: SceneModesOrigin::Empty,
+            scene_modes_refresh_failed: false,
             scene_modes_seq: 0,
             scene_cards_seq: 0,
             scene_cards: Arc::new(Vec::new()),
@@ -1144,6 +1169,7 @@ impl Root {
             last_cache_check: std::time::Instant::now(),
             auth_epoch: 0,
             logout_in_flight: false,
+            scene_cleanup_pending: Arc::new(AtomicUsize::new(0)),
             prefetch_gate: PrefetchGate::default(),
             cache_summary: sodam_core::cache::CacheUsageSummary::default(),
             cache_summary_request_seq: 0,
@@ -2172,14 +2198,23 @@ impl Root {
         })
         .detach();
 
+        // 登出清快照的活也排在这一拍里：数它们还没跑完的个数，一件都不能漏。
+        let scene_cleanup_pending = self.scene_cleanup_pending.clone();
+
         // 用通道 + 轮询：退出这拍只需要「落盘有没有完」一个信号，
         // 20ms 一拍的轮询足够，没必要为它再搭一个 select。
         cx.spawn(async move |this, cx| {
+            // 落盘那一下只读一次：读到就记住，别下一拍又读成「还没完」。
+            let mut flushed = false;
             loop {
-                if matches!(
-                    done_rx.try_recv(),
-                    Ok(()) | Err(std::sync::mpsc::TryRecvError::Disconnected)
-                ) {
+                if !flushed {
+                    flushed = matches!(
+                        done_rx.try_recv(),
+                        Ok(()) | Err(std::sync::mpsc::TryRecvError::Disconnected)
+                    );
+                }
+                // 落盘写完、旧身份的缓存也删干净才退；任何一件没完都再等一拍。
+                if flushed && scene_cleanup_pending.load(Ordering::Acquire) == 0 {
                     break;
                 }
                 match this.update(cx, |root, _| {
