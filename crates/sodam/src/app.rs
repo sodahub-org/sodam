@@ -31,7 +31,7 @@ use sodam_core::{
 };
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 gpui::actions!(sodam, [CloseRequested]);
@@ -757,6 +757,8 @@ pub struct Root {
     /// 退出登录的落盘还在队列里排着：这段时间里再点登出直接忽略，
     /// 免得连点起两次保存、把状态清理跑两遍（#197）。
     pub(crate) logout_in_flight: bool,
+    /// 登出时清模式快照的活还有几件在跑：退出闸门也等这一格，别把旧身份的缓存留在盘上。
+    pub(crate) scene_cleanup_pending: Arc<AtomicUsize>,
     /// 预取管线的挂起状态（规则见 `sodam_core::prefetch`）。
     ///
     /// 与 `prefetch_cooldown_since`（逐曲冷却）正交，也与 `playback_halted`（播放落闸）
@@ -1167,6 +1169,7 @@ impl Root {
             last_cache_check: std::time::Instant::now(),
             auth_epoch: 0,
             logout_in_flight: false,
+            scene_cleanup_pending: Arc::new(AtomicUsize::new(0)),
             prefetch_gate: PrefetchGate::default(),
             cache_summary: sodam_core::cache::CacheUsageSummary::default(),
             cache_summary_request_seq: 0,
@@ -2195,14 +2198,23 @@ impl Root {
         })
         .detach();
 
+        // 登出清快照的活也排在这一拍里：数它们还没跑完的个数，一件都不能漏。
+        let scene_cleanup_pending = self.scene_cleanup_pending.clone();
+
         // 用通道 + 轮询：退出这拍只需要「落盘有没有完」一个信号，
         // 20ms 一拍的轮询足够，没必要为它再搭一个 select。
         cx.spawn(async move |this, cx| {
+            // 落盘那一下只读一次：读到就记住，别下一拍又读成「还没完」。
+            let mut flushed = false;
             loop {
-                if matches!(
-                    done_rx.try_recv(),
-                    Ok(()) | Err(std::sync::mpsc::TryRecvError::Disconnected)
-                ) {
+                if !flushed {
+                    flushed = matches!(
+                        done_rx.try_recv(),
+                        Ok(()) | Err(std::sync::mpsc::TryRecvError::Disconnected)
+                    );
+                }
+                // 落盘写完、旧身份的缓存也删干净才退；任何一件没完都再等一拍。
+                if flushed && scene_cleanup_pending.load(Ordering::Acquire) == 0 {
                     break;
                 }
                 match this.update(cx, |root, _| {

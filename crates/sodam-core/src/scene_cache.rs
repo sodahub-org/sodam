@@ -3,7 +3,7 @@
 //! 存哪：`<缓存根>/scenes/<登录身份指纹>.json`，单文件整份覆盖。
 //! 键是什么：登录 Cookie 的两路 FNV-1a 摘要。原值不落盘、不进日志，也不能拿来登录。
 //! 多久算新鲜：6 小时。没满就进页直接用，满了先显示旧的再后台换新。
-//! 什么时候删：内容不合格、整目录清理（登出、「清空缓存」）、格式版本对不上就不再用。
+//! 什么时候删：内容不合格、登出只删离开的那一份、「清空缓存」整目录删、格式版本对不上就不再用。
 //!
 //! 不用账号 id 做键：它要等 `/luna/pc/me` 回来才知道，而那条请求同样走签名服务，
 //! 离线或签名慢的时候正好拿不到。Cookie 在本地配置里一直有，冷启动当场能算。
@@ -31,7 +31,7 @@ const SCENE_MODES_DIR: &str = "scenes";
 const SNAPSHOT_VERSION: u32 = 1;
 /// 文件名里的分域盐：与不可播探测等其它身份指纹互不串。
 const FINGERPRINT_DOMAIN: &str = "sodam-scene-modes-v1";
-/// 落盘与整目录清理互斥：清理会走到同步的登出代码里，不能和写盘交叉。
+/// 落盘与清理互斥：登出、「清空缓存」的删除都排在同一把锁后面，不能和写盘交叉。
 static SNAPSHOT_WRITE_LOCK: Mutex<()> = Mutex::new(());
 /// 清理代数：登出/清缓存每清一次加一，早先排队的写盘看到变化就不再落盘。
 ///
@@ -129,9 +129,9 @@ fn save_scene_modes_in(root: &Path, login_key: &str, scenes: &[SceneItem]) -> st
 
 /// 删掉这台机器上所有账号的常用模式快照，返回这轮清空的账。
 ///
-/// 登出时按整目录清，不按单个 Cookie 摘要找：登出流程走到清理那一步时 Cookie
-/// 已经从内存里摘掉了，算不出键；而且留着的也只是缓存，删多一份的代价只是
-/// 下次多等一条请求（#394）。
+/// 给「清空缓存」用：用户要的就是整份清掉，不分账号。
+/// 登出只清离开的那一份，走 [`remove_scene_modes_for`]——按目录清会把同一个
+/// 缓存根下别的账号刚写的快照一起带走（#394 审计）。
 ///
 /// 走 [`crate::cache::clear_subdir`] 而不是自己枚举：`scenes` 要是指向别处的
 /// 软链，自己删就成了删别人的树；被拒/读不全也要如实报给「清空缓存」。
@@ -145,6 +145,41 @@ pub fn remove_all_scene_modes() -> crate::cache::ClearReport {
     // 清完是空目录就收掉；删不掉不算问题，下次写入会直接用。
     let _ = std::fs::remove_dir(&dir);
     report
+}
+
+/// 删掉某个登录身份的快照，返回这一份的账。
+///
+/// 登出只清离开的那一份：同一个缓存根下可能刚有别的账号写了自己的快照，
+/// 按整目录清会把人家的一起带走（#394 审计）。登出流程手里有旧 Cookie，
+/// 所以键算得出来；算不出来（Cookie 已经被摘掉）就什么都不做。
+///
+/// 走和写盘同一把写锁：排队的旧写盘要么在锁外被代数挡掉，要么在锁内写完、
+/// 被这一轮一起删掉。锁是进程内的，多实例共用缓存根时不互斥。
+pub fn remove_scene_modes_for(login_key: &str) -> Option<crate::cache::ClearReport> {
+    // 先换代再进锁：排队中的写盘不能把删掉的文件写回来。
+    SNAPSHOT_GENERATION.fetch_add(1, Ordering::AcqRel);
+    let _guard = lock_writes();
+    let path = scene_modes_path_in(&crate::cache::root_dir(), login_key)?;
+    let mut report = crate::cache::ClearReport::default();
+    match std::fs::remove_file(&path) {
+        Ok(()) => report.removed = 1,
+        // 本来就没有：登出也是正常状态，不算没清掉。
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => {
+            let error = error.to_string();
+            crate::cache::log_rejected(
+                "scenes_modes_cache_rejected",
+                "logout_cleanup",
+                Some(error.as_str()),
+            );
+            report.refused = 1;
+        }
+    }
+    // 清完是空目录就收掉；删不掉不算问题，下次写入会直接用。
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::remove_dir(dir);
+    }
+    Some(report)
 }
 
 fn scene_modes_path_in(root: &Path, login_key: &str) -> Option<PathBuf> {

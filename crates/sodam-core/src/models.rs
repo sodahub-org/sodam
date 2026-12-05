@@ -188,7 +188,7 @@ pub struct SceneItem {
 }
 
 /// 本地拼的模式（熟悉 / 新鲜）用的 id：服务端不会给负数。
-pub const LOCAL_SEED_ID: i64 = -1;
+const LOCAL_SEED_ID: i64 = -1;
 
 impl SceneItem {
     /// 造一条本地模式：没有服务端 id，播放走偏好模式。
