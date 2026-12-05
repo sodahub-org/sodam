@@ -34,8 +34,6 @@ const SNAPSHOT_VERSION: u32 = 1;
 const FINGERPRINT_DOMAIN: &str = "sodam-scene-modes-v1";
 /// 落盘与整目录清理互斥：两边都是后台任务，谁也不等谁。
 static SNAPSHOT_WRITE_LOCK: Mutex<()> = Mutex::new(());
-/// 残留临时文件放多久才允许清：正在写的那一个刚创建，不能碰。
-const ORPHAN_PART_AGE: Duration = Duration::from_secs(10 * 60);
 /// 清理代数：登出/清缓存每清一次加一，早先排队的写盘看到变化就不再落盘。
 ///
 /// 光有锁不够：一次「登出前排队、登出后才开始跑」的写盘会在清理之后把文件
@@ -119,7 +117,6 @@ fn save_scene_modes_in(root: &Path, login_key: &str, scenes: &[SceneItem]) -> st
     .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))?;
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
-        crate::cache::sweep_orphaned_parts(parent, ORPHAN_PART_AGE, |_| true);
     }
     write_cache_file_atomic(&path, &bytes)
 }
