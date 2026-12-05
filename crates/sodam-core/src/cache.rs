@@ -41,10 +41,11 @@ impl UnknownProbe {
     }
 }
 
-/// 缓存文件被拒收时记一条 Warn：`reason` 说明为什么拒，`error` 带底层错误（有的话）。
+/// 缓存文件出问题（拒收、删不掉）时记一条 Warn：`reason` 说明哪种情况，
+/// `error` 带底层错误（有的话）。
 ///
-/// 贡献者图与听歌模式快照共用这一份，免得两个文件各写一遍同样的分支。
-pub(crate) fn log_rejected(event: &str, reason: &str, error: Option<&str>) {
+/// 贡献者图与听歌模式快照共用这一份，免得几个文件各写一遍同样的分支。
+pub(crate) fn log_cache_warn(event: &str, reason: &str, error: Option<&str>) {
     match error {
         Some(error) => log_event(
             LogLevel::Warn,

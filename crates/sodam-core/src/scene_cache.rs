@@ -17,7 +17,6 @@ use std::sync::Mutex;
 use std::time::{Duration, SystemTime};
 
 use crate::cache::{aged_out, identity_fingerprint, write_cache_file_atomic};
-use crate::log_outlet::{log_event, LogLevel, LogTopic};
 use crate::models::SceneItem;
 
 /// 快照算新鲜多久。满这个时长后进页才值得再打一条签名请求。
@@ -169,11 +168,10 @@ pub fn remove_scene_modes_for(login_key: &str) {
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
         Err(error) => {
             let error = error.to_string();
-            log_event(
-                LogLevel::Warn,
-                LogTopic::App,
+            crate::cache::log_cache_warn(
                 "scenes_modes_cleanup_remove_failed",
-                &[("reason", "logout"), ("error", error.as_str())],
+                "logout",
+                Some(error.as_str()),
             );
         }
     }
@@ -230,7 +228,7 @@ fn read_snapshot(path: &Path) -> Option<(Vec<SceneItem>, SystemTime)> {
     if version.version != SNAPSHOT_VERSION {
         // 当没命中，但不在失败路径上删掉别人的缓存：这份可能是更新版本写的，
         // 而我们随后若刷新成功会整份覆盖它——那是正常换新，不是「判它坏」。
-        crate::cache::log_rejected("scenes_modes_cache_rejected", "version", None);
+        crate::cache::log_cache_warn("scenes_modes_cache_rejected", "version", None);
         return None;
     }
     let parsed: SnapshotFile = match serde_json::from_slice(&bytes) {
@@ -257,7 +255,7 @@ fn read_snapshot(path: &Path) -> Option<(Vec<SceneItem>, SystemTime)> {
 ///
 /// 调用方持有这条路径的锁，删的就是它刚才读到的那一份。
 fn reject(path: &Path, reason: &str, error: Option<&str>) {
-    crate::cache::log_rejected("scenes_modes_cache_rejected", reason, error);
+    crate::cache::log_cache_warn("scenes_modes_cache_rejected", reason, error);
     let _ = std::fs::remove_file(path);
 }
 
@@ -409,18 +407,24 @@ mod tests {
         );
     }
 
-    /// 删不掉（比如同名目录）只记一条日志：不 panic，也别把别的东西带走。
+    /// 删不掉（比如同名目录）时不 panic、不动别的东西：失败只记一条日志。
     #[test]
-    fn a_snapshot_that_cannot_be_removed_is_only_logged() {
+    fn an_undeletable_snapshot_stays_put_and_spares_the_rest() {
         let _lock = crate::env_test_lock();
         let dir = tempfile::tempdir().unwrap();
         let _guard = crate::EnvGuard::set(crate::cache::CACHE_DIR_ENV_KEY, dir.path().as_os_str());
 
-        let path = scene_modes_path_in(dir.path(), LOGIN).unwrap();
-        std::fs::create_dir_all(&path).unwrap();
+        // 同名目录占住 LOGIN 的位置：这个路径上的 remove_file 必然失败。
+        let stuck = scene_modes_path_in(dir.path(), LOGIN).unwrap();
+        std::fs::create_dir_all(&stuck).unwrap();
+        save_scene_modes(OTHER_LOGIN, &scenes(), generation()).unwrap();
 
         remove_scene_modes_for(LOGIN);
-        assert!(path.is_dir(), "删不掉的目标要原地留着，日志里记一笔就够");
+        assert!(stuck.is_dir(), "删不掉的目标要留在原地");
+        assert!(
+            matches!(load_scene_modes(OTHER_LOGIN), SceneModesLoad::Fresh(..)),
+            "一次删失败不能顺手把别人的快照带走"
+        );
     }
 
     #[test]

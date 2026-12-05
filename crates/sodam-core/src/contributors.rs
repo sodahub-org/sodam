@@ -256,7 +256,7 @@ fn read_cached_svg(path: &Path) -> Option<(Vec<u8>, SystemTime)> {
 }
 
 fn contributors_disk_rejected(reason: &str, error: Option<&str>) {
-    crate::cache::log_rejected("contributors_disk_rejected", reason, error);
+    crate::cache::log_cache_warn("contributors_disk_rejected", reason, error);
 }
 
 /// SVG 门槛：只看开头还不够，截断的文档一律当没图，必须有 `</svg>` 收尾。
