@@ -53,8 +53,8 @@ fn lock_writes() -> std::sync::MutexGuard<'static, ()> {
 
 /// 读盘的结论：命中的清单 + 盘上那份写下的时刻。
 ///
-/// 没命中就是 `None`。新鲜度由 [`SceneModesSnapshot::is_stale`] 当场算，
-/// 不用在读盘那一刻定死：进页可能已经是几个小时后，TTL 要在进页时再判一次。
+/// 没命中就是 `None`。新鲜度由 [`is_stale`] 当场算，不用在读盘那一刻定死：
+/// 进页可能已经是几个小时后，TTL 要在进页时再判一次。
 #[derive(Debug, PartialEq)]
 pub struct SceneModesSnapshot {
     pub scenes: Vec<SceneItem>,
@@ -62,14 +62,9 @@ pub struct SceneModesSnapshot {
     pub saved_at: SystemTime,
 }
 
-impl SceneModesSnapshot {
-    /// 这份是不是过期了：过期只说明该出网换新，页面上照旧显示它。
-    pub fn is_stale(&self, now: SystemTime) -> bool {
-        is_stale(self.saved_at, now)
-    }
-}
-
 /// 这个「拿到时刻」离现在够不够 [`SCENE_MODES_TTL`]。
+///
+/// 过期只说明该出网换新，页面上照旧显示这份清单。
 pub fn is_stale(saved_at: SystemTime, now: SystemTime) -> bool {
     aged_out(saved_at, SCENE_MODES_TTL, now)
 }
@@ -307,7 +302,10 @@ mod tests {
         stored(dir.path(), LOGIN, &scenes(), 0);
         let snapshot = load_scene_modes_in(dir.path(), LOGIN).expect("应命中快照");
         assert_eq!(snapshot.scenes, scenes());
-        assert!(!snapshot.is_stale(SystemTime::now()), "刚写的快照要算新鲜");
+        assert!(
+            !is_stale(snapshot.saved_at, SystemTime::now()),
+            "刚写的快照要算新鲜"
+        );
     }
 
     #[test]
@@ -318,7 +316,7 @@ mod tests {
         let snapshot = load_scene_modes_in(dir.path(), LOGIN).expect("过期快照还得能撑页面");
         assert_eq!(snapshot.scenes, scenes());
         assert!(
-            snapshot.is_stale(SystemTime::now()),
+            is_stale(snapshot.saved_at, SystemTime::now()),
             "过了 TTL 只说明该出网换新"
         );
     }

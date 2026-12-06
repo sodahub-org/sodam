@@ -596,7 +596,9 @@ pub struct Root {
     pub(crate) scene_modes_refresh_failed: bool,
     /// 这排模式是什么时候拿到的（快照的 mtime，或这次服务端结果的时刻）。
     /// 只用来判「要不要再出网」，不参与「显示什么」：过期照样先显示（#394）。
-    pub(crate) scene_modes_snapshot_at: Option<std::time::SystemTime>,
+    pub(crate) scene_modes_obtained_at: Option<std::time::SystemTime>,
+    /// 启动 / 登录后的快照读盘还在路上：这期间进页先别出网，等读完再定（#394）。
+    pub(crate) scene_modes_preload_pending: bool,
     /// 模式请求序号：登出 / 换号后，在飞的回调按序号丢弃，不能把旧账号的模式写回来。
     scene_modes_seq: u64,
     /// 探索卡请求序号：与模式各记各的，谁先回来谁先落，互不挡住对方。
@@ -1104,7 +1106,8 @@ impl Root {
             scene_modes_state: SceneModesState::Idle,
             scene_modes_origin: SceneModesOrigin::Empty,
             scene_modes_refresh_failed: false,
-            scene_modes_snapshot_at: None,
+            scene_modes_obtained_at: None,
+            scene_modes_preload_pending: false,
             scene_modes_seq: 0,
             scene_cards_seq: 0,
             scene_cards: Arc::new(Vec::new()),
@@ -1238,10 +1241,11 @@ impl Root {
             }
         })
         .detach();
-        root.check_cache_maintenance(cx);
         // 常用模式的盘上快照先读进内存：进页首帧就是整份列表，不用等读盘、
         // 也不怕签名服务慢（#394）。读盘在后台，读回来再 notify。
+        // 排在缓存维护前面：让这几 KB 先读到，别和整棵缓存树的盘点抢 IO。
         root.preload_scene_modes(cx);
+        root.check_cache_maintenance(cx);
         // 未登录直接停在设置页，不走 `on_nav_changed`：这里补一次统计，
         // 否则设置页会一直显示 0（启动那一轮维护可能按到期规则跳过）。
         // 维护这轮真跑起来了就不再单独扫：它的盘点结果会直接落进 cache_summary，
