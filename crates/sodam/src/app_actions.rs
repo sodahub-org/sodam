@@ -2757,7 +2757,7 @@ impl Root {
             self.start_scene_modes_request(false, cx);
         } else if self.scenes.is_empty() && self.scene_modes_preload_pending {
             // 缓存还在读：先把两格本地模式亮出来，读完再决定要不要出网。
-            self.show_scene_modes_seed(cx);
+            self.show_scene_modes_seed();
         }
         self.start_scene_cards_request(existing_ids, cx);
     }
@@ -2773,7 +2773,7 @@ impl Root {
         let request_seq = self.scene_modes_seq;
         // 手上什么都没有：先把「熟悉 / 新鲜」亮出来，请求再慢也不挡首屏。
         if self.scenes.is_empty() {
-            self.show_scene_modes_seed(cx);
+            self.show_scene_modes_seed();
         }
         self.spawn_scene_modes_request(request_seq, retry, cx);
     }
@@ -2837,7 +2837,6 @@ impl Root {
                         snapshot.scenes,
                         SceneModesOrigin::Snapshot,
                         Some(snapshot.saved_at),
-                        cx,
                     );
                     // 请求先失败、快照后到：内容补上了，但「这次没换成」要留着，
                     // 页头据此给一颗重试。
@@ -2888,36 +2887,31 @@ impl Root {
         }
     }
 
-    /// 把一份清单换上页面：封面、行数、内容来源和「拿到时刻」一起更新。
+    /// 把一份清单换上页面：行数、内容来源和「拿到时刻」一起更新。
+    ///
+    /// 这里不预取封面：模式格子画的是按 `sub_queue_type` 找的本地图标，
+    /// `cover` 字段页面用不上。启动预加载也走这里，别让它在开窗时拉一串图（#394）。
     fn install_scene_modes(
         &mut self,
         modes: Vec<SceneItem>,
         origin: SceneModesOrigin,
         saved_at: Option<SystemTime>,
-        cx: &mut Context<Self>,
     ) {
         if modes.is_empty() {
             return;
         }
-        let covers: Vec<String> = modes
-            .iter()
-            .map(|scene| scene.cover.clone())
-            .filter(|cover| !cover.is_empty())
-            .collect();
         self.scenes = Arc::new(modes);
         self.scene_modes_origin = origin;
         self.scene_modes_obtained_at = saved_at;
         self.sync_scenes_list();
-        self.ensure_covers(&covers, cx);
     }
 
     /// 先把本地那两格亮出来：它们本来就不依赖接口，没理由陪请求一起等。
-    fn show_scene_modes_seed(&mut self, cx: &mut Context<Self>) {
+    fn show_scene_modes_seed(&mut self) {
         self.install_scene_modes(
             sodam_core::library::scene_modes_seed(),
             SceneModesOrigin::Seed,
             None,
-            cx,
         );
     }
 
@@ -2987,12 +2981,7 @@ impl Root {
                 // 只有本地两格时别落盘：存下来下次冷启动会把它当结果，6 小时不出网。
                 let worth_saving = has_server_modes(&modes);
                 // 这次拿到的时刻就是新的新鲜度起点：6 小时内进页都不再出网。
-                self.install_scene_modes(
-                    modes,
-                    SceneModesOrigin::Server,
-                    Some(SystemTime::now()),
-                    cx,
-                );
+                self.install_scene_modes(modes, SceneModesOrigin::Server, Some(SystemTime::now()));
                 if worth_saving {
                     self.save_scene_modes_snapshot(cx);
                 }
