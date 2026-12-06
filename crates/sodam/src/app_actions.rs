@@ -8571,14 +8571,14 @@ mod scene_modes_gate_tests {
         );
     }
 
-    /// 清空缓存那条回调要真去接手判一次（#394）。
+    /// 清空缓存后要接着判一次要不要出网。
     #[test]
     fn the_cache_clear_path_hands_the_decision_over() {
         let source = include_str!("app_actions.rs");
         let clear = body_of(source, "fn clear_cache");
         assert!(
             clear.contains("resume_scene_modes_after_cache_clear"),
-            "盘上快照删了要接着判一次，否则页面停在两格上等下一次进页"
+            "盘上快照删了没人接手，页面会停在两格上"
         );
     }
 
