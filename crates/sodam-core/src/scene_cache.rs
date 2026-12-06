@@ -4,8 +4,7 @@
 //! 键是什么：登录 Cookie 的两路 FNV-1a 摘要。原值不落盘、不进日志，也不能拿来登录。
 //! 什么时候读：启动 / 登录成功后读一次进内存，进页直接用这份，不再等读盘。
 //! 多久算新鲜：6 小时。新鲜度只决定「要不要再出网」，永远不决定「显示什么」。
-//! 什么时候删：内容不合格、服务端这次一条可用的都没给、登出只删离开的那一份、
-//! 「清空缓存」整目录删、格式版本对不上就不再用。
+//! 什么时候删：内容不合格、登出只删离开的那一份、「清空缓存」整目录删、格式版本对不上就不再用。
 //!
 //! 不用账号 id 做键：它要等 `/luna/pc/me` 回来才知道，而那条请求同样走签名服务，
 //! 离线或签名慢的时候正好拿不到。Cookie 在本地配置里一直有，冷启动当场能算。
@@ -147,8 +146,9 @@ fn is_usable_scene(scene: &SceneItem) -> bool {
 /// `ticket` 是排队时 [`ticket`] 的值：期间清理过一次（登出、清空缓存），
 /// 这次写就作废——不然它会把刚清掉的文件重新写回来。
 ///
-/// 服务端这次一条可用的模式都没给就删掉盘上那份：盘上的内容要跟服务端最近一次
-/// 回答一致，不然下次冷启动会把旧答案当结果，6 小时不出网。
+/// 服务端这次一条可用的模式都没给就不写，盘上那份上次能用的留着：这里是客户端在挑
+/// 数据（空 text / 空 sub_queue_type / 负数 id），挑光了不等于服务端说没有。删掉它
+/// 只会让下次冷启动只剩两格；留着的那份还能点，过了 6 小时进页照样会再换新。
 pub fn save_scene_modes(
     login_key: &str,
     scenes: &[SceneItem],
@@ -178,10 +178,11 @@ fn save_scene_modes_in(root: &Path, login_key: &str, scenes: &[SceneItem]) -> st
         .filter(|scene| is_usable_scene(scene))
         .cloned()
         .collect();
-    // 服务端这次一条可用的都没给：盘上那份是旧答案，删掉。留着下次冷启动会把它
-    // 当结果，6 小时不出网——正好是这版要修的毛病。
+    // 这次一条可用的服务端模式都没有：不写，盘上那份上次能用的留着（理由见上）。
+    // 记一笔：数据被本地挑光了不是正常状态，日志里得看得出来。
     if !has_server_modes(&scenes) {
-        return remove_snapshot(&path);
+        crate::cache::log_cache_warn("scenes_modes_cache_skipped", "no_server_modes", None);
+        return Ok(());
     }
     // 封面页面不读，别让它跟着进快照。
     for scene in &mut scenes {
@@ -196,16 +197,6 @@ fn save_scene_modes_in(root: &Path, login_key: &str, scenes: &[SceneItem]) -> st
         std::fs::create_dir_all(parent)?;
     }
     write_cache_file_atomic(&path, &bytes)
-}
-
-/// 删掉一份快照；本来就没有也算删成功。
-fn remove_snapshot(path: &Path) -> std::io::Result<()> {
-    if let Err(err) = std::fs::remove_file(path) {
-        if err.kind() != std::io::ErrorKind::NotFound {
-            return Err(err);
-        }
-    }
-    Ok(())
 }
 
 /// 删掉这台机器上所有账号的常用模式快照，返回这轮清空的账。
@@ -331,7 +322,7 @@ fn read_snapshot(path: &Path) -> Option<(Vec<SceneItem>, SystemTime)> {
         }
     };
     // 和写盘用同一套门槛：不合格的条目滤掉，滤完连一条服务端模式都不剩就是坏文件。
-    // 只剩本地两格的文件是旧版本留下的：当新鲜快照收下，6 小时都不出网。
+    // 这种文件只会是从前留下的：收下它就会被当成新鲜快照，6 小时都不出网。
     let scenes: Vec<SceneItem> = parsed.scenes.into_iter().filter(is_usable_scene).collect();
     if !has_server_modes(&scenes) {
         reject(path, "content", None);
@@ -600,17 +591,18 @@ mod tests {
         assert!(!path.exists(), "只剩两格的快照当坏文件删掉");
     }
 
-    /// 服务端这次一条可用的都没给：盘上那份旧答案跟着删，别让冷启动读回来。
+    /// 这次结果一条服务端模式都没有：不写盘，盘上那份上次能用的原样留着。
     #[test]
-    fn saving_seed_only_drops_the_old_snapshot() {
+    fn seed_only_refresh_keeps_the_last_usable_snapshot() {
         let dir = tempfile::tempdir().unwrap();
         let path = stored(dir.path(), LOGIN, &scenes(), 0);
-        assert!(path.exists());
+        let before = std::fs::read(&path).unwrap();
 
         save_scene_modes_in(dir.path(), LOGIN, &crate::library::scene_modes_seed()).unwrap();
-        assert!(
-            !path.exists(),
-            "这次的结果是「服务端没模式」，旧答案不该留着"
+        assert_eq!(
+            std::fs::read(&path).unwrap(),
+            before,
+            "旧快照不该被这次结果改掉"
         );
     }
 

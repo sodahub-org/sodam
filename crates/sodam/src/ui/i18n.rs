@@ -398,7 +398,6 @@ impl Language {
             "常用模式" => "Frequently Used",
             "探索更多新模式" => "Explore More Modes",
             "常用模式已更新" => "Modes updated",
-            "暂无常用模式" => "No modes yet",
             "正在读取探索歌单…" => "Loading playlists…",
             "暂无探索歌单" => "No discovery playlists",
             "探索歌单暂不可用" => "Playlists unavailable",

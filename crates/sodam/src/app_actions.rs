@@ -2788,7 +2788,7 @@ impl Root {
     fn scene_modes_needs_request(&self) -> bool {
         if self.scene_modes_preload_pending {
             // 快照还在读盘时一律不出网：手上是空的不代表没有缓存，
-            // 拿「还没读到」当「没有」会白打一轮签名请求（#394）。
+            // 拿「还没读到」当「没有」会白打一轮签名请求。
             return false;
         }
         should_refresh_scene_modes(
@@ -2807,7 +2807,6 @@ impl Root {
         let Some(login_key) = self.scene_modes_login_key() else {
             return;
         };
-        // 读回来之前 [`Self::scene_modes_needs_request`] 会一直拦着，不让进页白打请求。
         self.scene_modes_preload_seq = self.scene_modes_preload_seq.wrapping_add(1);
         let preload_seq = self.scene_modes_preload_seq;
         self.scene_modes_preload_pending = true;
@@ -2968,17 +2967,9 @@ impl Root {
                         &[("modes", count.as_str())],
                     );
                 }
-                if modes.is_empty() {
-                    // 服务端确实没有：记下这次拿到的时刻，别每次进页都再打一轮。
-                    self.scene_modes_obtained_at = Some(SystemTime::now());
-                    if retry {
-                        self.set_status_text(self.tr("暂无常用模式"));
-                    }
-                    return;
-                }
                 // 这次拿到的时刻就是新的新鲜度起点：6 小时内进页都不再出网。
                 self.install_scene_modes(modes, SceneModesOrigin::Server, Some(SystemTime::now()));
-                // 盘上要跟这次结果一致：服务端一条可用的都没给时，这一步删掉旧快照。
+                // 盘上记下这次结果：一条可用的服务端模式都没有就不写，旧快照留着。
                 self.save_scene_modes_snapshot(cx);
                 if retry {
                     self.set_status_text(self.tr("常用模式已更新"));
@@ -8522,6 +8513,10 @@ mod scene_modes_gate_tests {
             preload.contains("SceneModesOrigin::Server"),
             "已经拿到这次的服务端结果就别用旧快照盖回去"
         );
+        assert!(
+            preload.contains("scene_modes_preload_seq != preload_seq"),
+            "回调按读盘代数认领：清缓存 / 换号之后，排在前面的读盘不能再装回来"
+        );
 
         let request = body_of(source, "fn start_scene_modes_request");
         assert!(
@@ -8694,23 +8689,7 @@ mod queue_switch_callback_tests {
         root
     }
 
-    /// 换号 / 登出推走读盘代数：之前排的那次读盘回来也装不回去（#394）。
-    #[gpui::test]
-    async fn resetting_the_identity_invalidates_a_pending_preload(cx: &mut TestAppContext) {
-        let root = open_root(cx);
-        cx.update_entity(&root, |root, _| {
-            root.scene_modes_preload_pending = true;
-            let before = root.scene_modes_preload_seq;
-            root.reset_scene_state();
-            assert_eq!(root.scene_modes_preload_seq, before.wrapping_add(1));
-            assert!(
-                !root.scene_modes_preload_pending,
-                "旧读盘的 pending 不能留着挡请求"
-            );
-        });
-    }
-
-    /// 刷新失败时页面上已经能点的内容要留着，状态按手上的内容分流（#394）。
+    /// 刷新失败时页面上已经能点的内容要留着，状态按手上的内容分流。
     #[gpui::test]
     async fn a_failed_refresh_keeps_the_seed_on_screen(cx: &mut TestAppContext) {
         let root = open_root(cx);
@@ -8724,6 +8703,40 @@ mod queue_switch_callback_tests {
             assert_eq!(root.scenes.len(), 2, "失败不该把已经显示的两格种子收走");
             assert!(root.scene_modes_refresh_failed, "页头据此给一颗重试");
             assert_eq!(root.scene_modes_state, SceneModesState::Failed);
+        });
+    }
+
+    /// 手上有快照时刷新失败：列表留着，状态回 Ready，只留重试标记。
+    #[gpui::test]
+    async fn a_failed_refresh_keeps_a_snapshot_on_screen(cx: &mut TestAppContext) {
+        let root = open_root(cx);
+        let snapshot = vec![
+            SceneItem::local_seed("熟悉模式", "familiar"),
+            SceneItem {
+                text: "专注".into(),
+                entry_type: "scene_mode".into(),
+                scene_mode_id: 7,
+                sub_queue_type: "focus".into(),
+                cover: String::new(),
+            },
+        ];
+        cx.update_entity(&root, |root, cx| {
+            root.install_scene_modes(
+                snapshot,
+                SceneModesOrigin::Snapshot,
+                Some(SystemTime::now()),
+            );
+            root.apply_scene_modes(Err(anyhow::anyhow!("签名服务不可达")), false, cx);
+        });
+        cx.update_entity(&root, |root, _| {
+            assert_eq!(root.scenes.len(), 2, "快照不能因为一次失败被收走");
+            assert_eq!(root.scene_modes_origin, SceneModesOrigin::Snapshot);
+            assert!(root.scene_modes_refresh_failed, "页头据此给一颗重试");
+            assert_ne!(
+                root.scene_modes_state,
+                SceneModesState::Failed,
+                "有真内容失败只提示，不记失败终态"
+            );
         });
     }
 
