@@ -2819,29 +2819,31 @@ impl Root {
                 }
                 root.scene_modes_preload_pending = false;
                 // 这次已经拿到服务端结果：比盘上的新，别用旧快照盖回去。
-                if root.scene_modes_origin != SceneModesOrigin::Server {
-                    if let Some(snapshot) = snapshot {
-                        if log_outlet::enabled(LogLevel::Debug, LogTopic::App) {
-                            let modes = snapshot.scenes.len().to_string();
-                            log_event(
-                                LogLevel::Debug,
-                                LogTopic::App,
-                                "scenes_modes_snapshot",
-                                &[("modes", modes.as_str())],
-                            );
-                        }
-                        root.install_scene_modes(
-                            snapshot.scenes,
-                            SceneModesOrigin::Snapshot,
-                            Some(snapshot.saved_at),
-                            cx,
+                let snapshot = match root.scene_modes_origin {
+                    SceneModesOrigin::Server => None,
+                    _ => snapshot,
+                };
+                if let Some(snapshot) = snapshot {
+                    if log_outlet::enabled(LogLevel::Debug, LogTopic::App) {
+                        let modes = snapshot.scenes.len().to_string();
+                        log_event(
+                            LogLevel::Debug,
+                            LogTopic::App,
+                            "scenes_modes_snapshot",
+                            &[("modes", modes.as_str())],
                         );
-                        // 请求先失败、快照后到：内容补上了，但「这次没换成」要留着，
-                        // 页头据此给一颗重试。
-                        if root.scene_modes_state == SceneModesState::Failed {
-                            root.scene_modes_state = SceneModesState::Ready;
-                            root.scene_modes_refresh_failed = true;
-                        }
+                    }
+                    root.install_scene_modes(
+                        snapshot.scenes,
+                        SceneModesOrigin::Snapshot,
+                        Some(snapshot.saved_at),
+                        cx,
+                    );
+                    // 请求先失败、快照后到：内容补上了，但「这次没换成」要留着，
+                    // 页头据此给一颗重试。
+                    if root.scene_modes_state == SceneModesState::Failed {
+                        root.scene_modes_state = SceneModesState::Ready;
+                        root.scene_modes_refresh_failed = true;
                     }
                 }
                 // 人正停在这一页：缓存读完了，现在才决定要不要出网换新。
@@ -2953,7 +2955,8 @@ impl Root {
         self.sync_scenes_list();
     }
 
-    /// 模式结果落回：成功换列表并落快照；失败时有快照就留着，没有才落失败终态。
+    /// 模式结果落回：成功换列表并落快照；失败时手上能点的内容都留着，
+    /// 真什么都没有才落失败终态。
     fn apply_scene_modes(
         &mut self,
         result: anyhow::Result<Vec<SceneItem>>,
@@ -3013,7 +3016,12 @@ impl Root {
                     // 列表留着，但把「这次没换成」记下来：页头据此给一颗重试，
                     // 否则整个会话都没有再拉一次的入口（#394）。
                     self.scene_modes_refresh_failed = true;
-                    self.scene_modes_state = SceneModesState::Ready;
+                    // 有缓存 / 服务端结果就不算失败终态；只剩本地两格时仍记失败，
+                    // 断网时别让每次进页都自动再打一轮。
+                    self.scene_modes_state = match self.scene_modes_origin {
+                        SceneModesOrigin::Seed => SceneModesState::Failed,
+                        _ => SceneModesState::Ready,
+                    };
                 } else {
                     self.fail_scene_modes();
                 }
