@@ -169,7 +169,9 @@ fn save_scene_modes_in(root: &Path, login_key: &str, scenes: &[SceneItem]) -> st
         .cloned()
         .collect();
     // 没有服务端模式就别写：盘上那份上次能用的留着（理由见上）。
+    // 调用方现在不会拿这种清单过来，这里是兜底；真走到就记一笔，别静默当成写成功。
     if !has_server_modes(&scenes) {
+        crate::cache::log_cache_warn("scenes_modes_cache_skipped", "no_server_modes", None);
         return Ok(());
     }
     // 封面页面不读，别让它跟着进快照。
