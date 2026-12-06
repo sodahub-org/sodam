@@ -2,6 +2,18 @@
 
 use super::*;
 use crate::ui::middle_drag::DragTarget;
+
+/// 探索卡封面边长，初版就定的尺寸，没有设计依据；歌单 / 收藏卡片走 theme::size::CARD_COVER，别顺手改成一致。
+const EXPLORE_COVER: f32 = 148.0;
+
+/// 两行文字（标题 Body、副标题 Small）的合计高度，含一点行高余量。
+/// 字体度量没有暴露成常量，这一段只能单独给数；改字号时记得回来对一眼。
+const CARD_TEXT_H: f32 = 52.0;
+
+/// 探索卡网格行高：封面 + 上下内边距 + 两处行间距 + 两行文字；
+/// 前三项都跟着模板常量走，改封面或间距时行高会同步，不会把卡片切掉。
+const CARD_ROW_H: f32 = EXPLORE_COVER + theme::space::SM * 4.0 + CARD_TEXT_H;
+
 /// 听歌模式页：常用模式 + 探索歌单，使用变高虚拟列表只渲染可视行。
 pub(crate) fn scenes_view(root: &Root, cx: &mut Context<Root>) -> AnyElement {
     let scenes = root.scenes.clone();
@@ -141,6 +153,31 @@ pub(crate) fn scenes_view(root: &Root, cx: &mut Context<Root>) -> AnyElement {
             // 探索卡虚拟网格行
             if index < card_rows {
                 let row = index;
+                if cards.is_empty() {
+                    // 零张卡时不能先补列占位：那会把下面这段挤到行尾最后一格（#397）。
+                    // 整行只放一段状态，加载 / 失败 / 空态都落在内容区中线上。
+                    let state = if loading_cards {
+                        loading_state(language.text("正在读取探索歌单…"))
+                    } else if cards_failed {
+                        // 一次都没读成功时不能说「暂无探索歌单」；页底的「加载更多」可以再试。
+                        div()
+                            .text_size(theme::Text::Small.size())
+                            .text_color(theme::text_muted())
+                            .child(language.text("探索歌单暂不可用").to_string())
+                            .into_any_element()
+                    } else {
+                        empty_state("list-music", language.text("暂无探索歌单"))
+                    };
+                    return div()
+                        .id(("scene-card-row", row))
+                        .w_full()
+                        .h(px(CARD_ROW_H))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(state)
+                        .into_any_element();
+                }
                 let mut row_element = div()
                     .id(("scene-card-row", row))
                     .w_full()
@@ -148,7 +185,7 @@ pub(crate) fn scenes_view(root: &Root, cx: &mut Context<Root>) -> AnyElement {
                     .flex_row()
                     .items_start()
                     .gap(px(theme::space::LG))
-                    .h(px(232.0));
+                    .h(px(CARD_ROW_H));
 
                 for column in 0..card_columns {
                     let Some(card) = cards.get(row * card_columns + column) else {
@@ -193,7 +230,7 @@ pub(crate) fn scenes_view(root: &Root, cx: &mut Context<Root>) -> AnyElement {
                                     });
                                 }
                             })
-                            .child(cover(lookup.path, 148.0, theme::radius::CARD))
+                            .child(cover(lookup.path, EXPLORE_COVER, theme::radius::CARD))
                             .child(
                                 div()
                                     .w_full()
@@ -208,29 +245,6 @@ pub(crate) fn scenes_view(root: &Root, cx: &mut Context<Root>) -> AnyElement {
                                     .text_color(theme::text_muted())
                                     .child(subtitle),
                             ),
-                    );
-                }
-                if cards.is_empty() {
-                    let state = if loading_cards {
-                        loading_state(language.text("正在读取探索歌单…"))
-                    } else if cards_failed {
-                        // 一次都没读成功时不能说「暂无探索歌单」；页底的「加载更多」可以再试。
-                        div()
-                            .text_size(theme::Text::Small.size())
-                            .text_color(theme::text_muted())
-                            .child(language.text("探索歌单暂不可用").to_string())
-                            .into_any_element()
-                    } else {
-                        empty_state("list-music", language.text("暂无探索歌单"))
-                    };
-                    row_element = row_element.child(
-                        div()
-                            .flex_1()
-                            .h_full()
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .child(state),
                     );
                 }
                 row_element.into_any_element()
