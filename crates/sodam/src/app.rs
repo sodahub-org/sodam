@@ -243,7 +243,7 @@ pub enum SceneModesOrigin {
     Seed,
     /// 上次成功结果的盘上快照。
     Snapshot,
-    /// 这次请求拿回来的服务端清单。
+    /// 这次请求拿回来的服务端列表。
     Server,
 }
 

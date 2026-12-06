@@ -2905,7 +2905,7 @@ impl Root {
         }
     }
 
-    /// 把一份清单换上页面：行数、内容来源和「拿到时刻」一起更新。
+    /// 把一份列表换上页面：行数、内容来源和「拿到时刻」一起更新。
     ///
     /// 这里不预取封面：模式格子画的是按 `sub_queue_type` 找的本地图标，
     /// 封面落盘前也清掉了，页面和盘上都不留。
@@ -2934,7 +2934,7 @@ impl Root {
         );
     }
 
-    /// 成功拿到整份清单后落一份快照，写盘在后台，失败只记日志。
+    /// 成功拿到整份列表后落一份快照，写盘在后台，失败只记日志。
     fn save_scene_modes_snapshot(&mut self, cx: &mut Context<Self>) {
         let Some(login_key) = self.scene_modes_login_key() else {
             return;
@@ -2958,8 +2958,8 @@ impl Root {
         .detach();
     }
 
-    /// 模式结果落回：成功换列表并落快照；失败或服务端没给可用模式时，手上能点的
-    /// 内容都留着，只提示。
+    /// 模式结果落回：成功换列表并落快照；失败时手上能点的内容留着并提示；
+    /// 服务端没给可用模式时内容也留着，但只在用户手点重试时给一句，自动刷新不吭声。
     fn apply_scene_modes(
         &mut self,
         result: anyhow::Result<Vec<SceneItem>>,
@@ -8568,6 +8568,17 @@ mod scene_modes_gate_tests {
         assert!(
             !request.contains("sodam_core::library::scene_modes("),
             "出网那一步单独收在 spawn_scene_modes_request 里"
+        );
+    }
+
+    /// 清空缓存那条回调要真去接手判一次（#394）。
+    #[test]
+    fn the_cache_clear_path_hands_the_decision_over() {
+        let source = include_str!("app_actions.rs");
+        let clear = body_of(source, "fn clear_cache");
+        assert!(
+            clear.contains("resume_scene_modes_after_cache_clear"),
+            "盘上快照删了要接着判一次，否则页面停在两格上等下一次进页"
         );
     }
 

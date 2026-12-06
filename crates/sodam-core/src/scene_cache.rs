@@ -22,10 +22,10 @@ use crate::cache::{aged_out, identity_fingerprint, write_cache_file_atomic};
 use crate::models::{has_server_modes, is_usable_scene, SceneItem};
 
 /// 快照算新鲜多久。满这个时长后进页才值得再打一条签名请求。
-/// 模式清单是官方运营的入口表，不是分钟级数据，别照抄推荐缓存那种短 TTL。
+/// 模式列表是官方运营的入口表，不是分钟级数据，别照抄推荐缓存那种短 TTL。
 pub const SCENE_MODES_TTL: Duration = Duration::from_secs(6 * 60 * 60);
 
-/// 一份清单实际只有几 KB；上限只挡坏文件，不参与正常判定。
+/// 一份列表实际只有几 KB；上限只挡坏文件，不参与正常判定。
 const MAX_SNAPSHOT_BYTES: u64 = 512 * 1024;
 /// 缓存根下与 `audio/`、`covers/` 同级的目录。
 const SCENE_MODES_DIR: &str = "scenes";
@@ -89,7 +89,7 @@ fn lock_writes() -> std::sync::MutexGuard<'static, ()> {
         .unwrap_or_else(|err| err.into_inner())
 }
 
-/// 读盘的结论：命中的清单 + 盘上那份写下的时刻。
+/// 读盘的结论：命中的列表 + 盘上那份写下的时刻。
 ///
 /// 没命中就是 `None`。新鲜度由 [`is_stale`] 当场算，不用在读盘那一刻定死：
 /// 进页可能已经是几个小时后，TTL 要在进页时再判一次。
@@ -102,7 +102,7 @@ pub struct SceneModesSnapshot {
 
 /// 这个「拿到时刻」离现在够不够 [`SCENE_MODES_TTL`]。
 ///
-/// 过期只说明该出网换新，页面上照旧显示这份清单。
+/// 过期只说明该出网换新，页面上照旧显示这份列表。
 pub fn is_stale(saved_at: SystemTime, now: SystemTime) -> bool {
     aged_out(saved_at, SCENE_MODES_TTL, now)
 }
@@ -169,7 +169,7 @@ fn save_scene_modes_in(root: &Path, login_key: &str, scenes: &[SceneItem]) -> st
         .cloned()
         .collect();
     // 没有服务端模式就别写：盘上那份上次能用的留着（理由见上）。
-    // 调用方现在不会拿这种清单过来，这里是兜底；真走到就记一笔，别静默当成写成功。
+    // 调用方现在不会拿这种列表过来，这里是兜底；真走到就记一笔，别静默当成写成功。
     if !has_server_modes(&scenes) {
         crate::cache::log_cache_warn("scenes_modes_cache_skipped", "no_usable_modes", None);
         return Ok(());

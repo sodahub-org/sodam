@@ -816,7 +816,7 @@ mod tests {
         assert_eq!(server_scene_mode_id(-2), None);
     }
 
-    /// 只有本地两格的清单不值得落快照。
+    /// 只有本地两格的列表不值得落快照。
     #[test]
     fn a_seed_only_list_has_no_server_modes() {
         let mut modes = vec![
