@@ -215,6 +215,9 @@ impl Root {
 ///
 /// 不跟探索卡共用一个 bool：页面上加载中、加载失败、加载完但为空是三副样子，
 /// 一个 bool 分不出来。失败之后也不自动重发，交给页面上的重试按钮（#213）。
+///
+/// 它只说请求走到哪一步，不说页面显示什么：快照进内存后，状态停在 `Idle` 也照样
+/// 有整份列表可显示（#394）。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum SceneModesState {
     /// 还没请求过（新登录、刚进页面）。
@@ -222,21 +225,15 @@ pub enum SceneModesState {
     Idle,
     Loading,
     Ready,
-    /// 请求失败：页面显示「常用模式暂不可用」+ 重试。
+    /// 请求失败、手上又一点内容都没有：页面显示「常用模式暂不可用」+ 重试。
     Failed,
-}
-
-impl SceneModesState {
-    /// 只有没读过才去读；失败后要用户点重试，避免断网时进页面就再打一轮。
-    pub fn needs_request(self) -> bool {
-        matches!(self, Self::Idle)
-    }
 }
 
 /// 页面上这排「常用模式」是哪儿来的（#394）。
 ///
 /// 状态机只说请求走到哪一步，这个说此刻显示的内容是谁；两者分开之后，
-/// 请求失败时才知道该不该保住列表：快照是上次真拿到的结果，种子的两格只是占位。
+/// 请求失败时才知道该不该保住列表：能点的内容（快照、服务端结果、本地两格）
+/// 都留着，真什么都没有才清空。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum SceneModesOrigin {
     /// 什么都没有（新登录、刚失败清空）。
@@ -597,6 +594,9 @@ pub struct Root {
     pub(crate) scene_modes_origin: SceneModesOrigin,
     /// 上一次「已经在看旧内容、换新失败」：页头据此亮一颗重试（#394）。
     pub(crate) scene_modes_refresh_failed: bool,
+    /// 这排模式是什么时候拿到的（快照的 mtime，或这次服务端结果的时刻）。
+    /// 只用来判「要不要再出网」，不参与「显示什么」：过期照样先显示（#394）。
+    pub(crate) scene_modes_snapshot_at: Option<std::time::SystemTime>,
     /// 模式请求序号：登出 / 换号后，在飞的回调按序号丢弃，不能把旧账号的模式写回来。
     scene_modes_seq: u64,
     /// 探索卡请求序号：与模式各记各的，谁先回来谁先落，互不挡住对方。
@@ -1104,6 +1104,7 @@ impl Root {
             scene_modes_state: SceneModesState::Idle,
             scene_modes_origin: SceneModesOrigin::Empty,
             scene_modes_refresh_failed: false,
+            scene_modes_snapshot_at: None,
             scene_modes_seq: 0,
             scene_cards_seq: 0,
             scene_cards: Arc::new(Vec::new()),
@@ -1238,6 +1239,9 @@ impl Root {
         })
         .detach();
         root.check_cache_maintenance(cx);
+        // 常用模式的盘上快照先读进内存：进页首帧就是整份列表，不用等读盘、
+        // 也不怕签名服务慢（#394）。读盘在后台，读回来再 notify。
+        root.preload_scene_modes(cx);
         // 未登录直接停在设置页，不走 `on_nav_changed`：这里补一次统计，
         // 否则设置页会一直显示 0（启动那一轮维护可能按到期规则跳过）。
         // 维护这轮真跑起来了就不再单独扫：它的盘点结果会直接落进 cache_summary，

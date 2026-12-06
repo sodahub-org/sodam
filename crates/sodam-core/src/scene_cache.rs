@@ -2,7 +2,8 @@
 //!
 //! 存哪：`<缓存根>/scenes/<登录身份指纹>.json`，单文件整份覆盖。
 //! 键是什么：登录 Cookie 的两路 FNV-1a 摘要。原值不落盘、不进日志，也不能拿来登录。
-//! 多久算新鲜：6 小时。没满就进页直接用，满了先显示旧的再后台换新。
+//! 什么时候读：启动 / 登录成功后读一次进内存，进页直接用这份，不再等读盘（#394）。
+//! 多久算新鲜：6 小时。新鲜度只决定「要不要再出网」，永远不决定「显示什么」。
 //! 什么时候删：内容不合格、登出只删离开的那一份、「清空缓存」整目录删、格式版本对不上就不再用。
 //!
 //! 不用账号 id 做键：它要等 `/luna/pc/me` 回来才知道，而那条请求同样走签名服务，
@@ -50,15 +51,27 @@ fn lock_writes() -> std::sync::MutexGuard<'static, ()> {
         .unwrap_or_else(|err| err.into_inner())
 }
 
-/// 读盘的三种结论：命中且新、命中但旧、没命中。
+/// 读盘的结论：命中的清单 + 盘上那份写下的时刻。
+///
+/// 没命中就是 `None`。新鲜度由 [`SceneModesSnapshot::is_stale`] 当场算，
+/// 不用在读盘那一刻定死：进页可能已经是几个小时后，TTL 要在进页时再判一次。
 #[derive(Debug, PartialEq)]
-pub enum SceneModesLoad {
-    /// 盘上命中且没满 [`SCENE_MODES_TTL`]：直接显示，这一轮不必出网。
-    Fresh(Vec<SceneItem>),
-    /// 盘上命中但过期了：先把旧清单挂出来，这一轮接着出网。
-    Stale(Vec<SceneItem>),
-    /// 没命中（没成功写过、或内容过不了门槛）：直接出网。
-    Missing,
+pub struct SceneModesSnapshot {
+    pub scenes: Vec<SceneItem>,
+    /// 盘上这份的 mtime，也就是「上次成功拿到的时刻」。
+    pub saved_at: SystemTime,
+}
+
+impl SceneModesSnapshot {
+    /// 这份是不是过期了：过期只说明该出网换新，页面上照旧显示它。
+    pub fn is_stale(&self, now: SystemTime) -> bool {
+        is_stale(self.saved_at, now)
+    }
+}
+
+/// 这个「拿到时刻」离现在够不够 [`SCENE_MODES_TTL`]。
+pub fn is_stale(saved_at: SystemTime, now: SystemTime) -> bool {
+    aged_out(saved_at, SCENE_MODES_TTL, now)
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -75,22 +88,14 @@ struct SnapshotVersion {
 }
 
 /// 读快照：登录身份空着（未登录）就当没命中，绝不猜。
-pub fn load_scene_modes(login_key: &str) -> SceneModesLoad {
+pub fn load_scene_modes(login_key: &str) -> Option<SceneModesSnapshot> {
     load_scene_modes_in(&crate::cache::root_dir(), login_key)
 }
 
-fn load_scene_modes_in(root: &Path, login_key: &str) -> SceneModesLoad {
-    let Some(path) = scene_modes_path_in(root, login_key) else {
-        return SceneModesLoad::Missing;
-    };
-    let Some((scenes, modified)) = read_snapshot(&path) else {
-        return SceneModesLoad::Missing;
-    };
-    if aged_out(modified, SCENE_MODES_TTL, SystemTime::now()) {
-        SceneModesLoad::Stale(scenes)
-    } else {
-        SceneModesLoad::Fresh(scenes)
-    }
+fn load_scene_modes_in(root: &Path, login_key: &str) -> Option<SceneModesSnapshot> {
+    let path = scene_modes_path_in(root, login_key)?;
+    let (scenes, saved_at) = read_snapshot(&path)?;
+    Some(SceneModesSnapshot { scenes, saved_at })
 }
 
 /// 写快照：整份覆盖，成功这一下就是新的「拿到时刻」。
@@ -300,31 +305,29 @@ mod tests {
     fn saved_snapshot_round_trips_as_fresh() {
         let dir = tempfile::tempdir().unwrap();
         stored(dir.path(), LOGIN, &scenes(), 0);
-        match load_scene_modes_in(dir.path(), LOGIN) {
-            SceneModesLoad::Fresh(loaded) => assert_eq!(loaded, scenes()),
-            other => panic!("应命中新鲜快照，实际 {other:?}"),
-        }
+        let snapshot = load_scene_modes_in(dir.path(), LOGIN).expect("应命中快照");
+        assert_eq!(snapshot.scenes, scenes());
+        assert!(!snapshot.is_stale(SystemTime::now()), "刚写的快照要算新鲜");
     }
 
     #[test]
-    fn aged_snapshot_comes_back_stale_not_missing() {
+    fn aged_snapshot_is_still_usable() {
         let dir = tempfile::tempdir().unwrap();
         let ttl = SCENE_MODES_TTL.as_secs();
         stored(dir.path(), LOGIN, &scenes(), ttl + 60);
-        match load_scene_modes_in(dir.path(), LOGIN) {
-            SceneModesLoad::Stale(loaded) => assert_eq!(loaded, scenes()),
-            other => panic!("过期快照还得能撑页面，实际 {other:?}"),
-        }
+        let snapshot = load_scene_modes_in(dir.path(), LOGIN).expect("过期快照还得能撑页面");
+        assert_eq!(snapshot.scenes, scenes());
+        assert!(
+            snapshot.is_stale(SystemTime::now()),
+            "过了 TTL 只说明该出网换新"
+        );
     }
 
     #[test]
     fn different_logins_do_not_see_each_other() {
         let dir = tempfile::tempdir().unwrap();
         let path = stored(dir.path(), LOGIN, &scenes(), 0);
-        assert_eq!(
-            load_scene_modes_in(dir.path(), OTHER_LOGIN),
-            SceneModesLoad::Missing
-        );
+        assert!(load_scene_modes_in(dir.path(), OTHER_LOGIN).is_none());
         let name = path.file_name().unwrap().to_string_lossy().into_owned();
         assert!(!name.contains(LOGIN), "文件名里不能出现原始登录凭据");
     }
@@ -341,8 +344,8 @@ mod tests {
         assert_eq!(report.removed, 2);
         assert!(!report.incomplete);
         assert_eq!(report.refused, 0);
-        assert_eq!(load_scene_modes(LOGIN), SceneModesLoad::Missing);
-        assert_eq!(load_scene_modes(OTHER_LOGIN), SceneModesLoad::Missing);
+        assert!(load_scene_modes(LOGIN).is_none());
+        assert!(load_scene_modes(OTHER_LOGIN).is_none());
 
         // 再删一次不报错：登出流程重入不该炸。
         assert_eq!(remove_all_scene_modes().removed, 0);
@@ -355,26 +358,17 @@ mod tests {
         let path = stored(dir.path(), LOGIN, &scenes(), 0);
 
         std::fs::write(&path, b"").unwrap();
-        assert_eq!(
-            load_scene_modes_in(dir.path(), LOGIN),
-            SceneModesLoad::Missing
-        );
+        assert!(load_scene_modes_in(dir.path(), LOGIN).is_none());
         assert!(!path.exists(), "0 字节的文件留着只会每次白读");
 
         std::fs::write(&path, vec![b'{'; MAX_SNAPSHOT_BYTES as usize + 1]).unwrap();
-        assert_eq!(
-            load_scene_modes_in(dir.path(), LOGIN),
-            SceneModesLoad::Missing
-        );
+        assert!(load_scene_modes_in(dir.path(), LOGIN).is_none());
         assert!(!path.exists(), "超上限的文件不该反复读进内存");
 
         // 新版本写的文件：当没命中，但不删——人家还要用。
         // 故意把 scenes 换成另一种形状：全量解析必然失败，只有先探版本才不会被当坏文件删。
         std::fs::write(&path, b"{\"version\":2,\"scenes\":{\"list\":[]}}").unwrap();
-        assert_eq!(
-            load_scene_modes_in(dir.path(), LOGIN),
-            SceneModesLoad::Missing
-        );
+        assert!(load_scene_modes_in(dir.path(), LOGIN).is_none());
         assert!(path.exists(), "别的版本写的快照不能删");
     }
 
@@ -389,9 +383,9 @@ mod tests {
         save_scene_modes(OTHER_LOGIN, &scenes(), generation()).unwrap();
 
         remove_scene_modes_for(LOGIN);
-        assert_eq!(load_scene_modes(LOGIN), SceneModesLoad::Missing);
+        assert!(load_scene_modes(LOGIN).is_none());
         assert!(
-            matches!(load_scene_modes(OTHER_LOGIN), SceneModesLoad::Fresh(..)),
+            load_scene_modes(OTHER_LOGIN).is_some(),
             "别的账号的快照不该被一起清掉"
         );
         assert!(
@@ -401,7 +395,7 @@ mod tests {
 
         // 最后一份删掉后，空目录一起收掉。
         remove_scene_modes_for(OTHER_LOGIN);
-        assert_eq!(load_scene_modes(OTHER_LOGIN), SceneModesLoad::Missing);
+        assert!(load_scene_modes(OTHER_LOGIN).is_none());
         assert!(
             !dir.path().join(SCENE_MODES_DIR).exists(),
             "一份不剩就该收掉空目录"
@@ -423,7 +417,7 @@ mod tests {
         remove_scene_modes_for(LOGIN);
         assert!(stuck.is_dir(), "删不掉的目标要留在原地");
         assert!(
-            matches!(load_scene_modes(OTHER_LOGIN), SceneModesLoad::Fresh(..)),
+            load_scene_modes(OTHER_LOGIN).is_some(),
             "一次删失败不能顺手把别人的快照带走"
         );
     }
@@ -433,10 +427,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = stored(dir.path(), LOGIN, &scenes(), 0);
         std::fs::write(&path, b"{ not json").unwrap();
-        assert_eq!(
-            load_scene_modes_in(dir.path(), LOGIN),
-            SceneModesLoad::Missing
-        );
+        assert!(load_scene_modes_in(dir.path(), LOGIN).is_none());
         assert!(!path.exists(), "坏文件读一次就该清掉");
     }
 
@@ -444,18 +435,12 @@ mod tests {
     fn empty_or_contentless_lists_are_not_snapshots() {
         let dir = tempfile::tempdir().unwrap();
         save_scene_modes_in(dir.path(), LOGIN, &[]).unwrap();
-        assert_eq!(
-            load_scene_modes_in(dir.path(), LOGIN),
-            SceneModesLoad::Missing
-        );
+        assert!(load_scene_modes_in(dir.path(), LOGIN).is_none());
 
         let mut blank = scenes();
         blank[0].sub_queue_type = "  ".into();
         save_scene_modes_in(dir.path(), LOGIN, &blank).unwrap();
-        assert_eq!(
-            load_scene_modes_in(dir.path(), LOGIN),
-            SceneModesLoad::Missing
-        );
+        assert!(load_scene_modes_in(dir.path(), LOGIN).is_none());
     }
 
     /// 登出前排队、登出后才跑起来的写盘：清理过一次就不再落盘（#394 review）。
@@ -469,17 +454,17 @@ mod tests {
         assert_eq!(remove_all_scene_modes().removed, 0);
         // 这里就是「登出后才开始跑的那次写」：代数对不上，一个字都不写。
         save_scene_modes(LOGIN, &scenes(), queued).unwrap();
-        assert_eq!(load_scene_modes(LOGIN), SceneModesLoad::Missing);
+        assert!(load_scene_modes(LOGIN).is_none());
 
         // 新代数下照常能写：清理不该把之后的正常保存一起挡掉。
         save_scene_modes(LOGIN, &scenes(), generation()).unwrap();
-        assert!(matches!(load_scene_modes(LOGIN), SceneModesLoad::Fresh(..)));
+        assert!(load_scene_modes(LOGIN).is_some());
     }
 
     #[test]
     fn blank_login_writes_nothing() {
         let dir = tempfile::tempdir().unwrap();
         assert!(save_scene_modes_in(dir.path(), "  ", &scenes()).is_err());
-        assert_eq!(load_scene_modes_in(dir.path(), ""), SceneModesLoad::Missing);
+        assert!(load_scene_modes_in(dir.path(), "").is_none());
     }
 }
