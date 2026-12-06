@@ -198,6 +198,17 @@ fn keep_modes_on_failure(origin: SceneModesOrigin) -> bool {
     !matches!(origin, SceneModesOrigin::Empty)
 }
 
+/// 刷新失败、列表留下之后，请求状态该记成什么。
+///
+/// 快照 / 服务端结果都是真内容，记 `Ready` 加一句提示就够了；只有本地两格时
+/// 记 `Failed`，断网下挡住进页的自动重发，恢复交给页头那颗重试。
+fn state_after_failed_refresh(origin: SceneModesOrigin) -> SceneModesState {
+    match origin {
+        SceneModesOrigin::Seed => SceneModesState::Failed,
+        _ => SceneModesState::Ready,
+    }
+}
+
 /// 清单里有没有服务端给的模式：只有本地「熟悉 / 新鲜」的清单不值得落快照，
 /// 存下来下次冷启动会把它当结果，6 小时都不出网。
 fn has_server_modes(modes: &[SceneItem]) -> bool {
@@ -3005,12 +3016,7 @@ impl Root {
                     // 列表留着，但把「这次没换成」记下来：页头据此给一颗重试，
                     // 否则整个会话都没有再拉一次的入口（#394）。
                     self.scene_modes_refresh_failed = true;
-                    // 有缓存 / 服务端结果就不算失败终态；只剩本地两格时仍记失败，
-                    // 断网时别让每次进页都自动再打一轮。
-                    self.scene_modes_state = match self.scene_modes_origin {
-                        SceneModesOrigin::Seed => SceneModesState::Failed,
-                        _ => SceneModesState::Ready,
-                    };
+                    self.scene_modes_state = state_after_failed_refresh(self.scene_modes_origin);
                 } else {
                     self.fail_scene_modes();
                 }
@@ -8695,6 +8701,22 @@ mod scene_modes_gate_tests {
             "没缓存时那两格本地模式断网也能点，失败不该把它们收走"
         );
         assert!(!keep_modes_on_failure(SceneModesOrigin::Empty));
+    }
+
+    /// 只有本地两格时刷新失败要记失败终态（挡住自动重发），有真内容只提示（#394）。
+    #[test]
+    fn a_failed_refresh_only_ends_the_session_for_seeds() {
+        assert_eq!(
+            state_after_failed_refresh(SceneModesOrigin::Seed),
+            SceneModesState::Failed
+        );
+        for origin in [SceneModesOrigin::Snapshot, SceneModesOrigin::Server] {
+            assert_eq!(
+                state_after_failed_refresh(origin),
+                SceneModesState::Ready,
+                "{origin:?} 是真内容，失败只提示，不进终态"
+            );
+        }
     }
 }
 
