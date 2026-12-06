@@ -3,7 +3,10 @@
 use super::*;
 use crate::ui::middle_drag::DragTarget;
 
-/// 探索卡网格行高：148 封面 + 两行文字 + 卡片内边距。
+/// 探索卡封面边长。
+const EXPLORE_COVER: f32 = 148.0;
+
+/// 探索卡网格行高：封面 + 两行文字 + 卡片内边距。
 const CARD_ROW_H: f32 = 232.0;
 
 /// 听歌模式页：常用模式 + 探索歌单，使用变高虚拟列表只渲染可视行。
@@ -222,7 +225,7 @@ pub(crate) fn scenes_view(root: &Root, cx: &mut Context<Root>) -> AnyElement {
                                     });
                                 }
                             })
-                            .child(cover(lookup.path, 148.0, theme::radius::CARD))
+                            .child(cover(lookup.path, EXPLORE_COVER, theme::radius::CARD))
                             .child(
                                 div()
                                     .w_full()
