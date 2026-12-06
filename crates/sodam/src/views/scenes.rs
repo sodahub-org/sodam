@@ -6,7 +6,7 @@ use crate::ui::middle_drag::DragTarget;
 /// 探索卡封面边长；歌单 / 收藏卡片用的是 theme::size::CARD_COVER（156），两者不是一回事。
 const EXPLORE_COVER: f32 = 148.0;
 
-/// 探索卡网格行高：封面 + 内边距 8×2 + 两行文字，余下几像素留给字体行高。
+/// 探索卡网格行高：封面 + 内边距 8×2 + 行间距 8×2 + 两行文字，余下几像素留给字体行高。
 /// 跟着 EXPLORE_COVER 一起算，改封面时行高会同步，不会把卡片切掉。
 const CARD_ROW_H: f32 = EXPLORE_COVER + 84.0;
 
