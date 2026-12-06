@@ -21,7 +21,7 @@ use sodam_core::failure::{
 use sodam_core::library::RecommendationSource;
 use sodam_core::log_outlet::{self, log_event, LogLevel, LogTopic};
 use sodam_core::login::LoginStatus;
-use sodam_core::models::{LyricLine, PlaylistItem, SceneItem, TrackItem};
+use sodam_core::models::{has_server_modes, LyricLine, PlaylistItem, SceneItem, TrackItem};
 use sodam_core::play_failure::{
     counts_consecutive_failure, decide_play_failure, Advance, FailureRecord, Halt, NoticeChannel,
     NoticeSlot, PlayFailureDecision, PlayFailureInput, PlayIntent,
@@ -188,6 +188,14 @@ fn should_refresh_scene_modes(
         // 没拿到过：手上只有种子或者空，必须出网。
         None => true,
     }
+}
+
+/// 清空缓存之后要不要接着判一次：只在听歌模式页，且当前状态说该出网时。
+///
+/// 盘上那份没了，刚被作废的读盘也不会再来定这件事；没人接手的话页面会停在两格
+/// 种子上，等用户离开这一页再回来才动。
+fn should_resume_scene_modes_after_clear(nav: Nav, needs_request: bool) -> bool {
+    nav == Nav::Scenes && needs_request
 }
 
 /// 刷新失败、列表留下之后，请求状态该记成什么。
@@ -1789,20 +1797,12 @@ impl Root {
                 root.scene_modes_refresh_failed = false;
                 // 还在路上的读盘也作废：它读的是清之前的盘，回来会把旧内容和
                 // 旧的新鲜度装回去。
-                let preload_was_pending = root.scene_modes_preload_pending;
                 root.scene_modes_preload_seq = root.scene_modes_preload_seq.wrapping_add(1);
                 root.scene_modes_preload_pending = false;
                 if root.scene_modes_state == SceneModesState::Failed {
                     root.scene_modes_state = SceneModesState::Idle;
                 }
-                // 被作废的那次读盘本来负责「读完再定要不要出网」：人正停在这一页就接过来
-                // 判一次，别让页面停在两格种子上等下一次进页。
-                if preload_was_pending
-                    && root.nav == Nav::Scenes
-                    && root.scene_modes_needs_request()
-                {
-                    root.start_scene_modes_request(false, cx);
-                }
+                root.resume_scene_modes_after_cache_clear(cx);
                 root.refresh_cache_stats(cx);
                 cx.notify();
             });
@@ -2808,6 +2808,16 @@ impl Root {
         )
     }
 
+    /// 清空缓存之后：盘上那份没了，人正停在这一页就按当前状态重判一次要不要出网。
+    ///
+    /// 被作废的那次读盘本来负责「读完再定」，刚被收掉的重试按钮也不会自己再出现：
+    /// 没人接手的话页面会停在两格种子上，等用户离开这一页再回来才动。
+    fn resume_scene_modes_after_cache_clear(&mut self, cx: &mut Context<Self>) {
+        if should_resume_scene_modes_after_clear(self.nav, self.scene_modes_needs_request()) {
+            self.start_scene_modes_request(false, cx);
+        }
+    }
+
     /// 启动 / 登录后把当前身份的快照读进内存（#394）。
     ///
     /// 进页直接用这份：读盘慢、断网、签名服务挂都影响不到顶部那排模式。
@@ -2963,6 +2973,15 @@ impl Root {
         retry: bool,
         cx: &mut Context<Self>,
     ) {
+        // 「成功」但一条可用的服务端模式都没有：按失败处理——列表留着、页头给重试、
+        // 新鲜度不动。当成功会把这次回答记成刚换新，6 小时不出网，页面停在两格种子上。
+        let result = result.and_then(|modes| {
+            if has_server_modes(&modes) {
+                Ok(modes)
+            } else {
+                Err(anyhow::anyhow!("听歌模式返回的数据不可用"))
+            }
+        });
         match result {
             Ok(modes) => {
                 self.scene_modes_state = SceneModesState::Ready;
@@ -8701,6 +8720,48 @@ mod queue_switch_callback_tests {
         // 撞上被改掉的全局。
         theme::set_theme(ThemeKind::Dark);
         root
+    }
+
+    /// 服务端一条可用的模式都没给：按失败处理，列表留着、页头给重试（#394）。
+    #[gpui::test]
+    async fn a_seed_only_answer_counts_as_a_failed_refresh(cx: &mut TestAppContext) {
+        let root = open_root(cx);
+        cx.update_entity(&root, |root, cx| {
+            root.install_scene_modes(
+                vec![
+                    SceneItem::local_seed("熟悉模式", "familiar"),
+                    SceneItem {
+                        text: "专注".into(),
+                        entry_type: "scene_mode".into(),
+                        scene_mode_id: 7,
+                        sub_queue_type: "focus".into(),
+                        cover: String::new(),
+                    },
+                ],
+                SceneModesOrigin::Snapshot,
+                None,
+            );
+            root.apply_scene_modes(Ok(sodam_core::library::scene_modes_seed()), false, cx);
+        });
+        cx.update_entity(&root, |root, _| {
+            assert_eq!(root.scenes.len(), 2, "快照还在，没被两格种子换掉");
+            assert_eq!(root.scenes[1].scene_mode_id, 7);
+            assert!(root.scene_modes_refresh_failed, "页头据此给一颗重试");
+            assert_eq!(root.scene_modes_origin, SceneModesOrigin::Snapshot);
+            assert_eq!(root.scene_modes_state, SceneModesState::Ready);
+            assert!(
+                root.scene_modes_obtained_at.is_none(),
+                "没换成，新鲜度不该往前推"
+            );
+        });
+    }
+
+    /// 清空缓存只在听歌模式页接手判一次，别的页不动（#394）。
+    #[test]
+    fn the_clear_handover_only_fires_on_the_scenes_page() {
+        assert!(should_resume_scene_modes_after_clear(Nav::Scenes, true));
+        assert!(!should_resume_scene_modes_after_clear(Nav::Scenes, false));
+        assert!(!should_resume_scene_modes_after_clear(Nav::Search, true));
     }
 
     /// 刷新失败时页面上已经能点的内容要留着，状态按手上的内容分流。

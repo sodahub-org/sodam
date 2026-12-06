@@ -221,6 +221,19 @@ pub fn has_server_modes(scenes: &[SceneItem]) -> bool {
     scenes.iter().any(|scene| !scene.is_local_seed())
 }
 
+/// 一条模式能不能进清单、能不能从盘上读出来。
+///
+/// 名字和类型要有；id 只认「本地 -1」或服务端非负——负数只留给本地那两格，
+/// 别的负数进了清单，播放时会被当成服务端 id 发出去。
+///
+/// 建内存清单、写盘、读盘三处共用这一条，不然同一批数据会「这次会话看得到、
+/// 下次启动就没了」。
+pub fn is_usable_scene(scene: &SceneItem) -> bool {
+    !scene.text.trim().is_empty()
+        && !scene.sub_queue_type.trim().is_empty()
+        && (server_scene_mode_id(scene.scene_mode_id).is_some() || scene.is_local_seed())
+}
+
 /// 逐字歌词里的一个字/词。
 #[derive(Debug, Clone, PartialEq)]
 pub struct LyricWord {

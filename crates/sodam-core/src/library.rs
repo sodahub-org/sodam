@@ -312,7 +312,7 @@ pub fn scene_modes(session: &Session) -> anyhow::Result<Vec<SceneItem>> {
     // 空 text / 空 sub_queue_type 的条目在这里就丢掉：盘上和读盘用的是同一条门槛，
     // 内存里留着会让同一批数据「这次会话看得到、下次启动就没了」。
     let before = local.len();
-    local.retain(crate::scene_cache::is_usable_scene);
+    local.retain(crate::models::is_usable_scene);
     let dropped = before - local.len();
     if dropped > 0 {
         let dropped = dropped.to_string();
