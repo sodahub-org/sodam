@@ -3,7 +3,7 @@
 use super::*;
 use crate::ui::middle_drag::DragTarget;
 
-/// 探索卡封面边长，初版就定的尺寸；歌单 / 收藏卡片走 theme::size::CARD_COVER，两套密度别混用。
+/// 探索卡封面边长，初版就定的尺寸，没有设计依据；歌单 / 收藏卡片走 theme::size::CARD_COVER，别顺手改成一致。
 const EXPLORE_COVER: f32 = 148.0;
 
 /// 两行文字（标题 Body、副标题 Small）的合计高度，含一点行高余量。
