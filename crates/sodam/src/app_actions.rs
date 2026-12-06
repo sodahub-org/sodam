@@ -2968,11 +2968,12 @@ impl Root {
     ) {
         match result {
             // 服务端这次一条可用的模式都没给：不是网络失败，也不是换新成功。
-            // 列表、来源、新鲜度都不动（下一次进页会照常再试），页面不弹「检查网络」，
-            // 状态也不记成 `Failed`——那会把探索卡的自动加载一起挡住。
+            // 列表、来源、新鲜度都不动——手上那份过期或没有时，下一次进页会再试。
+            // 页面不弹「检查网络」，状态也不记成 `Failed`（那会连探索卡的自动加载
+            // 一起挡住）。这不是异常，Info 记一笔就够：新账号本来就没有服务端模式。
             Ok(modes) if !has_server_modes(&modes) => {
                 log_event(
-                    LogLevel::Warn,
+                    LogLevel::Info,
                     LogTopic::App,
                     "scenes_modes_empty_answer",
                     &[],
@@ -8761,16 +8762,30 @@ mod queue_switch_callback_tests {
         });
     }
 
-    /// 清空缓存之后停在听歌模式页：接着发一次请求，别停在两格种子上（#394）。
+    /// 清空缓存之后接手判一次：只在这页、且这一轮还没失败过时才发（#394）。
     #[gpui::test]
     async fn clearing_the_cache_resumes_the_mode_decision(cx: &mut TestAppContext) {
         let root = open_root(cx);
         cx.update_entity(&root, |root, cx| {
-            root.nav = Nav::Scenes;
             root.scenes = Arc::new(sodam_core::library::scene_modes_seed());
             root.scene_modes_origin = SceneModesOrigin::Seed;
             root.scene_modes_state = SceneModesState::Idle;
             root.scene_modes_obtained_at = None;
+            root.scene_modes_refresh_failed = false;
+
+            root.nav = Nav::Search;
+            root.resume_scene_modes_after_cache_clear(cx);
+            assert_eq!(root.scene_modes_state, SceneModesState::Idle, "别的页不动");
+
+            root.nav = Nav::Scenes;
+            root.scene_modes_refresh_failed = true;
+            root.resume_scene_modes_after_cache_clear(cx);
+            assert_eq!(
+                root.scene_modes_state,
+                SceneModesState::Idle,
+                "刚失败过就等用户点重试"
+            );
+
             root.scene_modes_refresh_failed = false;
             root.resume_scene_modes_after_cache_clear(cx);
             assert_eq!(

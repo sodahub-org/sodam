@@ -215,7 +215,7 @@ pub fn server_scene_mode_id(id: i64) -> Option<i64> {
     (id >= 0).then_some(id)
 }
 
-/// 清单里有没有服务端给的模式：只有本地「熟悉 / 新鲜」的清单不值得落快照，
+/// 列表里有没有服务端给的模式：只有本地「熟悉 / 新鲜」的列表不值得落快照，
 /// 存下来下次冷启动会把它当结果，6 小时不出网。
 pub fn has_server_modes(scenes: &[SceneItem]) -> bool {
     scenes.iter().any(|scene| !scene.is_local_seed())
