@@ -2,6 +2,10 @@
 
 use super::*;
 use crate::ui::middle_drag::DragTarget;
+
+/// 探索卡网格行高：148 封面 + 两行文字 + 卡片内边距。
+const CARD_ROW_H: f32 = 232.0;
+
 /// 听歌模式页：常用模式 + 探索歌单，使用变高虚拟列表只渲染可视行。
 pub(crate) fn scenes_view(root: &Root, cx: &mut Context<Root>) -> AnyElement {
     let scenes = root.scenes.clone();
@@ -159,7 +163,7 @@ pub(crate) fn scenes_view(root: &Root, cx: &mut Context<Root>) -> AnyElement {
                     return div()
                         .id(("scene-card-row", row))
                         .w_full()
-                        .h(px(232.0))
+                        .h(px(CARD_ROW_H))
                         .flex()
                         .items_center()
                         .justify_center()
@@ -173,7 +177,7 @@ pub(crate) fn scenes_view(root: &Root, cx: &mut Context<Root>) -> AnyElement {
                     .flex_row()
                     .items_start()
                     .gap(px(theme::space::LG))
-                    .h(px(232.0));
+                    .h(px(CARD_ROW_H));
 
                 for column in 0..card_columns {
                     let Some(card) = cards.get(row * card_columns + column) else {
