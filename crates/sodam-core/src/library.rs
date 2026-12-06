@@ -278,10 +278,16 @@ pub fn scene_modes(session: &Session) -> anyhow::Result<Vec<SceneItem>> {
         .flat_map(|block| block.feed_mode.iter())
         .collect::<Vec<_>>();
     for item in server {
+        let scene_mode_id = item.entity.feed_scene_mode.scene_mode_id;
+        // 负数只留给本地那两格（-1）。服务端给了别的负数就当坏数据丢掉，
+        // 免得播放时被当成服务端 id 发出去。
+        if scene_mode_id < 0 {
+            continue;
+        }
         local.push(SceneItem {
             text: item.text.clone(),
             entry_type: item.entry_type.clone(),
-            scene_mode_id: item.entity.feed_scene_mode.scene_mode_id,
+            scene_mode_id,
             sub_queue_type: item.entity.feed_scene_mode.sub_queue_type.clone(),
             cover: {
                 let image = &item.url_info;

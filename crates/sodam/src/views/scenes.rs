@@ -1,7 +1,6 @@
 //! 听歌模式页。
 
 use super::*;
-use crate::app::SceneModesState;
 use crate::ui::middle_drag::DragTarget;
 /// 听歌模式页：常用模式 + 探索歌单，使用变高虚拟列表只渲染可视行。
 pub(crate) fn scenes_view(root: &Root, cx: &mut Context<Root>) -> AnyElement {
@@ -21,7 +20,6 @@ pub(crate) fn scenes_view(root: &Root, cx: &mut Context<Root>) -> AnyElement {
         .as_ref()
         .and_then(|source| source.scene.as_ref())
         .map(|scene| scene.sub_queue_type.clone());
-    let modes_state = root.scene_modes_state;
     let refresh_failed = root.scene_modes_refresh_failed;
     let loading_cards = root.loading_scene_cards;
     let cards_failed = root.scene_cards_failed;
@@ -46,7 +44,7 @@ pub(crate) fn scenes_view(root: &Root, cx: &mut Context<Root>) -> AnyElement {
                 .justify_between()
                 .pb(px(theme::space::MD))
                 .child(section_title(language.text("常用模式")));
-            if refresh_failed && !scenes.is_empty() {
+            if refresh_failed {
                 header = header.child(scene_modes_retry_pill(
                     "retry-scene-modes-stale",
                     language,
@@ -59,31 +57,15 @@ pub(crate) fn scenes_view(root: &Root, cx: &mut Context<Root>) -> AnyElement {
         else if index <= common_rows {
             let row = index - 1;
             if scenes.is_empty() {
-                // 失败给「不可用 + 重试」，其余（含刚进页）就说实话：这会儿确实没内容。
-                // 拿转圈顶替失败会让页面永远像在加载，用户没有可点的恢复动作。
-                let state = if modes_state == SceneModesState::Failed {
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(px(theme::space::MD))
-                        .text_size(theme::Text::Small.size())
-                        .text_color(theme::text_muted())
-                        .child(language.text("常用模式暂不可用").to_string())
-                        .child(scene_modes_retry_pill(
-                            "retry-scene-modes",
-                            language,
-                            entity.clone(),
-                        ))
-                        .into_any_element()
-                } else {
-                    div()
-                        .text_size(theme::Text::Small.size())
-                        .text_color(theme::text_muted())
-                        .child(language.text("暂无常用模式").to_string())
-                        .into_any_element()
-                };
+                // 页面级没有加载态：进页就装了种子或快照，这里只在未登录 / 真没内容时
+                // 露一句实话。刷新失败的恢复入口是页头那颗重试，不靠这块。
+                let state = div()
+                    .text_size(theme::Text::Small.size())
+                    .text_color(theme::text_muted())
+                    .child(language.text("暂无常用模式").to_string())
+                    .into_any_element();
                 return div()
-                    .id("scene-modes-loading")
+                    .id("scene-modes-empty")
                     .w_full()
                     .h(px(theme::size::CONTROL + 20.0))
                     .flex()

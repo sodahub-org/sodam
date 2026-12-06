@@ -177,7 +177,7 @@ pub struct AlbumDetail {
 
 /// 听歌模式（场景模式）条目。
 ///
-/// 会落盘成快照，格式版本见 `scene_cache::SNAPSHOT_VERSION`：改字段就得换版本号。
+/// 会落盘成快照；改字段要同步改 `scene_cache` 里的快照版本号。
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct SceneItem {
     pub text: String,

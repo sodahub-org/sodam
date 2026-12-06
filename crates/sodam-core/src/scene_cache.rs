@@ -12,9 +12,10 @@
 //! 换 Cookie 但没走登出（重新扫码、环境变量变了）会留一份没人再读的旧文件，
 //! 一份几 KB，下次「清空缓存」时一起删掉。
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Mutex;
+use std::sync::{LazyLock, Mutex};
 use std::time::{Duration, SystemTime};
 
 use crate::cache::{aged_out, identity_fingerprint, write_cache_file_atomic};
@@ -34,15 +35,52 @@ const SNAPSHOT_VERSION: u32 = 1;
 const FINGERPRINT_DOMAIN: &str = "sodam-scene-modes-v1";
 /// 落盘与清理互斥：登出、「清空缓存」的删除都排在同一把锁后面，不能和写盘交叉。
 static SNAPSHOT_WRITE_LOCK: Mutex<()> = Mutex::new(());
-/// 清理代数：登出/清缓存每清一次加一，早先排队的写盘看到变化就不再落盘。
+/// 全局清理代数：「清空缓存」每清一次加一，所有排队的写盘都作废。
+static GLOBAL_GENERATION: AtomicU64 = AtomicU64::new(0);
+/// 每个登录身份各自的清理代数：登出只作废离开那个身份的排队写盘，
+/// 不会顺手把另一个账号刚排的写盘一起丢掉。
+static LOGIN_GENERATIONS: LazyLock<Mutex<HashMap<String, u64>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// 排一次写盘时记下的清理代数；落盘前对一次，期间清理过就不写。
 ///
 /// 光有锁不够：一次「登出前排队、登出后才开始跑」的写盘会在清理之后把文件
 /// 重新写回来。代数在锁里比一次，才能保证「清理完成之后不会再有那次写」。
-static SNAPSHOT_GENERATION: AtomicU64 = AtomicU64::new(0);
+#[derive(Clone, Copy, Debug)]
+pub struct SaveTicket {
+    global: u64,
+    login: u64,
+}
 
-/// 此刻的清理代数。排一次写盘时记下它，落盘前再对一次。
-pub fn generation() -> u64 {
-    SNAPSHOT_GENERATION.load(Ordering::Acquire)
+/// 取此刻的清理代数：排队写盘时记下，交给 [`save_scene_modes`]。
+pub fn ticket(login_key: &str) -> SaveTicket {
+    SaveTicket {
+        global: GLOBAL_GENERATION.load(Ordering::Acquire),
+        login: login_generation(login_key),
+    }
+}
+
+fn login_generation(login_key: &str) -> u64 {
+    let Some(fingerprint) = identity_fingerprint(FINGERPRINT_DOMAIN, login_key) else {
+        return 0;
+    };
+    LOGIN_GENERATIONS
+        .lock()
+        .unwrap_or_else(|err| err.into_inner())
+        .get(&fingerprint)
+        .copied()
+        .unwrap_or(0)
+}
+
+/// 只给某个身份换代：别的账号排着的写盘不受影响。
+fn bump_login_generation(login_key: &str) {
+    let Some(fingerprint) = identity_fingerprint(FINGERPRINT_DOMAIN, login_key) else {
+        return;
+    };
+    let mut generations = LOGIN_GENERATIONS
+        .lock()
+        .unwrap_or_else(|err| err.into_inner());
+    *generations.entry(fingerprint).or_insert(0) += 1;
 }
 
 fn lock_writes() -> std::sync::MutexGuard<'static, ()> {
@@ -93,17 +131,29 @@ fn load_scene_modes_in(root: &Path, login_key: &str) -> Option<SceneModesSnapsho
     Some(SceneModesSnapshot { scenes, saved_at })
 }
 
+/// 一条模式能不能进快照、能不能从快照读出来。
+///
+/// 名字和类型要有；id 只认「本地 -1」或服务端非负——负数只留给本地那两格，
+/// 别的负数进了快照，播放时会被当成服务端 id 发出去。
+fn is_usable_scene(scene: &SceneItem) -> bool {
+    !scene.text.trim().is_empty()
+        && !scene.sub_queue_type.trim().is_empty()
+        && (scene.scene_mode_id >= 0 || scene.is_local_seed())
+}
+
 /// 写快照：整份覆盖，成功这一下就是新的「拿到时刻」。
 ///
-/// `scheduled_generation` 是排队时 [`generation`] 的值：期间清理过一次（登出、清空缓存），
+/// `ticket` 是排队时 [`ticket`] 的值：期间清理过一次（登出、清空缓存），
 /// 这次写就作废——不然它会把刚清掉的文件重新写回来。
 pub fn save_scene_modes(
     login_key: &str,
     scenes: &[SceneItem],
-    scheduled_generation: u64,
+    ticket: SaveTicket,
 ) -> std::io::Result<()> {
     let _guard = lock_writes();
-    if generation() != scheduled_generation {
+    if GLOBAL_GENERATION.load(Ordering::Acquire) != ticket.global
+        || login_generation(login_key) != ticket.login
+    {
         return Ok(());
     }
     save_scene_modes_in(&crate::cache::root_dir(), login_key, scenes)
@@ -116,9 +166,18 @@ fn save_scene_modes_in(root: &Path, login_key: &str, scenes: &[SceneItem]) -> st
             "登录身份缺失，快照不落盘",
         ));
     };
+    // 和读盘用同一套门槛：不合格的条目先滤掉，别写一份下次启动会被整份拒收的文件。
+    let scenes: Vec<SceneItem> = scenes
+        .iter()
+        .filter(|scene| is_usable_scene(scene))
+        .cloned()
+        .collect();
+    if scenes.is_empty() {
+        return Ok(());
+    }
     let bytes = serde_json::to_vec(&SnapshotFile {
         version: SNAPSHOT_VERSION,
-        scenes: scenes.to_vec(),
+        scenes,
     })
     .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))?;
     if let Some(parent) = path.parent() {
@@ -138,7 +197,11 @@ fn save_scene_modes_in(root: &Path, login_key: &str, scenes: &[SceneItem]) -> st
 pub fn remove_all_scene_modes() -> crate::cache::ClearReport {
     // 先换代再进锁：已经在排队的写盘要么在锁外被代数挡掉，
     // 要么在锁内已经写完、被这一轮清理一起删掉。
-    SNAPSHOT_GENERATION.fetch_add(1, Ordering::AcqRel);
+    GLOBAL_GENERATION.fetch_add(1, Ordering::AcqRel);
+    LOGIN_GENERATIONS
+        .lock()
+        .unwrap_or_else(|err| err.into_inner())
+        .clear();
     let _guard = lock_writes();
     let dir = crate::cache::root_dir().join(SCENE_MODES_DIR);
     let report = crate::cache::clear_subdir(&dir);
@@ -161,7 +224,8 @@ pub fn remove_scene_modes_for(login_key: &str) {
         return;
     };
     // 再换代、进锁：排队中的写盘不能把删掉的文件写回来。
-    SNAPSHOT_GENERATION.fetch_add(1, Ordering::AcqRel);
+    // 只给离开的这个身份换代：同一个缓存根下别的账号刚排的写盘照常落。
+    bump_login_generation(login_key);
     let _guard = lock_writes();
     match std::fs::remove_file(&path) {
         Ok(()) => {}
@@ -205,16 +269,22 @@ fn read_snapshot(path: &Path) -> Option<(Vec<SceneItem>, SystemTime)> {
     let modified = match meta.modified() {
         Ok(modified) => modified,
         Err(err) => {
+            // 读不到 mtime 只是这一下读不到，不代表文件坏了：留着下次再读。
             let error = err.to_string();
-            reject(path, "no_mtime", Some(error.as_str()));
+            crate::cache::log_cache_warn("scenes_modes_cache_unreadable", "no_mtime", Some(&error));
             return None;
         }
     };
     let bytes = match std::fs::read(path) {
         Ok(bytes) => bytes,
         Err(err) => {
+            // 瞬时读失败（网络盘、权限、别的实例在换文件）不该顺手删掉好快照。
             let error = err.to_string();
-            reject(path, "read_error", Some(error.as_str()));
+            crate::cache::log_cache_warn(
+                "scenes_modes_cache_unreadable",
+                "read_error",
+                Some(&error),
+            );
             return None;
         }
     };
@@ -240,12 +310,7 @@ fn read_snapshot(path: &Path) -> Option<(Vec<SceneItem>, SystemTime)> {
             return None;
         }
     };
-    if parsed.scenes.is_empty()
-        || parsed
-            .scenes
-            .iter()
-            .any(|scene| scene.text.trim().is_empty() || scene.sub_queue_type.trim().is_empty())
-    {
+    if parsed.scenes.is_empty() || !parsed.scenes.iter().all(is_usable_scene) {
         reject(path, "content", None);
         return None;
     }
@@ -335,8 +400,8 @@ mod tests {
         let _lock = crate::env_test_lock();
         let dir = tempfile::tempdir().unwrap();
         let _guard = crate::EnvGuard::set(crate::cache::CACHE_DIR_ENV_KEY, dir.path().as_os_str());
-        save_scene_modes(LOGIN, &scenes(), generation()).unwrap();
-        save_scene_modes(OTHER_LOGIN, &scenes(), generation()).unwrap();
+        save_scene_modes(LOGIN, &scenes(), ticket(LOGIN)).unwrap();
+        save_scene_modes(OTHER_LOGIN, &scenes(), ticket(OTHER_LOGIN)).unwrap();
 
         let report = remove_all_scene_modes();
         assert_eq!(report.removed, 2);
@@ -377,8 +442,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let _guard = crate::EnvGuard::set(crate::cache::CACHE_DIR_ENV_KEY, dir.path().as_os_str());
 
-        save_scene_modes(LOGIN, &scenes(), generation()).unwrap();
-        save_scene_modes(OTHER_LOGIN, &scenes(), generation()).unwrap();
+        save_scene_modes(LOGIN, &scenes(), ticket(LOGIN)).unwrap();
+        save_scene_modes(OTHER_LOGIN, &scenes(), ticket(OTHER_LOGIN)).unwrap();
 
         remove_scene_modes_for(LOGIN);
         assert!(load_scene_modes(LOGIN).is_none());
@@ -410,7 +475,7 @@ mod tests {
         // 同名目录占住 LOGIN 的位置：这个路径上的 remove_file 必然失败。
         let stuck = scene_modes_path_in(dir.path(), LOGIN).unwrap();
         std::fs::create_dir_all(&stuck).unwrap();
-        save_scene_modes(OTHER_LOGIN, &scenes(), generation()).unwrap();
+        save_scene_modes(OTHER_LOGIN, &scenes(), ticket(OTHER_LOGIN)).unwrap();
 
         remove_scene_modes_for(LOGIN);
         assert!(stuck.is_dir(), "删不掉的目标要留在原地");
@@ -430,15 +495,49 @@ mod tests {
     }
 
     #[test]
-    fn empty_or_contentless_lists_are_not_snapshots() {
+    fn empty_lists_are_not_snapshots() {
         let dir = tempfile::tempdir().unwrap();
         save_scene_modes_in(dir.path(), LOGIN, &[]).unwrap();
         assert!(load_scene_modes_in(dir.path(), LOGIN).is_none());
 
-        let mut blank = scenes();
-        blank[0].sub_queue_type = "  ".into();
+        // 一条合格的都没有：一个字都不写，别留一份下次必被拒收的文件。
+        let blank = vec![SceneItem {
+            text: "  ".into(),
+            ..SceneItem::local_seed("熟悉模式", "familiar")
+        }];
         save_scene_modes_in(dir.path(), LOGIN, &blank).unwrap();
         assert!(load_scene_modes_in(dir.path(), LOGIN).is_none());
+    }
+
+    /// 写盘和读盘用同一套门槛：不合格的条目落盘前就滤掉（#394 review）。
+    #[test]
+    fn unusable_entries_are_dropped_before_saving() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut list = scenes();
+        list[0].sub_queue_type = "  ".into();
+        save_scene_modes_in(dir.path(), LOGIN, &list).unwrap();
+
+        let snapshot = load_scene_modes_in(dir.path(), LOGIN).expect("剩下那条合格的要能读回来");
+        assert_eq!(snapshot.scenes, vec![scenes()[1].clone()]);
+    }
+
+    /// 别的负数 id 不进快照：它冒充不了本地模式，也不该被当成服务端 id 发出去。
+    #[test]
+    fn unknown_negative_ids_are_rejected_on_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = scene_modes_path_in(dir.path(), LOGIN).unwrap();
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let mut bad = scenes();
+        bad[1].scene_mode_id = -2;
+        let bytes = serde_json::to_vec(&SnapshotFile {
+            version: SNAPSHOT_VERSION,
+            scenes: bad,
+        })
+        .unwrap();
+        std::fs::write(&path, bytes).unwrap();
+
+        assert!(load_scene_modes_in(dir.path(), LOGIN).is_none());
+        assert!(!path.exists(), "读出来不合格就删掉");
     }
 
     /// 登出前排队、登出后才跑起来的写盘：清理过一次就不再落盘（#394 review）。
@@ -448,15 +547,31 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let _guard = crate::EnvGuard::set(crate::cache::CACHE_DIR_ENV_KEY, dir.path().as_os_str());
 
-        let queued = generation();
+        let queued = ticket(LOGIN);
         assert_eq!(remove_all_scene_modes().removed, 0);
         // 这里就是「登出后才开始跑的那次写」：代数对不上，一个字都不写。
         save_scene_modes(LOGIN, &scenes(), queued).unwrap();
         assert!(load_scene_modes(LOGIN).is_none());
 
         // 新代数下照常能写：清理不该把之后的正常保存一起挡掉。
-        save_scene_modes(LOGIN, &scenes(), generation()).unwrap();
+        save_scene_modes(LOGIN, &scenes(), ticket(LOGIN)).unwrap();
         assert!(load_scene_modes(LOGIN).is_some());
+    }
+
+    /// 登出 A 只作废 A 排着的写盘：B 刚排的那次照常落（#394 review）。
+    #[test]
+    fn logging_out_one_login_does_not_discard_the_other_saves() {
+        let _lock = crate::env_test_lock();
+        let dir = tempfile::tempdir().unwrap();
+        let _guard = crate::EnvGuard::set(crate::cache::CACHE_DIR_ENV_KEY, dir.path().as_os_str());
+
+        save_scene_modes(LOGIN, &scenes(), ticket(LOGIN)).unwrap();
+        let queued = ticket(OTHER_LOGIN);
+        remove_scene_modes_for(LOGIN);
+        // B 的写盘在 A 的清理之后才跑起来：代数没被 A 带走，照常落盘。
+        save_scene_modes(OTHER_LOGIN, &scenes(), queued).unwrap();
+        assert!(load_scene_modes(OTHER_LOGIN).is_some());
+        assert!(load_scene_modes(LOGIN).is_none());
     }
 
     #[test]

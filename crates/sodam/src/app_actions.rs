@@ -190,14 +190,6 @@ fn should_refresh_scene_modes(
     }
 }
 
-/// 刷新失败时该不该保住页面上的列表：只要手上有点得动的东西就留着。
-///
-/// 快照、这次服务端拿到的清单都留着；只剩那两格本地种子也留着——它们不依赖
-/// 接口，断网时照样能点。真正什么都没有（`Empty`）才落到失败终态。
-fn keep_modes_on_failure(origin: SceneModesOrigin) -> bool {
-    !matches!(origin, SceneModesOrigin::Empty)
-}
-
 /// 刷新失败、列表留下之后，请求状态该记成什么。
 ///
 /// 快照 / 服务端结果都是真内容，记 `Ready` 加一句提示就够了；只有本地两格时
@@ -1797,8 +1789,13 @@ impl Root {
                     root.notify_success_once("cache-clear", message);
                 }
                 // 盘上的快照已经删了：内存里这份还能显示，但下一次进页要重新拉，
-                // 否则会以为还有 6 小时的新鲜期（#394）。
+                // 否则会以为还有 6 小时的新鲜期；上一轮的失败提示也一并收掉，
+                // 不然清完缓存还是不给自动重拉（#394）。
                 root.scene_modes_obtained_at = None;
+                root.scene_modes_refresh_failed = false;
+                if root.scene_modes_state == SceneModesState::Failed {
+                    root.scene_modes_state = SceneModesState::Idle;
+                }
                 root.refresh_cache_stats(cx);
                 cx.notify();
             });
@@ -2900,8 +2897,9 @@ impl Root {
 
     /// 把一份清单换上页面：行数、内容来源和「拿到时刻」一起更新。
     ///
-    /// 这里不预取封面：模式格子画的是按 `sub_queue_type` 找的本地图标，
-    /// `cover` 字段页面用不上。启动预加载也走这里，别让它在开窗时拉一串图（#394）。
+    /// 这里不预取封面：模式格子画的是按 `sub_queue_type` 找的本地图标。
+    /// `cover` 照旧随清单存进快照（服务端原样数据），但页面不读它；
+    /// 启动预加载也走这里，别让它在开窗时拉一串图（#394）。
     fn install_scene_modes(
         &mut self,
         modes: Vec<SceneItem>,
@@ -2932,11 +2930,11 @@ impl Root {
             return;
         };
         // 排队那一刻的清理代数：期间登出或清过缓存，这次写就作废（scene_cache 内比）。
-        let generation = sodam_core::scene_cache::generation();
+        let ticket = sodam_core::scene_cache::ticket(&login_key);
         let scenes = self.scenes.clone();
         cx.background_spawn(async move {
             if let Err(err) =
-                sodam_core::scene_cache::save_scene_modes(&login_key, scenes.as_slice(), generation)
+                sodam_core::scene_cache::save_scene_modes(&login_key, scenes.as_slice(), ticket)
             {
                 let error = err.to_string();
                 log_event(
@@ -2950,18 +2948,7 @@ impl Root {
         .detach();
     }
 
-    /// 落到「常用模式暂不可用」：手上真的一点内容都没有时才走这里。
-    fn fail_scene_modes(&mut self) {
-        self.scene_modes_state = SceneModesState::Failed;
-        self.scene_modes_origin = SceneModesOrigin::Empty;
-        self.scene_modes_refresh_failed = false;
-        self.scene_modes_obtained_at = None;
-        self.scenes = Arc::new(Vec::new());
-        self.sync_scenes_list();
-    }
-
-    /// 模式结果落回：成功换列表并落快照；失败时手上能点的内容都留着，
-    /// 真什么都没有才落失败终态。
+    /// 模式结果落回：成功换列表并落快照；失败时手上能点的内容都留着，只提示。
     fn apply_scene_modes(
         &mut self,
         result: anyhow::Result<Vec<SceneItem>>,
@@ -3001,8 +2988,8 @@ impl Root {
                 }
             }
             Err(err) => {
-                let keep_list = keep_modes_on_failure(self.scene_modes_origin);
-                // 失败默认可见：只开到 DEBUG 才记等于报障时又是空白。
+                // 发请求前一定装过种子或快照，页面上总有能点的内容：留着并提示。
+                // 「这次没换成」也记下来，页头据此给一颗重试（#394）。
                 let error = err.to_string();
                 log_event(
                     LogLevel::Warn,
@@ -3012,14 +2999,8 @@ impl Root {
                 );
                 let message = self.failure_text("读取听歌模式失败", &err, REMOTE_TEXT);
                 self.notify_warning_once("scenes-load-failed", message);
-                if keep_list {
-                    // 列表留着，但把「这次没换成」记下来：页头据此给一颗重试，
-                    // 否则整个会话都没有再拉一次的入口（#394）。
-                    self.scene_modes_refresh_failed = true;
-                    self.scene_modes_state = state_after_failed_refresh(self.scene_modes_origin);
-                } else {
-                    self.fail_scene_modes();
-                }
+                self.scene_modes_refresh_failed = true;
+                self.scene_modes_state = state_after_failed_refresh(self.scene_modes_origin);
             }
         }
     }
@@ -7425,7 +7406,7 @@ mod view_takeover_tests {
     }
 
     /// 切出某个函数的函数体：源码字符串守卫都要按函数看，不然会扫到隔壁。
-    fn body_of<'a>(source: &'a str, owner: &str) -> &'a str {
+    pub(super) fn body_of<'a>(source: &'a str, owner: &str) -> &'a str {
         let body = source
             .split(owner)
             .nth(1)
@@ -8419,6 +8400,7 @@ mod tests {
 
 #[cfg(test)]
 mod scene_modes_gate_tests {
+    use super::view_takeover_tests::body_of;
     use super::*;
 
     /// 失败终态挡住的是自动重发，不是用户点的重试（#213）。
@@ -8485,11 +8467,7 @@ mod scene_modes_gate_tests {
     #[test]
     fn retrying_modes_does_not_append_scene_cards() {
         let source = include_str!("app_actions.rs");
-        let body = source
-            .split("pub fn retry_scene_modes")
-            .nth(1)
-            .expect("retry_scene_modes 应当存在");
-        let body = &body[..body.find("pub fn start_scene_queue").unwrap_or(body.len())];
+        let body = body_of(source, "pub fn retry_scene_modes");
 
         assert!(
             body.contains("start_scene_modes_request(true"),
@@ -8509,23 +8487,13 @@ mod scene_modes_gate_tests {
     #[test]
     fn mode_result_does_not_wait_for_the_cards_request() {
         let source = include_str!("app_actions.rs");
-        let modes = source
-            .split("fn start_scene_modes_request")
-            .nth(1)
-            .expect("start_scene_modes_request 应当存在");
-        let modes = &modes[..modes.find("fn apply_scene_modes").unwrap_or(modes.len())];
+        let modes = body_of(source, "fn start_scene_modes_request");
         assert!(
             !modes.contains("scene_discover_cards"),
             "模式请求不该把探索卡串在同一条后台任务里"
         );
 
-        let cards = source
-            .split("fn start_scene_cards_request")
-            .nth(1)
-            .expect("start_scene_cards_request 应当存在");
-        let cards = &cards[..cards
-            .find("pub fn retry_scene_modes")
-            .unwrap_or(cards.len())];
+        let cards = body_of(source, "fn start_scene_cards_request");
         assert!(
             !cards.contains("scene_modes("),
             "探索卡请求不该写常用模式的状态"
@@ -8537,11 +8505,7 @@ mod scene_modes_gate_tests {
     #[test]
     fn snapshot_is_loaded_before_the_page_opens() {
         let source = include_str!("app_actions.rs");
-        let preload = source
-            .split("fn preload_scene_modes")
-            .nth(1)
-            .expect("preload_scene_modes 应当存在");
-        let preload = &preload[..preload.find("fn ").unwrap_or(preload.len())];
+        let preload = body_of(source, "fn preload_scene_modes");
         assert!(
             preload.contains("scene_cache::load_scene_modes"),
             "快照读盘要收在启动 / 登录后的预加载里"
@@ -8555,22 +8519,12 @@ mod scene_modes_gate_tests {
             "已经拿到这次的服务端结果就别用旧快照盖回去"
         );
 
-        let request = source
-            .split("fn start_scene_modes_request")
-            .nth(1)
-            .expect("start_scene_modes_request 应当存在");
-        let request = &request[..request
-            .find("fn spawn_scene_modes_request")
-            .unwrap_or(request.len())];
+        let request = body_of(source, "fn start_scene_modes_request");
         assert!(
             !request.contains("scene_cache::load_scene_modes"),
             "进页时不再读盘，首帧直接用手上的列表"
         );
-        let needs = source
-            .split("fn scene_modes_needs_request")
-            .nth(1)
-            .expect("scene_modes_needs_request 应当存在");
-        let needs = &needs[..needs.find("fn ").unwrap_or(needs.len())];
+        let needs = body_of(source, "fn scene_modes_needs_request");
         assert!(
             needs.contains("scene_modes_preload_pending"),
             "快照还在读盘时进页不该先出网，免得把「还没读到」当成「没有」"
@@ -8585,51 +8539,21 @@ mod scene_modes_gate_tests {
         );
     }
 
-    /// 快照在手时刷新失败不清列表；没快照才落到失败终态（#394）。
+    /// 刷新失败时列表留着，状态按手上的内容分流（#394）。
     #[test]
     fn a_failed_refresh_keeps_the_snapshot() {
         let source = include_str!("app_actions.rs");
-        let body = source
-            .split("fn apply_scene_modes(")
-            .nth(1)
-            .expect("apply_scene_modes 应当存在");
-        let body = &body[..body
-            .find("fn start_scene_cards_request")
-            .unwrap_or(body.len())];
-
-        assert!(
-            body.contains("keep_modes_on_failure(self.scene_modes_origin)"),
-            "失败分支要先问一句手上是不是快照"
-        );
+        let body = body_of(source, "fn apply_scene_modes(");
         let err_arm = &body[body
             .find("Err(err) =>")
             .expect("apply_scene_modes 要有失败分支")..];
         assert!(
-            err_arm.contains("SceneModesState::Ready"),
-            "有快照时失败只提醒一句，不回失败终态"
+            err_arm.contains("state_after_failed_refresh(self.scene_modes_origin)"),
+            "失败后进哪个状态由手上的内容决定（映射另有单测）"
         );
         assert!(
-            err_arm.contains("self.fail_scene_modes()"),
-            "没快照时仍要落到可重试的失败终态"
-        );
-
-        // 失败终态的具体写法收在 fail_scene_modes 里：列表、来源、状态一处改完。
-        let fail = source
-            .split("fn fail_scene_modes")
-            .nth(1)
-            .expect("fail_scene_modes 应当存在");
-        let fail = &fail[..fail.find("\n    fn ").unwrap_or(fail.len())];
-        assert!(
-            fail.contains("SceneModesState::Failed"),
-            "失败终态要落在 Failed"
-        );
-        assert!(
-            fail.contains("SceneModesOrigin::Empty"),
-            "种子只是占位，失败时要跟列表一起收起"
-        );
-        assert!(
-            fail.contains("Arc::new(Vec::new())"),
-            "失败时列表要清空，不能留占位"
+            !err_arm.contains("Arc::new(Vec::new())"),
+            "失败不该清掉已经显示的内容"
         );
     }
 
@@ -8638,21 +8562,13 @@ mod scene_modes_gate_tests {
     fn snapshots_are_login_scoped_and_removed_on_logout() {
         let source = include_str!("app_actions.rs");
 
-        let read = source
-            .split("fn preload_scene_modes")
-            .nth(1)
-            .expect("preload_scene_modes 应当存在");
-        let read = &read[..read.find("fn ").unwrap_or(read.len())];
+        let read = body_of(source, "fn preload_scene_modes");
         assert!(
             !read.contains("self.account"),
             "账号 id 要等签名请求回来才知道，不能拿来当快照的键"
         );
 
-        let clear = source
-            .split("fn clear_identity_state")
-            .nth(1)
-            .expect("clear_identity_state 应当存在");
-        let clear = &clear[..clear.find("\n    fn ").unwrap_or(clear.len())];
+        let clear = body_of(source, "fn clear_identity_state");
         assert!(
             clear.contains("remove_scene_modes_for(&departing_login)"),
             "清快照要用离开的那个身份算键，只清自己那一份"
@@ -8689,18 +8605,6 @@ mod scene_modes_gate_tests {
             ..SceneItem::default()
         });
         assert!(has_server_modes(&modes));
-    }
-
-    /// 刷新失败时，页面上已经能点的内容都留着；什么都没有才清空（#394）。
-    #[test]
-    fn displayed_content_survives_a_failed_refresh() {
-        assert!(keep_modes_on_failure(SceneModesOrigin::Snapshot));
-        assert!(keep_modes_on_failure(SceneModesOrigin::Server));
-        assert!(
-            keep_modes_on_failure(SceneModesOrigin::Seed),
-            "没缓存时那两格本地模式断网也能点，失败不该把它们收走"
-        );
-        assert!(!keep_modes_on_failure(SceneModesOrigin::Empty));
     }
 
     /// 只有本地两格时刷新失败要记失败终态（挡住自动重发），有真内容只提示（#394）。
