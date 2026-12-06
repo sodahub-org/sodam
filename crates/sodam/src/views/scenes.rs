@@ -141,6 +141,31 @@ pub(crate) fn scenes_view(root: &Root, cx: &mut Context<Root>) -> AnyElement {
             // 探索卡虚拟网格行
             if index < card_rows {
                 let row = index;
+                if cards.is_empty() {
+                    // 零张卡时不能先补列占位：那会把下面这段挤到行尾最后一格（#397）。
+                    // 整行只放一段状态，加载 / 失败 / 空态都落在内容区中线上。
+                    let state = if loading_cards {
+                        loading_state(language.text("正在读取探索歌单…"))
+                    } else if cards_failed {
+                        // 一次都没读成功时不能说「暂无探索歌单」；页底的「加载更多」可以再试。
+                        div()
+                            .text_size(theme::Text::Small.size())
+                            .text_color(theme::text_muted())
+                            .child(language.text("探索歌单暂不可用").to_string())
+                            .into_any_element()
+                    } else {
+                        empty_state("list-music", language.text("暂无探索歌单"))
+                    };
+                    return div()
+                        .id(("scene-card-row", row))
+                        .w_full()
+                        .h(px(232.0))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(state)
+                        .into_any_element();
+                }
                 let mut row_element = div()
                     .id(("scene-card-row", row))
                     .w_full()
@@ -208,29 +233,6 @@ pub(crate) fn scenes_view(root: &Root, cx: &mut Context<Root>) -> AnyElement {
                                     .text_color(theme::text_muted())
                                     .child(subtitle),
                             ),
-                    );
-                }
-                if cards.is_empty() {
-                    let state = if loading_cards {
-                        loading_state(language.text("正在读取探索歌单…"))
-                    } else if cards_failed {
-                        // 一次都没读成功时不能说「暂无探索歌单」；页底的「加载更多」可以再试。
-                        div()
-                            .text_size(theme::Text::Small.size())
-                            .text_color(theme::text_muted())
-                            .child(language.text("探索歌单暂不可用").to_string())
-                            .into_any_element()
-                    } else {
-                        empty_state("list-music", language.text("暂无探索歌单"))
-                    };
-                    row_element = row_element.child(
-                        div()
-                            .flex_1()
-                            .h_full()
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .child(state),
                     );
                 }
                 row_element.into_any_element()
