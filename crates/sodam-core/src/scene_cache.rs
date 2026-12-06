@@ -19,6 +19,7 @@ use std::sync::{LazyLock, Mutex};
 use std::time::{Duration, SystemTime};
 
 use crate::cache::{aged_out, identity_fingerprint, write_cache_file_atomic};
+use crate::log_outlet::{log_event, LogLevel, LogTopic};
 use crate::models::{has_server_modes, server_scene_mode_id, SceneItem};
 
 /// 快照算新鲜多久。满这个时长后进页才值得再打一条签名请求。
@@ -135,7 +136,9 @@ fn load_scene_modes_in(root: &Path, login_key: &str) -> Option<SceneModesSnapsho
 ///
 /// 名字和类型要有；id 只认「本地 -1」或服务端非负——负数只留给本地那两格，
 /// 别的负数进了快照，播放时会被当成服务端 id 发出去。
-fn is_usable_scene(scene: &SceneItem) -> bool {
+/// 调用方：`library` 建内存清单、写盘、读盘——三处必须是同一条门槛，
+/// 不然同一批数据会「这次会话看得到、下次启动就没了」。
+pub(crate) fn is_usable_scene(scene: &SceneItem) -> bool {
     !scene.text.trim().is_empty()
         && !scene.sub_queue_type.trim().is_empty()
         && (server_scene_mode_id(scene.scene_mode_id).is_some() || scene.is_local_seed())
@@ -172,6 +175,8 @@ fn save_scene_modes_in(root: &Path, login_key: &str, scenes: &[SceneItem]) -> st
             "登录身份缺失，快照不落盘",
         ));
     };
+    // 服务端这次给了几条：过滤之前先数，后面分得清「本来就没给」和「全被挑掉」。
+    let server_entries = scenes.iter().filter(|scene| !scene.is_local_seed()).count();
     // 和读盘用同一套门槛：不合格的条目先滤掉。
     let mut scenes: Vec<SceneItem> = scenes
         .iter()
@@ -179,9 +184,19 @@ fn save_scene_modes_in(root: &Path, login_key: &str, scenes: &[SceneItem]) -> st
         .cloned()
         .collect();
     // 这次一条可用的服务端模式都没有：不写，盘上那份上次能用的留着（理由见上）。
-    // 记一笔：数据被本地挑光了不是正常状态，日志里得看得出来。
     if !has_server_modes(&scenes) {
-        crate::cache::log_cache_warn("scenes_modes_cache_skipped", "no_server_modes", None);
+        if server_entries > 0 {
+            // 服务端给了条目却全被本地门槛挑掉：坏数据，得在日志里露出来。
+            crate::cache::log_cache_warn("scenes_modes_cache_skipped", "all_filtered", None);
+        } else if crate::log_outlet::enabled(LogLevel::Debug, LogTopic::App) {
+            // 服务端本来就没给模式：正常状态，Debug 够了。
+            log_event(
+                LogLevel::Debug,
+                LogTopic::App,
+                "scenes_modes_cache_skipped",
+                &[("reason", "no_server_modes")],
+            );
+        }
         return Ok(());
     }
     // 封面页面不读，别让它跟着进快照。

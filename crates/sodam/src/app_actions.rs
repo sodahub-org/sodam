@@ -1789,10 +1789,19 @@ impl Root {
                 root.scene_modes_refresh_failed = false;
                 // 还在路上的读盘也作废：它读的是清之前的盘，回来会把旧内容和
                 // 旧的新鲜度装回去。
+                let preload_was_pending = root.scene_modes_preload_pending;
                 root.scene_modes_preload_seq = root.scene_modes_preload_seq.wrapping_add(1);
                 root.scene_modes_preload_pending = false;
                 if root.scene_modes_state == SceneModesState::Failed {
                     root.scene_modes_state = SceneModesState::Idle;
+                }
+                // 被作废的那次读盘本来负责「读完再定要不要出网」：人正停在这一页就接过来
+                // 判一次，别让页面停在两格种子上等下一次进页。
+                if preload_was_pending
+                    && root.nav == Nav::Scenes
+                    && root.scene_modes_needs_request()
+                {
+                    root.start_scene_modes_request(false, cx);
                 }
                 root.refresh_cache_stats(cx);
                 cx.notify();
@@ -8516,6 +8525,11 @@ mod scene_modes_gate_tests {
         assert!(
             preload.contains("scene_modes_preload_seq != preload_seq"),
             "回调按读盘代数认领：清缓存 / 换号之后，排在前面的读盘不能再装回来"
+        );
+        let reset = body_of(source, "fn reset_scene_state");
+        assert!(
+            reset.contains("scene_modes_preload_pending = false"),
+            "换号 / 登出要把读盘的 pending 清掉，不然进页永远不出网"
         );
 
         let request = body_of(source, "fn start_scene_modes_request");
