@@ -3,12 +3,16 @@
 use super::*;
 use crate::ui::middle_drag::DragTarget;
 
-/// 探索卡封面边长；歌单 / 收藏卡片用的是 theme::size::CARD_COVER（156），两者不是一回事。
+/// 探索卡封面边长；歌单 / 收藏卡片走 theme::size::CARD_COVER，探索卡是另一套密度，别混用。
 const EXPLORE_COVER: f32 = 148.0;
 
-/// 探索卡网格行高：封面 + 内边距 8×2 + 行间距 8×2 + 两行文字，余下几像素留给字体行高。
-/// 跟着 EXPLORE_COVER 一起算，改封面时行高会同步，不会把卡片切掉。
-const CARD_ROW_H: f32 = EXPLORE_COVER + 84.0;
+/// 两行文字（标题 Body、副标题 Small）的合计高度，含一点行高余量。
+/// 字体度量没有暴露成常量，这一段只能单独给数；改字号时记得回来对一眼。
+const CARD_TEXT_H: f32 = 52.0;
+
+/// 探索卡网格行高：封面 + 上下内边距 + 两行之间的间距 + 两行文字，
+/// 全部由模板常量推出来，改封面或间距时行高会跟着走，不会把卡片切掉。
+const CARD_ROW_H: f32 = EXPLORE_COVER + theme::space::SM * 4.0 + CARD_TEXT_H;
 
 /// 听歌模式页：常用模式 + 探索歌单，使用变高虚拟列表只渲染可视行。
 pub(crate) fn scenes_view(root: &Root, cx: &mut Context<Root>) -> AnyElement {
