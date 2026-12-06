@@ -397,7 +397,6 @@ impl Language {
             "重试加载" => "Retry",
             "常用模式" => "Frequently Used",
             "探索更多新模式" => "Explore More Modes",
-            "正在读取常用模式…" => "Loading modes…",
             "常用模式已更新" => "Modes updated",
             "暂无常用模式" => "No modes yet",
             "正在读取探索歌单…" => "Loading playlists…",

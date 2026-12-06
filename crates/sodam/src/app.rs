@@ -213,11 +213,9 @@ impl Root {
 
 /// 听歌模式页「常用模式」这次请求走到了哪一步。
 ///
-/// 不跟探索卡共用一个 bool：页面上加载中、加载失败、加载完但为空是三副样子，
-/// 一个 bool 分不出来。失败之后也不自动重发，交给页面上的重试按钮（#213）。
-///
-/// 它只说请求走到哪一步，不说页面显示什么：快照进内存后，状态停在 `Idle` 也照样
-/// 有整份列表可显示（#394）。
+/// 它只管「要不要自动再发一次请求」：失败之后不自动重发，等页面上的重试（#213）。
+/// 页面画成什么样只看 `scene_modes_refresh_failed` 和列表本身，不看这个状态——
+/// 快照进内存后，状态停在 `Idle` 也照样有整份列表可显示（#394）。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum SceneModesState {
     /// 还没请求过（新登录、刚进页面）。
@@ -601,6 +599,11 @@ pub struct Root {
     pub(crate) scene_modes_obtained_at: Option<std::time::SystemTime>,
     /// 启动 / 登录后的快照读盘还在路上：这期间进页先别出网，等读完再定（#394）。
     pub(crate) scene_modes_preload_pending: bool,
+    /// 读盘代数：每排一次快照读盘加一，回调只认自己那一号。
+    ///
+    /// 光比登录身份不够：「清空缓存」之后旧结果照旧装得上，A→B→A 换回来时
+    /// 前一次读盘还会把后一次读盘的 pending 清掉。
+    pub(crate) scene_modes_preload_seq: u64,
     /// 模式请求序号：登出 / 换号后，在飞的回调按序号丢弃，不能把旧账号的模式写回来。
     scene_modes_seq: u64,
     /// 探索卡请求序号：与模式各记各的，谁先回来谁先落，互不挡住对方。
@@ -1110,6 +1113,7 @@ impl Root {
             scene_modes_refresh_failed: false,
             scene_modes_obtained_at: None,
             scene_modes_preload_pending: false,
+            scene_modes_preload_seq: 0,
             scene_modes_seq: 0,
             scene_cards_seq: 0,
             scene_cards: Arc::new(Vec::new()),

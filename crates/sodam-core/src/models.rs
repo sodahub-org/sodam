@@ -206,11 +206,6 @@ impl SceneItem {
     pub fn is_local_seed(&self) -> bool {
         self.scene_mode_id == LOCAL_SEED_ID
     }
-
-    /// id 认不认：本地 -1，或服务端非负。别的负数一律当坏数据。
-    pub fn has_usable_id(&self) -> bool {
-        server_scene_mode_id(self.scene_mode_id).is_some() || self.is_local_seed()
-    }
 }
 
 /// 服务端下发的模式 id 合不合格：负数只留给本地那两格。

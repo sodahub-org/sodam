@@ -21,7 +21,7 @@ use sodam_core::failure::{
 use sodam_core::library::RecommendationSource;
 use sodam_core::log_outlet::{self, log_event, LogLevel, LogTopic};
 use sodam_core::login::LoginStatus;
-use sodam_core::models::{has_server_modes, LyricLine, PlaylistItem, SceneItem, TrackItem};
+use sodam_core::models::{LyricLine, PlaylistItem, SceneItem, TrackItem};
 use sodam_core::play_failure::{
     counts_consecutive_failure, decide_play_failure, Advance, FailureRecord, Halt, NoticeChannel,
     NoticeSlot, PlayFailureDecision, PlayFailureInput, PlayIntent,
@@ -1787,6 +1787,10 @@ impl Root {
                 // 不然清完缓存还是不给自动重拉（#394）。
                 root.scene_modes_obtained_at = None;
                 root.scene_modes_refresh_failed = false;
+                // 还在路上的读盘也作废：它读的是清之前的盘，回来会把旧内容和
+                // 旧的新鲜度装回去。
+                root.scene_modes_preload_seq = root.scene_modes_preload_seq.wrapping_add(1);
+                root.scene_modes_preload_pending = false;
                 if root.scene_modes_state == SceneModesState::Failed {
                     root.scene_modes_state = SceneModesState::Idle;
                 }
@@ -2781,11 +2785,10 @@ impl Root {
     }
 
     /// 进页要不要出网换新：有内容就看新鲜度，换新失败过就等用户点重试。
-    ///
-    /// 快照还在读盘时一律不出网：这时手上是空的不代表没有缓存，
-    /// 读完由 [`Self::preload_scene_modes`] 的回调再判一次（#394）。
     fn scene_modes_needs_request(&self) -> bool {
         if self.scene_modes_preload_pending {
+            // 快照还在读盘时一律不出网：手上是空的不代表没有缓存，
+            // 拿「还没读到」当「没有」会白打一轮签名请求（#394）。
             return false;
         }
         should_refresh_scene_modes(
@@ -2804,8 +2807,9 @@ impl Root {
         let Some(login_key) = self.scene_modes_login_key() else {
             return;
         };
-        // 读完之前进页先别出网：这时候手上是空的不代表没有缓存，
-        // 拿「还没读到」当「没有」会白打一轮签名请求。
+        // 读回来之前 [`Self::scene_modes_needs_request`] 会一直拦着，不让进页白打请求。
+        self.scene_modes_preload_seq = self.scene_modes_preload_seq.wrapping_add(1);
+        let preload_seq = self.scene_modes_preload_seq;
         self.scene_modes_preload_pending = true;
         let read = cx.background_spawn({
             let login_key = login_key.clone();
@@ -2814,9 +2818,11 @@ impl Root {
         cx.spawn(async move |this, cx| {
             let snapshot = read.await;
             let _ = this.update(cx, |root, cx| {
-                // 读盘期间登出 / 换号：这份属于上一个身份，丢掉；
-                // 新身份的预加载会自己管 pending，这里别动。
-                if root.scene_modes_login_key().as_deref() != Some(login_key.as_str()) {
+                // 排队之后又排过一次读盘（登出 / 换号 / 清过缓存）：这份已经作废，
+                // 新那次的 pending 和内容都由它自己管，这里别动。
+                if root.scene_modes_preload_seq != preload_seq
+                    || root.scene_modes_login_key().as_deref() != Some(login_key.as_str())
+                {
                     return;
                 }
                 root.scene_modes_preload_pending = false;
@@ -2891,8 +2897,8 @@ impl Root {
 
     /// 把一份清单换上页面：行数、内容来源和「拿到时刻」一起更新。
     ///
-    /// 这里不预取封面：模式格子画的是按 `sub_queue_type` 找的本地图标。
-    /// `cover` 照旧随清单存进快照（服务端原样数据），但页面不读它；
+    /// 这里不预取封面：模式格子画的是按 `sub_queue_type` 找的本地图标，
+    /// 封面落盘前也清掉了，页面和盘上都不留。
     /// 启动预加载也走这里，别让它在开窗时拉一串图（#394）。
     fn install_scene_modes(
         &mut self,
@@ -2970,13 +2976,10 @@ impl Root {
                     }
                     return;
                 }
-                // 只有本地两格时别落盘：存下来下次冷启动会把它当结果，6 小时不出网。
-                let worth_saving = has_server_modes(&modes);
                 // 这次拿到的时刻就是新的新鲜度起点：6 小时内进页都不再出网。
                 self.install_scene_modes(modes, SceneModesOrigin::Server, Some(SystemTime::now()));
-                if worth_saving {
-                    self.save_scene_modes_snapshot(cx);
-                }
+                // 盘上要跟这次结果一致：服务端一条可用的都没给时，这一步删掉旧快照。
+                self.save_scene_modes_snapshot(cx);
                 if retry {
                     self.set_status_text(self.tr("常用模式已更新"));
                 }
@@ -4141,6 +4144,7 @@ impl Root {
         self.scene_modes_origin = SceneModesOrigin::Empty;
         self.scene_modes_refresh_failed = false;
         self.scene_modes_obtained_at = None;
+        self.scene_modes_preload_seq = self.scene_modes_preload_seq.wrapping_add(1);
         self.scene_modes_preload_pending = false;
         self.loading_scene_cards = false;
         self.scene_cards_failed = false;
@@ -8688,6 +8692,22 @@ mod queue_switch_callback_tests {
         // 撞上被改掉的全局。
         theme::set_theme(ThemeKind::Dark);
         root
+    }
+
+    /// 换号 / 登出推走读盘代数：之前排的那次读盘回来也装不回去（#394）。
+    #[gpui::test]
+    async fn resetting_the_identity_invalidates_a_pending_preload(cx: &mut TestAppContext) {
+        let root = open_root(cx);
+        cx.update_entity(&root, |root, _| {
+            root.scene_modes_preload_pending = true;
+            let before = root.scene_modes_preload_seq;
+            root.reset_scene_state();
+            assert_eq!(root.scene_modes_preload_seq, before.wrapping_add(1));
+            assert!(
+                !root.scene_modes_preload_pending,
+                "旧读盘的 pending 不能留着挡请求"
+            );
+        });
     }
 
     /// 刷新失败时页面上已经能点的内容要留着，状态按手上的内容分流（#394）。

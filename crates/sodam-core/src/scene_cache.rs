@@ -2,9 +2,10 @@
 //!
 //! 存哪：`<缓存根>/scenes/<登录身份指纹>.json`，单文件整份覆盖。
 //! 键是什么：登录 Cookie 的两路 FNV-1a 摘要。原值不落盘、不进日志，也不能拿来登录。
-//! 什么时候读：启动 / 登录成功后读一次进内存，进页直接用这份，不再等读盘（#394）。
+//! 什么时候读：启动 / 登录成功后读一次进内存，进页直接用这份，不再等读盘。
 //! 多久算新鲜：6 小时。新鲜度只决定「要不要再出网」，永远不决定「显示什么」。
-//! 什么时候删：内容不合格、登出只删离开的那一份、「清空缓存」整目录删、格式版本对不上就不再用。
+//! 什么时候删：内容不合格、服务端这次一条可用的都没给、登出只删离开的那一份、
+//! 「清空缓存」整目录删、格式版本对不上就不再用。
 //!
 //! 不用账号 id 做键：它要等 `/luna/pc/me` 回来才知道，而那条请求同样走签名服务，
 //! 离线或签名慢的时候正好拿不到。Cookie 在本地配置里一直有，冷启动当场能算。
@@ -19,7 +20,7 @@ use std::sync::{LazyLock, Mutex};
 use std::time::{Duration, SystemTime};
 
 use crate::cache::{aged_out, identity_fingerprint, write_cache_file_atomic};
-use crate::models::{has_server_modes, SceneItem};
+use crate::models::{has_server_modes, server_scene_mode_id, SceneItem};
 
 /// 快照算新鲜多久。满这个时长后进页才值得再打一条签名请求。
 /// 模式清单是官方运营的入口表，不是分钟级数据，别照抄推荐缓存那种短 TTL。
@@ -138,13 +139,16 @@ fn load_scene_modes_in(root: &Path, login_key: &str) -> Option<SceneModesSnapsho
 fn is_usable_scene(scene: &SceneItem) -> bool {
     !scene.text.trim().is_empty()
         && !scene.sub_queue_type.trim().is_empty()
-        && scene.has_usable_id()
+        && (server_scene_mode_id(scene.scene_mode_id).is_some() || scene.is_local_seed())
 }
 
 /// 写快照：整份覆盖，成功这一下就是新的「拿到时刻」。
 ///
 /// `ticket` 是排队时 [`ticket`] 的值：期间清理过一次（登出、清空缓存），
 /// 这次写就作废——不然它会把刚清掉的文件重新写回来。
+///
+/// 服务端这次一条可用的模式都没给就删掉盘上那份：盘上的内容要跟服务端最近一次
+/// 回答一致，不然下次冷启动会把旧答案当结果，6 小时不出网。
 pub fn save_scene_modes(
     login_key: &str,
     scenes: &[SceneItem],
@@ -174,9 +178,10 @@ fn save_scene_modes_in(root: &Path, login_key: &str, scenes: &[SceneItem]) -> st
         .filter(|scene| is_usable_scene(scene))
         .cloned()
         .collect();
-    // 只剩本地两格（或一条不剩）就别写：存下来下次冷启动会把它当结果，6 小时不出网。
+    // 服务端这次一条可用的都没给：盘上那份是旧答案，删掉。留着下次冷启动会把它
+    // 当结果，6 小时不出网——正好是这版要修的毛病。
     if !has_server_modes(&scenes) {
-        return Ok(());
+        return remove_snapshot(&path);
     }
     // 封面页面不读，别让它跟着进快照。
     for scene in &mut scenes {
@@ -193,6 +198,16 @@ fn save_scene_modes_in(root: &Path, login_key: &str, scenes: &[SceneItem]) -> st
     write_cache_file_atomic(&path, &bytes)
 }
 
+/// 删掉一份快照；本来就没有也算删成功。
+fn remove_snapshot(path: &Path) -> std::io::Result<()> {
+    if let Err(err) = std::fs::remove_file(path) {
+        if err.kind() != std::io::ErrorKind::NotFound {
+            return Err(err);
+        }
+    }
+    Ok(())
+}
+
 /// 删掉这台机器上所有账号的常用模式快照，返回这轮清空的账。
 ///
 /// 给「清空缓存」用：用户要的就是整份清掉，不分账号。
@@ -205,7 +220,7 @@ pub fn remove_all_scene_modes() -> crate::cache::ClearReport {
     // 先换代再进锁：已经在排队的写盘要么在锁外被代数挡掉，
     // 要么在锁内已经写完、被这一轮清理一起删掉。
     // 只换全局代数。身份代数要一直往上走：这里清表会让「登出前排队、清缓存后
-    // 才跑」的写盘重新对上号，把刚删掉的快照又写回来（#394 review）。
+    // 才跑」的写盘重新对上号，把刚删掉的快照又写回来。
     GLOBAL_GENERATION.fetch_add(1, Ordering::AcqRel);
     let _guard = lock_writes();
     let dir = crate::cache::root_dir().join(SCENE_MODES_DIR);
@@ -315,9 +330,10 @@ fn read_snapshot(path: &Path) -> Option<(Vec<SceneItem>, SystemTime)> {
             return None;
         }
     };
-    // 和写盘用同一套门槛：不合格的条目滤掉，一条能用的都不剩才算坏文件。
+    // 和写盘用同一套门槛：不合格的条目滤掉，滤完连一条服务端模式都不剩就是坏文件。
+    // 只剩本地两格的文件是旧版本留下的：当新鲜快照收下，6 小时都不出网。
     let scenes: Vec<SceneItem> = parsed.scenes.into_iter().filter(is_usable_scene).collect();
-    if scenes.is_empty() {
+    if !has_server_modes(&scenes) {
         reject(path, "content", None);
         return None;
     }
@@ -525,7 +541,7 @@ mod tests {
         assert!(load_scene_modes_in(dir.path(), LOGIN).is_none());
     }
 
-    /// 写盘和读盘用同一套门槛：不合格的条目落盘前就滤掉（#394 review）。
+    /// 写盘和读盘用同一套门槛：不合格的条目落盘前就滤掉。
     #[test]
     fn unusable_entries_are_dropped_before_saving() {
         let dir = tempfile::tempdir().unwrap();
@@ -539,14 +555,20 @@ mod tests {
         assert_eq!(snapshot.scenes, vec![expected]);
     }
 
-    /// 别的负数 id 读的时候丢掉，但同一份里合格的条目要留着。
+    /// 别的负数 id 读的时候丢掉，同一份里合格的服务端条目要留着。
     #[test]
     fn unknown_negative_ids_are_dropped_on_read() {
         let dir = tempfile::tempdir().unwrap();
         let path = scene_modes_path_in(dir.path(), LOGIN).unwrap();
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         let mut bad = scenes();
-        bad[1].scene_mode_id = -2;
+        bad.push(SceneItem {
+            text: "电台".into(),
+            entry_type: "scene_mode".into(),
+            scene_mode_id: -2,
+            sub_queue_type: "radio".into(),
+            cover: String::new(),
+        });
         let bytes = serde_json::to_vec(&SnapshotFile {
             version: SNAPSHOT_VERSION,
             scenes: bad,
@@ -555,12 +577,44 @@ mod tests {
         std::fs::write(&path, bytes).unwrap();
 
         let snapshot = load_scene_modes_in(dir.path(), LOGIN).expect("合格条目要留着");
-        assert_eq!(snapshot.scenes.len(), 1);
+        assert_eq!(snapshot.scenes.len(), 2, "负数那条丢掉，种子和正数那条留着");
         assert!(snapshot.scenes[0].is_local_seed());
-        assert!(path.exists(), "还有能用的条目，别删文件");
+        assert_eq!(snapshot.scenes[1].scene_mode_id, 7);
+        assert!(path.exists(), "还有能用的服务端条目，别删文件");
     }
 
-    /// 一条合格的都不剩才算坏文件：整份拒收并删掉。
+    /// 只剩本地两格的文件当坏文件：收下它就会 6 小时不出网。
+    #[test]
+    fn seed_only_snapshots_are_rejected() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = scene_modes_path_in(dir.path(), LOGIN).unwrap();
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let bytes = serde_json::to_vec(&SnapshotFile {
+            version: SNAPSHOT_VERSION,
+            scenes: crate::library::scene_modes_seed(),
+        })
+        .unwrap();
+        std::fs::write(&path, bytes).unwrap();
+
+        assert!(load_scene_modes_in(dir.path(), LOGIN).is_none());
+        assert!(!path.exists(), "只剩两格的快照当坏文件删掉");
+    }
+
+    /// 服务端这次一条可用的都没给：盘上那份旧答案跟着删，别让冷启动读回来。
+    #[test]
+    fn saving_seed_only_drops_the_old_snapshot() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = stored(dir.path(), LOGIN, &scenes(), 0);
+        assert!(path.exists());
+
+        save_scene_modes_in(dir.path(), LOGIN, &crate::library::scene_modes_seed()).unwrap();
+        assert!(
+            !path.exists(),
+            "这次的结果是「服务端没模式」，旧答案不该留着"
+        );
+    }
+
+    /// 滤完一条服务端模式都不剩才算坏文件：整份拒收并删掉。
     #[test]
     fn an_all_bad_snapshot_is_rejected() {
         let dir = tempfile::tempdir().unwrap();
@@ -581,7 +635,7 @@ mod tests {
         assert!(!path.exists(), "一条能用的都没有就删掉");
     }
 
-    /// 登出前排队、登出后才跑起来的写盘：清理过一次就不再落盘（#394 review）。
+    /// 登出前排队、登出后才跑起来的写盘：清理过一次就不再落盘。
     #[test]
     fn a_save_queued_before_removal_does_not_come_back() {
         let _lock = crate::env_test_lock();
@@ -599,7 +653,7 @@ mod tests {
         assert!(load_scene_modes(LOGIN).is_some());
     }
 
-    /// 登出 A 只作废 A 排着的写盘：B 刚排的那次照常落（#394 review）。
+    /// 登出 A 只作废 A 排着的写盘：B 刚排的那次照常落。
     #[test]
     fn logging_out_one_login_does_not_discard_the_other_saves() {
         let _lock = crate::env_test_lock();
