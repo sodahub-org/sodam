@@ -56,24 +56,7 @@ pub(crate) fn scenes_view(root: &Root, cx: &mut Context<Root>) -> AnyElement {
         // 常用模式虚拟网格行
         else if index <= common_rows {
             let row = index - 1;
-            if scenes.is_empty() {
-                // 页面级没有加载态：进页就装了种子或快照，这里只在未登录 / 真没内容时
-                // 露一句实话。刷新失败的恢复入口是页头那颗重试，不靠这块。
-                let state = div()
-                    .text_size(theme::Text::Small.size())
-                    .text_color(theme::text_muted())
-                    .child(language.text("暂无常用模式").to_string())
-                    .into_any_element();
-                return div()
-                    .id("scene-modes-empty")
-                    .w_full()
-                    .h(px(theme::size::CONTROL + 20.0))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .child(state)
-                    .into_any_element();
-            }
+            // 页面级没有加载态，也没有空态：进页就装了种子或快照，列表不会是空的。
             let mut row_element = div()
                 .id(("scene-mode-row", row))
                 .w_full()

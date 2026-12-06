@@ -21,7 +21,7 @@ use sodam_core::failure::{
 use sodam_core::library::RecommendationSource;
 use sodam_core::log_outlet::{self, log_event, LogLevel, LogTopic};
 use sodam_core::login::LoginStatus;
-use sodam_core::models::{LyricLine, PlaylistItem, SceneItem, TrackItem};
+use sodam_core::models::{has_server_modes, LyricLine, PlaylistItem, SceneItem, TrackItem};
 use sodam_core::play_failure::{
     counts_consecutive_failure, decide_play_failure, Advance, FailureRecord, Halt, NoticeChannel,
     NoticeSlot, PlayFailureDecision, PlayFailureInput, PlayIntent,
@@ -199,12 +199,6 @@ fn state_after_failed_refresh(origin: SceneModesOrigin) -> SceneModesState {
         SceneModesOrigin::Seed => SceneModesState::Failed,
         _ => SceneModesState::Ready,
     }
-}
-
-/// 清单里有没有服务端给的模式：只有本地「熟悉 / 新鲜」的清单不值得落快照，
-/// 存下来下次冷启动会把它当结果，6 小时都不出网。
-fn has_server_modes(modes: &[SceneItem]) -> bool {
-    modes.iter().any(|scene| !scene.is_local_seed())
 }
 
 /// 后台装载回来的这份结果，还归不归用户此刻在用的东西。
@@ -7346,8 +7340,28 @@ mod recommendation_gate_tests {
     }
 }
 
+/// 源码字符串守卫共用的工具：按函数切出函数体。
+#[cfg(test)]
+mod source_guard {
+    /// 切出某个函数的函数体：源码字符串守卫都要按函数看，不然会扫到隔壁。
+    pub(super) fn body_of<'a>(source: &'a str, owner: &str) -> &'a str {
+        let body = source
+            .split(owner)
+            .nth(1)
+            .unwrap_or_else(|| panic!("{owner} 应当存在"));
+        let end = ["\n    pub fn ", "\n    pub(crate) fn ", "\n    fn "]
+            .iter()
+            .filter_map(|marker| body.find(marker))
+            .min()
+            .unwrap_or(body.len());
+        &body[..end]
+    }
+}
+
 #[cfg(test)]
 mod view_takeover_tests {
+    use super::source_guard::body_of;
+
     /// 装载自己那次切页不能算进"用户走开了"。
     ///
     /// 快照必须取在 `begin_queue_switch` 之后。取在前面的话，启动那一下就会被判成
@@ -7403,20 +7417,6 @@ mod view_takeover_tests {
             guard_at < nav_at,
             "失败跳页必须落在 take_over 判断里面，否则用户走开也会被拽回推荐页"
         );
-    }
-
-    /// 切出某个函数的函数体：源码字符串守卫都要按函数看，不然会扫到隔壁。
-    pub(super) fn body_of<'a>(source: &'a str, owner: &str) -> &'a str {
-        let body = source
-            .split(owner)
-            .nth(1)
-            .unwrap_or_else(|| panic!("{owner} 应当存在"));
-        let end = ["\n    pub fn ", "\n    pub(crate) fn ", "\n    fn "]
-            .iter()
-            .filter_map(|marker| body.find(marker))
-            .min()
-            .unwrap_or(body.len());
-        &body[..end]
     }
 
     /// 装载回调里不许裸清切换态，一律走 `clear_own_queue_switch`。
@@ -8400,7 +8400,7 @@ mod tests {
 
 #[cfg(test)]
 mod scene_modes_gate_tests {
-    use super::view_takeover_tests::body_of;
+    use super::source_guard::body_of;
     use super::*;
 
     /// 失败终态挡住的是自动重发，不是用户点的重试（#213）。
@@ -8539,24 +8539,6 @@ mod scene_modes_gate_tests {
         );
     }
 
-    /// 刷新失败时列表留着，状态按手上的内容分流（#394）。
-    #[test]
-    fn a_failed_refresh_keeps_the_snapshot() {
-        let source = include_str!("app_actions.rs");
-        let body = body_of(source, "fn apply_scene_modes(");
-        let err_arm = &body[body
-            .find("Err(err) =>")
-            .expect("apply_scene_modes 要有失败分支")..];
-        assert!(
-            err_arm.contains("state_after_failed_refresh(self.scene_modes_origin)"),
-            "失败后进哪个状态由手上的内容决定（映射另有单测）"
-        );
-        assert!(
-            !err_arm.contains("Arc::new(Vec::new())"),
-            "失败不该清掉已经显示的内容"
-        );
-    }
-
     /// 快照按登录身份分文件，登出只清离开的那一份（#394）。
     #[test]
     fn snapshots_are_login_scoped_and_removed_on_logout() {
@@ -8593,18 +8575,6 @@ mod scene_modes_gate_tests {
             .collect();
         assert_eq!(kinds, ["familiar", "fresh"]);
         assert!(modes.iter().all(SceneItem::is_local_seed));
-    }
-
-    /// 只有本地两格的清单不值得落快照（#394）。
-    #[test]
-    fn a_seed_only_list_is_not_worth_saving() {
-        let mut modes = sodam_core::library::scene_modes_seed();
-        assert!(!has_server_modes(&modes));
-        modes.push(SceneItem {
-            scene_mode_id: 7,
-            ..SceneItem::default()
-        });
-        assert!(has_server_modes(&modes));
     }
 
     /// 只有本地两格时刷新失败要记失败终态（挡住自动重发），有真内容只提示（#394）。
@@ -8718,6 +8688,23 @@ mod queue_switch_callback_tests {
         // 撞上被改掉的全局。
         theme::set_theme(ThemeKind::Dark);
         root
+    }
+
+    /// 刷新失败时页面上已经能点的内容要留着，状态按手上的内容分流（#394）。
+    #[gpui::test]
+    async fn a_failed_refresh_keeps_the_seed_on_screen(cx: &mut TestAppContext) {
+        let root = open_root(cx);
+        cx.update_entity(&root, |root, cx| {
+            root.scenes = Arc::new(sodam_core::library::scene_modes_seed());
+            root.scene_modes_origin = SceneModesOrigin::Seed;
+            root.scene_modes_state = SceneModesState::Loading;
+            root.apply_scene_modes(Err(anyhow::anyhow!("签名服务不可达")), false, cx);
+        });
+        cx.update_entity(&root, |root, _| {
+            assert_eq!(root.scenes.len(), 2, "失败不该把已经显示的两格种子收走");
+            assert!(root.scene_modes_refresh_failed, "页头据此给一颗重试");
+            assert_eq!(root.scene_modes_state, SceneModesState::Failed);
+        });
     }
 
     /// 点登出就先记一笔退出账：落盘还没回来时，退出闸门也得看得见。

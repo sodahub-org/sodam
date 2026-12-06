@@ -19,7 +19,7 @@ use std::sync::{LazyLock, Mutex};
 use std::time::{Duration, SystemTime};
 
 use crate::cache::{aged_out, identity_fingerprint, write_cache_file_atomic};
-use crate::models::SceneItem;
+use crate::models::{has_server_modes, SceneItem};
 
 /// 快照算新鲜多久。满这个时长后进页才值得再打一条签名请求。
 /// 模式清单是官方运营的入口表，不是分钟级数据，别照抄推荐缓存那种短 TTL。
@@ -138,7 +138,7 @@ fn load_scene_modes_in(root: &Path, login_key: &str) -> Option<SceneModesSnapsho
 fn is_usable_scene(scene: &SceneItem) -> bool {
     !scene.text.trim().is_empty()
         && !scene.sub_queue_type.trim().is_empty()
-        && (scene.scene_mode_id >= 0 || scene.is_local_seed())
+        && scene.has_usable_id()
 }
 
 /// 写快照：整份覆盖，成功这一下就是新的「拿到时刻」。
@@ -150,6 +150,8 @@ pub fn save_scene_modes(
     scenes: &[SceneItem],
     ticket: SaveTicket,
 ) -> std::io::Result<()> {
+    // 锁顺序：先写锁、再身份代数。清理那两路都是先取身份代数（取完就放）再取写锁，
+    // 不会和这里形成环。
     let _guard = lock_writes();
     if GLOBAL_GENERATION.load(Ordering::Acquire) != ticket.global
         || login_generation(login_key) != ticket.login
@@ -166,14 +168,19 @@ fn save_scene_modes_in(root: &Path, login_key: &str, scenes: &[SceneItem]) -> st
             "登录身份缺失，快照不落盘",
         ));
     };
-    // 和读盘用同一套门槛：不合格的条目先滤掉，别写一份下次启动会被整份拒收的文件。
-    let scenes: Vec<SceneItem> = scenes
+    // 和读盘用同一套门槛：不合格的条目先滤掉。
+    let mut scenes: Vec<SceneItem> = scenes
         .iter()
         .filter(|scene| is_usable_scene(scene))
         .cloned()
         .collect();
-    if scenes.is_empty() {
+    // 只剩本地两格（或一条不剩）就别写：存下来下次冷启动会把它当结果，6 小时不出网。
+    if !has_server_modes(&scenes) {
         return Ok(());
+    }
+    // 封面页面不读，别让它跟着进快照。
+    for scene in &mut scenes {
+        scene.cover.clear();
     }
     let bytes = serde_json::to_vec(&SnapshotFile {
         version: SNAPSHOT_VERSION,
@@ -197,11 +204,9 @@ fn save_scene_modes_in(root: &Path, login_key: &str, scenes: &[SceneItem]) -> st
 pub fn remove_all_scene_modes() -> crate::cache::ClearReport {
     // 先换代再进锁：已经在排队的写盘要么在锁外被代数挡掉，
     // 要么在锁内已经写完、被这一轮清理一起删掉。
+    // 只换全局代数。身份代数要一直往上走：这里清表会让「登出前排队、清缓存后
+    // 才跑」的写盘重新对上号，把刚删掉的快照又写回来（#394 review）。
     GLOBAL_GENERATION.fetch_add(1, Ordering::AcqRel);
-    LOGIN_GENERATIONS
-        .lock()
-        .unwrap_or_else(|err| err.into_inner())
-        .clear();
     let _guard = lock_writes();
     let dir = crate::cache::root_dir().join(SCENE_MODES_DIR);
     let report = crate::cache::clear_subdir(&dir);
@@ -310,11 +315,13 @@ fn read_snapshot(path: &Path) -> Option<(Vec<SceneItem>, SystemTime)> {
             return None;
         }
     };
-    if parsed.scenes.is_empty() || !parsed.scenes.iter().all(is_usable_scene) {
+    // 和写盘用同一套门槛：不合格的条目滤掉，一条能用的都不剩才算坏文件。
+    let scenes: Vec<SceneItem> = parsed.scenes.into_iter().filter(is_usable_scene).collect();
+    if scenes.is_empty() {
         reject(path, "content", None);
         return None;
     }
-    Some((parsed.scenes, modified))
+    Some((scenes, modified))
 }
 
 /// 不合格的文件读一次就删：留着只会每次进页都读满再拒，白等一轮 IO。
@@ -366,7 +373,12 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         stored(dir.path(), LOGIN, &scenes(), 0);
         let snapshot = load_scene_modes_in(dir.path(), LOGIN).expect("应命中快照");
-        assert_eq!(snapshot.scenes, scenes());
+        // 封面不进快照：页面不读它，存了也是白占地方。
+        let mut expected = scenes();
+        for scene in &mut expected {
+            scene.cover.clear();
+        }
+        assert_eq!(snapshot.scenes, expected);
         assert!(
             !is_stale(snapshot.saved_at, SystemTime::now()),
             "刚写的快照要算新鲜"
@@ -379,7 +391,11 @@ mod tests {
         let ttl = SCENE_MODES_TTL.as_secs();
         stored(dir.path(), LOGIN, &scenes(), ttl + 60);
         let snapshot = load_scene_modes_in(dir.path(), LOGIN).expect("过期快照还得能撑页面");
-        assert_eq!(snapshot.scenes, scenes());
+        let mut expected = scenes();
+        for scene in &mut expected {
+            scene.cover.clear();
+        }
+        assert_eq!(snapshot.scenes, expected);
         assert!(
             is_stale(snapshot.saved_at, SystemTime::now()),
             "过了 TTL 只说明该出网换新"
@@ -518,12 +534,14 @@ mod tests {
         save_scene_modes_in(dir.path(), LOGIN, &list).unwrap();
 
         let snapshot = load_scene_modes_in(dir.path(), LOGIN).expect("剩下那条合格的要能读回来");
-        assert_eq!(snapshot.scenes, vec![scenes()[1].clone()]);
+        let mut expected = scenes()[1].clone();
+        expected.cover.clear();
+        assert_eq!(snapshot.scenes, vec![expected]);
     }
 
-    /// 别的负数 id 不进快照：它冒充不了本地模式，也不该被当成服务端 id 发出去。
+    /// 别的负数 id 读的时候丢掉，但同一份里合格的条目要留着。
     #[test]
-    fn unknown_negative_ids_are_rejected_on_read() {
+    fn unknown_negative_ids_are_dropped_on_read() {
         let dir = tempfile::tempdir().unwrap();
         let path = scene_modes_path_in(dir.path(), LOGIN).unwrap();
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -536,8 +554,31 @@ mod tests {
         .unwrap();
         std::fs::write(&path, bytes).unwrap();
 
+        let snapshot = load_scene_modes_in(dir.path(), LOGIN).expect("合格条目要留着");
+        assert_eq!(snapshot.scenes.len(), 1);
+        assert!(snapshot.scenes[0].is_local_seed());
+        assert!(path.exists(), "还有能用的条目，别删文件");
+    }
+
+    /// 一条合格的都不剩才算坏文件：整份拒收并删掉。
+    #[test]
+    fn an_all_bad_snapshot_is_rejected() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = scene_modes_path_in(dir.path(), LOGIN).unwrap();
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let mut bad = scenes();
+        for scene in &mut bad {
+            scene.text = "  ".into();
+        }
+        let bytes = serde_json::to_vec(&SnapshotFile {
+            version: SNAPSHOT_VERSION,
+            scenes: bad,
+        })
+        .unwrap();
+        std::fs::write(&path, bytes).unwrap();
+
         assert!(load_scene_modes_in(dir.path(), LOGIN).is_none());
-        assert!(!path.exists(), "读出来不合格就删掉");
+        assert!(!path.exists(), "一条能用的都没有就删掉");
     }
 
     /// 登出前排队、登出后才跑起来的写盘：清理过一次就不再落盘（#394 review）。

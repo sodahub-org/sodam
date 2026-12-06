@@ -226,6 +226,9 @@ pub enum SceneModesState {
     Loading,
     Ready,
     /// 请求失败：页面上能点的内容留着，页头给一颗重试；自动重发就此停住。
+    ///
+    /// 和 `Ready + refresh_failed` 只差一条：`should_auto_load_scene_page` 用它
+    /// 连探索卡的自动加载一起挡住——断网首次进页时卡和模式都失败，别每进一次就打一轮。
     Failed,
 }
 
@@ -235,7 +238,7 @@ pub enum SceneModesState {
 /// 快照、服务端结果、本地两格都是能点的东西，没有理由替用户收走。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum SceneModesOrigin {
-    /// 什么都没有（新登录、刚失败清空）。
+    /// 什么都没有：初始值，或换号 / 登出后清空。失败不会再把列表收走。
     #[default]
     Empty,
     /// 本地的熟悉 / 新鲜，接口还没回来。

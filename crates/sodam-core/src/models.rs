@@ -206,6 +206,24 @@ impl SceneItem {
     pub fn is_local_seed(&self) -> bool {
         self.scene_mode_id == LOCAL_SEED_ID
     }
+
+    /// id 认不认：本地 -1，或服务端非负。别的负数一律当坏数据。
+    pub fn has_usable_id(&self) -> bool {
+        server_scene_mode_id(self.scene_mode_id).is_some() || self.is_local_seed()
+    }
+}
+
+/// 服务端下发的模式 id 合不合格：负数只留给本地那两格。
+///
+/// 返回 `None` 就是坏数据，调用方该丢掉（并记一笔），别让它冒充本地模式。
+pub fn server_scene_mode_id(id: i64) -> Option<i64> {
+    (id >= 0).then_some(id)
+}
+
+/// 清单里有没有服务端给的模式：只有本地「熟悉 / 新鲜」的清单不值得落快照，
+/// 存下来下次冷启动会把它当结果，6 小时不出网。
+pub fn has_server_modes(scenes: &[SceneItem]) -> bool {
+    scenes.iter().any(|scene| !scene.is_local_seed())
 }
 
 /// 逐字歌词里的一个字/词。
@@ -780,6 +798,30 @@ fn parse_word_tag(tag: &str, line_start: f64, _line_duration: Option<f64>) -> Op
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 负数 id 只认本地 -1：别的负数当坏数据，服务端给的非负值原样透传。
+    #[test]
+    fn server_ids_reject_negatives() {
+        assert_eq!(server_scene_mode_id(0), Some(0));
+        assert_eq!(server_scene_mode_id(7), Some(7));
+        assert_eq!(server_scene_mode_id(-1), None);
+        assert_eq!(server_scene_mode_id(-2), None);
+    }
+
+    /// 只有本地两格的清单不值得落快照。
+    #[test]
+    fn a_seed_only_list_has_no_server_modes() {
+        let mut modes = vec![
+            SceneItem::local_seed("熟悉模式", "familiar"),
+            SceneItem::local_seed("新鲜模式", "fresh"),
+        ];
+        assert!(!has_server_modes(&modes));
+        modes.push(SceneItem {
+            scene_mode_id: 7,
+            ..SceneItem::default()
+        });
+        assert!(has_server_modes(&modes));
+    }
 
     #[test]
     fn parse_lrc_preserves_word_timings() {

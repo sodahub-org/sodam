@@ -278,12 +278,19 @@ pub fn scene_modes(session: &Session) -> anyhow::Result<Vec<SceneItem>> {
         .flat_map(|block| block.feed_mode.iter())
         .collect::<Vec<_>>();
     for item in server {
-        let scene_mode_id = item.entity.feed_scene_mode.scene_mode_id;
-        // 负数只留给本地那两格（-1）。服务端给了别的负数就当坏数据丢掉，
-        // 免得播放时被当成服务端 id 发出去。
-        if scene_mode_id < 0 {
+        let raw_id = item.entity.feed_scene_mode.scene_mode_id;
+        // 负数只留给本地那两格。服务端给了别的负数就当坏数据丢掉，但别静默：
+        // 界面上少一格，日志里得能看出是这里丢的。
+        let Some(scene_mode_id) = crate::models::server_scene_mode_id(raw_id) else {
+            let id = raw_id.to_string();
+            log_outlet::log_event(
+                LogLevel::Warn,
+                LogTopic::App,
+                "scenes_modes_bad_id",
+                &[("id", id.as_str())],
+            );
             continue;
-        }
+        };
         local.push(SceneItem {
             text: item.text.clone(),
             entry_type: item.entry_type.clone(),
