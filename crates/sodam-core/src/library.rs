@@ -207,11 +207,11 @@ fn recommended_page(
         );
     }
     if let Some(scene) = &source.scene {
-        if scene.scene_mode_id >= 0 {
-            body["feed_preference"] = serde_json::json!({ "scene_mode_id": scene.scene_mode_id });
-        } else {
+        if scene.is_local_seed() {
             body["feed_preference"] =
                 serde_json::json!({ "preference_mode": scene.sub_queue_type });
+        } else {
+            body["feed_preference"] = serde_json::json!({ "scene_mode_id": scene.scene_mode_id });
         }
     }
     let value = session
@@ -254,38 +254,47 @@ pub fn recommended_scene_start(
     Ok(RecommendedStart { source, tracks })
 }
 
-/// 官方听歌模式页常用模式：本地“熟悉/新鲜” + feed_mode 第一组前 6 项。
+/// 官方听歌模式页里不依赖接口的两格：熟悉 / 新鲜。
+///
+/// 它们本来就在本地拼，没理由陪网络请求一起等：进页先亮这两格，
+/// 接口回来了再整份换掉（#394）。以后要加别的本地模式，也只改这一处。
+pub fn scene_modes_seed() -> Vec<SceneItem> {
+    vec![
+        SceneItem::local_seed("熟悉模式", "familiar"),
+        SceneItem::local_seed("新鲜模式", "fresh"),
+    ]
+}
+
+/// 官方听歌模式页常用模式：本地“熟悉/新鲜” + feed_mode 里服务端下发的全部模式。
 pub fn scene_modes(session: &Session) -> anyhow::Result<Vec<SceneItem>> {
     let mode = session
         .soda()
         .feed_mode()
         .map_err(|err| wrap_err("读取听歌模式失败", err))?;
-    let mut local = vec![
-        SceneItem {
-            text: "熟悉模式".to_string(),
-            entry_type: "scene_mode".to_string(),
-            scene_mode_id: -1,
-            sub_queue_type: "familiar".to_string(),
-            cover: String::new(),
-        },
-        SceneItem {
-            text: "新鲜模式".to_string(),
-            entry_type: "scene_mode".to_string(),
-            scene_mode_id: -1,
-            sub_queue_type: "fresh".to_string(),
-            cover: String::new(),
-        },
-    ];
+    let mut local = scene_modes_seed();
     let server = mode
         .feed_mode_block
         .iter()
         .flat_map(|block| block.feed_mode.iter())
         .collect::<Vec<_>>();
     for item in server {
+        let raw_id = item.entity.feed_scene_mode.scene_mode_id;
+        // 负数只留给本地那两格。服务端给了别的负数就当坏数据丢掉，但别静默：
+        // 界面上少一格，日志里得能看出是这里丢的。
+        let Some(scene_mode_id) = crate::models::server_scene_mode_id(raw_id) else {
+            let id = raw_id.to_string();
+            log_outlet::log_event(
+                LogLevel::Warn,
+                LogTopic::App,
+                "scenes_modes_bad_id",
+                &[("id", id.as_str())],
+            );
+            continue;
+        };
         local.push(SceneItem {
             text: item.text.clone(),
             entry_type: item.entry_type.clone(),
-            scene_mode_id: item.entity.feed_scene_mode.scene_mode_id,
+            scene_mode_id,
             sub_queue_type: item.entity.feed_scene_mode.sub_queue_type.clone(),
             cover: {
                 let image = &item.url_info;
@@ -299,6 +308,20 @@ pub fn scene_modes(session: &Session) -> anyhow::Result<Vec<SceneItem>> {
                 }
             },
         });
+    }
+    // 空 text / 空 sub_queue_type 的条目在这里就丢掉：写盘和读盘用的是同一条门槛，
+    // 内存列表里留着会让同一批数据「这次会话看得到、下次启动就没了」。
+    let before = local.len();
+    local.retain(crate::models::is_usable_scene);
+    let dropped = before - local.len();
+    if dropped > 0 {
+        let dropped = dropped.to_string();
+        log_outlet::log_event(
+            LogLevel::Warn,
+            LogTopic::App,
+            "scenes_modes_unusable",
+            &[("dropped", dropped.as_str())],
+        );
     }
     Ok(local)
 }

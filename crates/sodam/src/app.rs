@@ -31,7 +31,7 @@ use sodam_core::{
 };
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 gpui::actions!(sodam, [CloseRequested]);
@@ -213,8 +213,9 @@ impl Root {
 
 /// 听歌模式页「常用模式」这次请求走到了哪一步。
 ///
-/// 不跟探索卡共用一个 bool：页面上加载中、加载失败、加载完但为空是三副样子，
-/// 一个 bool 分不出来。失败之后也不自动重发，交给页面上的重试按钮（#213）。
+/// 它只管「要不要自动再发一次请求」：失败之后不自动重发，等页面上的重试（#213）。
+/// 页面画成什么样只看 `scene_modes_refresh_failed` 和列表本身，不看这个状态——
+/// 快照进内存后，状态停在 `Idle` 也照样有整份列表可显示（#394）。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum SceneModesState {
     /// 还没请求过（新登录、刚进页面）。
@@ -222,15 +223,28 @@ pub enum SceneModesState {
     Idle,
     Loading,
     Ready,
-    /// 请求失败：页面显示「常用模式暂不可用」+ 重试。
+    /// 请求失败：页面上能点的内容留着，页头给一颗重试；自动重发就此停住。
+    ///
+    /// 和 `Ready + refresh_failed` 只差一条：`should_auto_load_scene_page` 用它
+    /// 连探索卡的自动加载一起挡住——断网首次进页时卡和模式都失败，别每进一次就打一轮。
     Failed,
 }
 
-impl SceneModesState {
-    /// 只有没读过才去读；失败后要用户点重试，避免断网时进页面就再打一轮。
-    pub fn needs_request(self) -> bool {
-        matches!(self, Self::Idle)
-    }
+/// 页面上这排「常用模式」是哪儿来的（#394）。
+///
+/// 状态机只说请求走到哪一步，这个说此刻显示的内容是谁。请求失败时列表一律留着：
+/// 快照、服务端结果、本地两格都是能点的东西，没有理由替用户收走。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SceneModesOrigin {
+    /// 什么都没有：初始值，或换号 / 登出后清空。失败不会再把列表收走。
+    #[default]
+    Empty,
+    /// 本地的熟悉 / 新鲜，接口还没回来。
+    Seed,
+    /// 上次成功结果的盘上快照。
+    Snapshot,
+    /// 这次请求拿回来的服务端列表。
+    Server,
 }
 
 /// 登录状态机。
@@ -576,6 +590,20 @@ pub struct Root {
     pub scenes: Arc<Vec<SceneItem>>,
     /// 常用模式自己的状态：请求失败要能停留在页面上，不和探索卡混在一起。
     pub scene_modes_state: SceneModesState,
+    /// 这排模式此刻显示的是快照、种子还是服务端结果：失败时决定保不保列表。
+    pub(crate) scene_modes_origin: SceneModesOrigin,
+    /// 上一次「已经在看旧内容、换新失败」：页头据此亮一颗重试（#394）。
+    pub(crate) scene_modes_refresh_failed: bool,
+    /// 这排模式是什么时候拿到的（快照的 mtime，或这次服务端结果的时刻）。
+    /// 只用来判「要不要再出网」，不参与「显示什么」：过期照样先显示（#394）。
+    pub(crate) scene_modes_obtained_at: Option<std::time::SystemTime>,
+    /// 启动 / 登录后的快照读盘还在路上：这期间进页先别出网，等读完再定（#394）。
+    pub(crate) scene_modes_preload_pending: bool,
+    /// 读盘代数：每排一次快照读盘加一，回调只认自己那一号。
+    ///
+    /// 光比登录身份不够：「清空缓存」之后旧结果照旧装得上，A→B→A 换回来时
+    /// 前一次读盘还会把后一次读盘的 pending 清掉。
+    pub(crate) scene_modes_preload_seq: u64,
     /// 模式请求序号：登出 / 换号后，在飞的回调按序号丢弃，不能把旧账号的模式写回来。
     scene_modes_seq: u64,
     /// 探索卡请求序号：与模式各记各的，谁先回来谁先落，互不挡住对方。
@@ -736,6 +764,8 @@ pub struct Root {
     /// 退出登录的落盘还在队列里排着：这段时间里再点登出直接忽略，
     /// 免得连点起两次保存、把状态清理跑两遍（#197）。
     pub(crate) logout_in_flight: bool,
+    /// 登出这一路还有几件没走完（落盘后的界面清理、删旧身份快照）：退出闸门等它归零。
+    pub(crate) scene_cleanup_pending: Arc<AtomicUsize>,
     /// 预取管线的挂起状态（规则见 `sodam_core::prefetch`）。
     ///
     /// 与 `prefetch_cooldown_since`（逐曲冷却）正交，也与 `playback_halted`（播放落闸）
@@ -1079,6 +1109,11 @@ impl Root {
             search_keyword: String::new(),
             scenes: Arc::new(Vec::new()),
             scene_modes_state: SceneModesState::Idle,
+            scene_modes_origin: SceneModesOrigin::Empty,
+            scene_modes_refresh_failed: false,
+            scene_modes_obtained_at: None,
+            scene_modes_preload_pending: false,
+            scene_modes_preload_seq: 0,
             scene_modes_seq: 0,
             scene_cards_seq: 0,
             scene_cards: Arc::new(Vec::new()),
@@ -1144,6 +1179,7 @@ impl Root {
             last_cache_check: std::time::Instant::now(),
             auth_epoch: 0,
             logout_in_flight: false,
+            scene_cleanup_pending: Arc::new(AtomicUsize::new(0)),
             prefetch_gate: PrefetchGate::default(),
             cache_summary: sodam_core::cache::CacheUsageSummary::default(),
             cache_summary_request_seq: 0,
@@ -1211,6 +1247,10 @@ impl Root {
             }
         })
         .detach();
+        // 常用模式的盘上快照先读进内存：进页首帧就是整份列表，不用等读盘、
+        // 也不怕签名服务慢（#394）。读盘在后台，读回来再 notify。
+        // 排在缓存维护前面：让这几 KB 先读到，别和整棵缓存树的盘点抢 IO。
+        root.preload_scene_modes(cx);
         root.check_cache_maintenance(cx);
         // 未登录直接停在设置页，不走 `on_nav_changed`：这里补一次统计，
         // 否则设置页会一直显示 0（启动那一轮维护可能按到期规则跳过）。
@@ -2172,14 +2212,23 @@ impl Root {
         })
         .detach();
 
+        // 登出清快照的活也排在这一拍里：数它们还没跑完的个数，一件都不能漏。
+        let scene_cleanup_pending = self.scene_cleanup_pending.clone();
+
         // 用通道 + 轮询：退出这拍只需要「落盘有没有完」一个信号，
         // 20ms 一拍的轮询足够，没必要为它再搭一个 select。
         cx.spawn(async move |this, cx| {
+            // 落盘那一下只读一次：读到就记住，别下一拍又读成「还没完」。
+            let mut flushed = false;
             loop {
-                if matches!(
-                    done_rx.try_recv(),
-                    Ok(()) | Err(std::sync::mpsc::TryRecvError::Disconnected)
-                ) {
+                if !flushed {
+                    flushed = matches!(
+                        done_rx.try_recv(),
+                        Ok(()) | Err(std::sync::mpsc::TryRecvError::Disconnected)
+                    );
+                }
+                // 落盘写完、旧身份的缓存也删干净才退；任何一件没完都再等一拍。
+                if flushed && scene_cleanup_pending.load(Ordering::Acquire) == 0 {
                     break;
                 }
                 match this.update(cx, |root, _| {

@@ -176,13 +176,62 @@ pub struct AlbumDetail {
 }
 
 /// 听歌模式（场景模式）条目。
-#[derive(Debug, Clone, Default, PartialEq)]
+///
+/// 会落盘成快照；改字段要同步改 `scene_cache` 里的快照版本号。
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct SceneItem {
     pub text: String,
     pub entry_type: String,
     pub scene_mode_id: i64,
     pub sub_queue_type: String,
     pub cover: String,
+}
+
+/// 本地拼的模式（熟悉 / 新鲜）用的 id：服务端不会给负数。
+const LOCAL_SEED_ID: i64 = -1;
+
+impl SceneItem {
+    /// 造一条本地模式：没有服务端 id，播放走偏好模式。
+    pub fn local_seed(text: impl Into<String>, sub_queue_type: impl Into<String>) -> Self {
+        Self {
+            text: text.into(),
+            entry_type: "scene_mode".to_string(),
+            scene_mode_id: LOCAL_SEED_ID,
+            sub_queue_type: sub_queue_type.into(),
+            cover: String::new(),
+        }
+    }
+
+    /// 是不是本地拼的那两格（熟悉 / 新鲜）：`scene_mode_id` 是 -1 就是，服务端不给负数。
+    pub fn is_local_seed(&self) -> bool {
+        self.scene_mode_id == LOCAL_SEED_ID
+    }
+}
+
+/// 服务端下发的模式 id 合不合格：负数只留给本地那两格。
+///
+/// 返回 `None` 就是坏数据，调用方该丢掉（并记一笔），别让它冒充本地模式。
+pub fn server_scene_mode_id(id: i64) -> Option<i64> {
+    (id >= 0).then_some(id)
+}
+
+/// 列表里有没有服务端给的模式：只有本地「熟悉 / 新鲜」的列表不值得落快照，
+/// 存下来下次冷启动会把它当结果，6 小时不出网。
+pub fn has_server_modes(scenes: &[SceneItem]) -> bool {
+    scenes.iter().any(|scene| !scene.is_local_seed())
+}
+
+/// 一条模式能不能进列表、能不能从盘上读出来。
+///
+/// `text` 和 `sub_queue_type` 都不能是空串；id 只认「本地 -1」或服务端非负——
+/// 负数只留给本地那两格，别的负数进了列表，播放时会被当成服务端 id 发出去。
+///
+/// 建内存列表、写盘、读盘三处共用这一条，不然同一批数据会「这次会话看得到、
+/// 下次启动就没了」。
+pub fn is_usable_scene(scene: &SceneItem) -> bool {
+    !scene.text.trim().is_empty()
+        && !scene.sub_queue_type.trim().is_empty()
+        && (server_scene_mode_id(scene.scene_mode_id).is_some() || scene.is_local_seed())
 }
 
 /// 逐字歌词里的一个字/词。
@@ -757,6 +806,30 @@ fn parse_word_tag(tag: &str, line_start: f64, _line_duration: Option<f64>) -> Op
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 负数 id 只认本地 -1：别的负数当坏数据，服务端给的非负值原样透传。
+    #[test]
+    fn server_ids_reject_negatives() {
+        assert_eq!(server_scene_mode_id(0), Some(0));
+        assert_eq!(server_scene_mode_id(7), Some(7));
+        assert_eq!(server_scene_mode_id(-1), None);
+        assert_eq!(server_scene_mode_id(-2), None);
+    }
+
+    /// 只有本地两格的列表不值得落快照。
+    #[test]
+    fn a_seed_only_list_has_no_server_modes() {
+        let mut modes = vec![
+            SceneItem::local_seed("熟悉模式", "familiar"),
+            SceneItem::local_seed("新鲜模式", "fresh"),
+        ];
+        assert!(!has_server_modes(&modes));
+        modes.push(SceneItem {
+            scene_mode_id: 7,
+            ..SceneItem::default()
+        });
+        assert!(has_server_modes(&modes));
+    }
 
     #[test]
     fn parse_lrc_preserves_word_timings() {

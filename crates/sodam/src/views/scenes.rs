@@ -1,7 +1,6 @@
 //! 听歌模式页。
 
 use super::*;
-use crate::app::SceneModesState;
 use crate::ui::middle_drag::DragTarget;
 /// 听歌模式页：常用模式 + 探索歌单，使用变高虚拟列表只渲染可视行。
 pub(crate) fn scenes_view(root: &Root, cx: &mut Context<Root>) -> AnyElement {
@@ -21,7 +20,7 @@ pub(crate) fn scenes_view(root: &Root, cx: &mut Context<Root>) -> AnyElement {
         .as_ref()
         .and_then(|source| source.scene.as_ref())
         .map(|scene| scene.sub_queue_type.clone());
-    let modes_state = root.scene_modes_state;
+    let refresh_failed = root.scene_modes_refresh_failed;
     let loading_cards = root.loading_scene_cards;
     let cards_failed = root.scene_cards_failed;
     let card_count = cards.len();
@@ -32,73 +31,32 @@ pub(crate) fn scenes_view(root: &Root, cx: &mut Context<Root>) -> AnyElement {
     let card_rows = cards.len().div_ceil(card_columns).max(1);
     let width_slot = root.scenes_width.clone();
 
-    // 整页加载只在常用模式正在读、探索卡也还空着时出现：探索卡单独在飞
-    // 就留在列表里，让卡区自己显示加载态，别把整页伪装成「正在读取听歌模式」（#213）。
-    if loading_cards && cards.is_empty() && modes_state == SceneModesState::Loading {
-        return div()
-            .size_full()
-            .flex()
-            .items_center()
-            .justify_center()
-            .child(loading_state(language.text("正在读取听歌模式…")))
-            .into_any_element();
-    }
-
+    // 页面不再有整页加载态：进页时本地两格或快照已经亮着，加载态只剩各区块自己那一行。
     let list = gpui::list(root.scenes_list.clone(), move |index, _window, _cx| {
         // Header: 常用模式
         if index == 0 {
-            div()
+            let mut header = div()
                 .w_full()
                 .h(px(44.0))
                 .flex()
+                .flex_row()
                 .items_end()
+                .justify_between()
                 .pb(px(theme::space::MD))
-                .child(section_title(language.text("常用模式")))
-                .into_any_element()
+                .child(section_title(language.text("常用模式")));
+            if refresh_failed {
+                header = header.child(scene_modes_retry_pill(
+                    "retry-scene-modes-stale",
+                    language,
+                    entity.clone(),
+                ));
+            }
+            header.into_any_element()
         }
         // 常用模式虚拟网格行
         else if index <= common_rows {
             let row = index - 1;
-            if scenes.is_empty() {
-                // 三态分开：加载中转圈、失败给「不可用 + 重试」、加载完还空着就说实话。
-                // 拿转圈顶替失败会让页面永远像在加载，用户没有可点的恢复动作（#213）。
-                let state = match modes_state {
-                    SceneModesState::Loading => loading_state(language.text("正在读取常用模式…")),
-                    SceneModesState::Failed => div()
-                        .flex()
-                        .items_center()
-                        .gap(px(theme::space::MD))
-                        .text_size(theme::Text::Small.size())
-                        .text_color(theme::text_muted())
-                        .child(language.text("常用模式暂不可用").to_string())
-                        .child(
-                            compact_retry_pill("retry-scene-modes", language.text("重试加载"))
-                                .on_click({
-                                    let entity = entity.clone();
-                                    move |_event: &ClickEvent, _window, cx: &mut gpui::App| {
-                                        entity.update(cx, |root, cx| {
-                                            root.retry_scene_modes(cx);
-                                        });
-                                    }
-                                }),
-                        )
-                        .into_any_element(),
-                    SceneModesState::Ready | SceneModesState::Idle => div()
-                        .text_size(theme::Text::Small.size())
-                        .text_color(theme::text_muted())
-                        .child(language.text("暂无常用模式").to_string())
-                        .into_any_element(),
-                };
-                return div()
-                    .id("scene-modes-loading")
-                    .w_full()
-                    .h(px(theme::size::CONTROL + 20.0))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .child(state)
-                    .into_any_element();
-            }
+            // 页面级没有加载态，也没有空态：进页就装了种子或快照，列表不会是空的。
             let mut row_element = div()
                 .id(("scene-mode-row", row))
                 .w_full()
@@ -367,6 +325,21 @@ pub(crate) fn retry_button(
             }
         }))
         .into_any_element()
+}
+
+/// 页面上两颗「重试加载」共用这一段，只有 id 不同。
+fn scene_modes_retry_pill(
+    id: &'static str,
+    language: crate::ui::i18n::Language,
+    entity: gpui::Entity<Root>,
+) -> impl IntoElement {
+    compact_retry_pill(id, language.text("重试加载")).on_click(
+        move |_event: &ClickEvent, _window, cx: &mut gpui::App| {
+            entity.update(cx, |root, cx| {
+                root.retry_scene_modes(cx);
+            });
+        },
+    )
 }
 
 fn section_title(text: &str) -> AnyElement {
