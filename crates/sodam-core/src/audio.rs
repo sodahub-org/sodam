@@ -462,17 +462,20 @@ fn load_failed(
     }
 }
 
+/// 重建后允许 `get_pos()` 还是 0 的一小段时间（秒）：这段时间里保留重建时写好的位置，
+/// 免得进度条闪回 0；回调拉过样本后正常写回。
+const REBUILD_POSITION_GRACE_SECONDS: f64 = 0.05;
+
 fn sync_progress(state: &Arc<Mutex<PlaybackSnapshot>>, player: &rodio::Player) {
     // 不拿快照锁调用 rodio，避免设备/解码器锁等待传染到 UI 的 snapshot()。
     let position = player.get_pos().as_secs_f64();
     let playing = !player.is_paused() && !player.empty();
     if let Ok(mut snap) = state.lock() {
         // 重建后的播放器要等音频回调拉过第一帧，get_pos() 才会从 0 跳到目标位置。
-        // 这一拍先留住重建时写好的位置，免得进度条闪回 0。
-        if position == 0.0 && snap.position_seconds > 0.05 {
-            return;
+        // 只跳过位置，playing 仍要立刻跟随暂停/播放，否则重建后马上点暂停会多显示一拍「在播」。
+        if position != 0.0 || snap.position_seconds <= REBUILD_POSITION_GRACE_SECONDS {
+            snap.position_seconds = position;
         }
-        snap.position_seconds = position;
         snap.playing = playing;
     }
 }
@@ -797,6 +800,9 @@ enum ReconnectStep {
 }
 
 /// 设备失效那一拍的三路决策：能接回去就重连，歌刚好播完就按播完上报，否则报错停机。
+///
+/// `player_present` 不单独进参数：播放器不在时 `resume` 来自重连进度，
+/// 决策只看有没有可接的位置、是不是刚好播完、预算够不够。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum DeviceLossOutcome {
     Recover(ResumePoint),
@@ -2052,25 +2058,23 @@ mod tests {
         assert!(snap.error.is_empty(), "装载不该失败：{}", snap.error);
 
         engine.seek(3.0);
-        let snap = wait_for(&engine, |snap| {
-            !snap.seek_pending && (snap.position_seconds - 3.0).abs() < 0.3
-        });
-        assert!(
-            (snap.position_seconds - 3.0).abs() < 0.3,
-            "seek 没到 3 秒：{}",
-            snap.position_seconds
-        );
-
-        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(500);
+        // 从发出 seek 就开始采样：闪回 0 发生在重建后的第一拍，不能等位置到了 3 秒才看。
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        let mut landed = false;
         while std::time::Instant::now() < deadline {
             let snap = engine.snapshot();
+            assert!(snap.error.is_empty(), "seek 报错了：{}", snap.error);
             assert!(
                 snap.position_seconds > 2.0,
-                "重建后进度闪回了 0：{}",
+                "seek 后进度闪回了 0：{}",
                 snap.position_seconds
             );
+            if !snap.seek_pending && (snap.position_seconds - 3.0).abs() < 0.5 {
+                landed = true;
+            }
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
+        assert!(landed, "seek 没有落在 3 秒附近");
     }
 
     #[test]
@@ -3032,6 +3036,128 @@ mod tests {
         // 再等一拍，确认不会连着重建第二遍。
         std::thread::sleep(std::time::Duration::from_millis(2500));
         assert_eq!(opens.load(Ordering::SeqCst), 3, "跟随切换只该重建一次");
+    }
+
+    /// 设备切换开流失败：基线不能先提交，下一轮轮询要重试，成功后只重建一次。
+    #[test]
+    fn failed_device_follow_retries_on_the_next_poll() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.wav");
+        std::fs::write(&path, test_wav(30)).unwrap();
+
+        let slots: Arc<Mutex<Vec<OutputErrors>>> = Arc::new(Mutex::new(Vec::new()));
+        let opens = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let device: Arc<Mutex<Option<String>>> =
+            Arc::new(Mutex::new(Some("wasapi:speakers".to_string())));
+        let recorded = slots.clone();
+        let counted = opens.clone();
+        let probed = device.clone();
+        let engine = PlaybackEngine::with_output(
+            0.0,
+            move |failures| {
+                let attempt = counted.fetch_add(1, Ordering::SeqCst);
+                recorded.lock().unwrap().push(failures);
+                // 启动成功；第一次设备切换失败一次，下一轮再成功。
+                if attempt == 1 {
+                    return Err(rodio::DeviceSinkError::NoDevice);
+                }
+                Ok(fake_output())
+            },
+            move || probed.lock().unwrap().clone(),
+        );
+
+        let sequence = engine.load(
+            TrackItem {
+                id: "a".into(),
+                duration_seconds: 30,
+                ..Default::default()
+            },
+            cached_track(&path),
+        );
+        wait_for(&engine, |snap| snap.load_seq == sequence && snap.playing);
+
+        // 默认设备换成 USB：第一次跟随开流失败，下一轮必须再试。
+        *device.lock().unwrap() = Some("wasapi:usb-headset".to_string());
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while std::time::Instant::now() < deadline && opens.load(Ordering::SeqCst) < 3 {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert!(
+            opens.load(Ordering::SeqCst) >= 3,
+            "第一次切换失败后没有在下一轮重试"
+        );
+        let snap = engine.snapshot();
+        assert!(snap.error.is_empty(), "重试成功后不该报错：{}", snap.error);
+        assert!(snap.playing, "重试成功后要接着播");
+
+        // 成功后基线提交，不能再白重建一次。
+        std::thread::sleep(std::time::Duration::from_millis(2500));
+        assert_eq!(opens.load(Ordering::SeqCst), 3, "切换成功后不该再重建");
+    }
+
+    /// 重连成功但 probe 失败：基线置空（待对齐），下一次探测只采纳，不再多重建一次。
+    #[test]
+    fn reconnect_without_a_probe_adopts_the_next_device_without_a_rebuild() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.wav");
+        std::fs::write(&path, test_wav(30)).unwrap();
+
+        let slots: Arc<Mutex<Vec<OutputErrors>>> = Arc::new(Mutex::new(Vec::new()));
+        let opens = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let device: Arc<Mutex<Option<String>>> =
+            Arc::new(Mutex::new(Some("wasapi:speakers".to_string())));
+        let recorded = slots.clone();
+        let counted = opens.clone();
+        let probed = device.clone();
+        let engine = PlaybackEngine::with_output(
+            0.0,
+            move |failures| {
+                counted.fetch_add(1, Ordering::SeqCst);
+                recorded.lock().unwrap().push(failures);
+                Ok(fake_output())
+            },
+            move || probed.lock().unwrap().clone(),
+        );
+
+        let sequence = engine.load(
+            TrackItem {
+                id: "a".into(),
+                duration_seconds: 30,
+                ..Default::default()
+            },
+            cached_track(&path),
+        );
+        wait_for(&engine, |snap| snap.load_seq == sequence && snap.playing);
+
+        // 拔设备那几秒 probe 拿不到默认设备；重连本身还是开出了新输出。
+        *device.lock().unwrap() = None;
+        let first = slots
+            .lock()
+            .unwrap()
+            .first()
+            .cloned()
+            .expect("首个输出应该把错误槽交出来");
+        *first.lock().unwrap() = Some(StreamFailure::DeviceLost);
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while std::time::Instant::now() < deadline && opens.load(Ordering::SeqCst) < 2 {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert!(opens.load(Ordering::SeqCst) >= 2, "重连没有发生");
+        assert!(engine.snapshot().playing, "重连后要接着播");
+
+        // 设备回来了：基线置空时只采纳，不该再重建一次。
+        *device.lock().unwrap() = Some("wasapi:usb-headset".to_string());
+        std::thread::sleep(std::time::Duration::from_millis(2500));
+        assert_eq!(opens.load(Ordering::SeqCst), 2, "待对齐不该触发重建");
+
+        // 之后再真的换设备，仍然能跟随。
+        *device.lock().unwrap() = Some("wasapi:bluetooth".to_string());
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while std::time::Instant::now() < deadline && opens.load(Ordering::SeqCst) < 3 {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert_eq!(opens.load(Ordering::SeqCst), 3, "再换设备要跟随一次");
     }
 
     #[test]
