@@ -130,10 +130,8 @@ type OutputErrors = Arc<Mutex<Option<StreamFailure>>>;
 struct AudioOutput {
     mixer: rodio::mixer::Mixer,
     _sink: Option<rodio::MixerDeviceSink>,
-    /// 开流前选中的默认设备 id；`None` = 拿不到（测试的 detached 输出等）。
-    ///
-    /// `open_sink_or_fallback()` 可能落到别的设备上，这里不假装它是实际出声的设备；
-    /// 基线按选中的默认设备对齐，默认设备之后再变化时轮询仍能跟随。
+    /// 开流前选中的默认设备 id，用来对齐轮询基线；`open_sink_or_fallback()` 可能
+    /// 落到别的设备，所以别当它是实际出声的设备。
     selected_device_id: Option<String>,
 }
 
@@ -481,12 +479,10 @@ fn sync_progress(state: &Arc<Mutex<PlaybackSnapshot>>, player: &rodio::Player) {
     let position = player.get_pos().as_secs_f64();
     let playing = !player.is_paused() && !player.empty();
     if let Ok(mut snap) = state.lock() {
-        // 重建后的播放器要等音频回调拉过第一帧，get_pos() 才会从 0 跳到目标位置。
-        // 快照里已经有非零进度（seek 目标 / 续播位置）时，这一拍不要用 0 盖回去；
-        // 真正的 0 位置（新装载、seek 到 0）在快照里本来就是 0，不会被误跳过。
-        // 没有阈值：0.03s 这种小目标也要保住。死输出没有回调时，位置会一直停在
-        // 目标上，直到 watchdog 15s 收口——不是只跳过一拍。
-        // 只跳过位置，playing 仍要立刻跟随暂停/播放，否则重建后马上点暂停会多显示一拍「在播」。
+        // 新播放器在音频回调拉到第一帧之前 get_pos() 是 0；这时别用 0 盖掉快照里的
+        // 目标位置（seek 目标 / 续播位置）。真正的 0 位置（新装载、seek 到 0）在快照
+        // 里本来就是 0，不会被误跳过。输出死了位置会一直停在目标上，直到 15 秒
+        // watchdog 报错。只跳过位置，playing 仍要立刻跟随暂停/播放。
         if position != 0.0 || snap.position_seconds <= 0.0 {
             snap.position_seconds = position;
         }
@@ -2030,15 +2026,21 @@ mod tests {
     fn wait_for_next_probe(
         engine: &PlaybackEngine,
         probes: &std::sync::atomic::AtomicUsize,
-        settled: usize,
-        ack: f32,
         message: &str,
     ) {
+        let settled = probes.load(Ordering::SeqCst);
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
         while std::time::Instant::now() < deadline && probes.load(Ordering::SeqCst) == settled {
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
         assert!(probes.load(Ordering::SeqCst) > settled, "{message}");
+        // ack 不能和当前音量相同，否则 wait_for 立刻返回，什么都没证明；
+        // 从当前值往上找一个不同的值，调用方不用手写互不相同的魔法数。
+        let current = engine.snapshot().volume;
+        let mut ack = 0.42;
+        while (ack - current).abs() < 0.001 {
+            ack += 0.01;
+        }
         engine.set_volume(ack);
         let snap = wait_for(engine, |snap| (snap.volume - ack).abs() < 0.001);
         assert!(
@@ -3215,8 +3217,7 @@ mod tests {
         assert_eq!(opens.load(Ordering::SeqCst), 2, "重连本身只该开一次输出");
 
         // 等下一轮探测真的发生：基线没对齐的话这里会再重建一次。
-        let settled = probes.load(Ordering::SeqCst);
-        wait_for_next_probe(&engine, &probes, settled, 0.42, "重连后的设备轮询没有继续");
+        wait_for_next_probe(&engine, &probes, "重连后的设备轮询没有继续");
         assert_eq!(
             opens.load(Ordering::SeqCst),
             2,
@@ -3238,14 +3239,7 @@ mod tests {
         }
         assert!(followed, "再换设备要跟着重建一次");
         // 等下一轮探测真的发生，确认不会连着重建第二遍。
-        let settled = probes.load(Ordering::SeqCst);
-        wait_for_next_probe(
-            &engine,
-            &probes,
-            settled,
-            0.43,
-            "跟随切换后的设备轮询没有继续",
-        );
+        wait_for_next_probe(&engine, &probes, "跟随切换后的设备轮询没有继续");
         assert_eq!(opens.load(Ordering::SeqCst), 3, "跟随切换只该重建一次");
     }
 
@@ -3307,14 +3301,7 @@ mod tests {
         assert!(snap.playing, "重试成功后要接着播");
 
         // 成功后基线提交：等下一轮探测真的发生，确认它不会再白重建一次。
-        let settled = probes.load(Ordering::SeqCst);
-        wait_for_next_probe(
-            &engine,
-            &probes,
-            settled,
-            0.44,
-            "切换成功后设备轮询没有继续",
-        );
+        wait_for_next_probe(&engine, &probes, "切换成功后设备轮询没有继续");
         assert_eq!(opens.load(Ordering::SeqCst), 3, "切换成功后不该再重建");
     }
 
