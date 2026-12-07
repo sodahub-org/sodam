@@ -976,7 +976,10 @@ fn audio_thread(
                         _ if ended => {
                             // 曲目刚好在这一拍播完：按正常播完上报，别把一次设备失效
                             // 变成「报错停机」——否则 UI 不会自动切下一首。
-                            if !finished_reported {
+                            // 判定走和普通播完同一条规则：跳转在途中先不报，等新位置接上。
+                            let seek_pending =
+                                state.lock().map(|snap| snap.seek_pending).unwrap_or(false);
+                            if should_report_completion(true, finished_reported, seek_pending) {
                                 finished_reported = true;
                                 if let Ok(mut snap) = state.lock() {
                                     snap.playing = false;
@@ -1007,6 +1010,10 @@ fn audio_thread(
             .as_ref()
             .is_some_and(|step| std::time::Instant::now() >= step.next_at)
         {
+            // 轮询基线要在**打开输出之前**取：开完再探，默认设备若在这中间换了，
+            // 基线会记成新设备，而流还绑在旧设备上——之后 poll 看不见变化，
+            // 播放就留在已经不是默认的那台设备上。
+            let baseline = probe();
             let outcome = match &recovery {
                 Some(step) => try_reconnect(
                     step,
@@ -1027,10 +1034,10 @@ fn audio_thread(
                     finished_reported = false;
                     // 接上了先记时间：稳定播放够久预算才清零。
                     budget.resumed(std::time::Instant::now());
-                    // 这次设备变化已经由重连处理过：把轮询基线对齐到刚开出来的设备，
+                    // 这次设备变化已经由重连处理过：把轮询基线对齐到这次重连的起点，
                     // 免得 2 秒后又把它算成一次「切换」再重建一遍。
                     // 探不到就保留旧基线；拔设备那几秒经常短暂探不到。
-                    if let Some(current) = probe() {
+                    if let Some(current) = baseline {
                         device_watcher.reset(current);
                     }
                 }
@@ -1371,8 +1378,7 @@ fn follow_default_output(
         *output = Some(new_output);
         return;
     };
-    let path = current_path.clone();
-    let Some(path) = path else {
+    let Some(path) = current_path.take() else {
         // 有位置却没路可重开：别让界面以为还在播，报一句实话。
         *output = Some(new_output);
         set_error(state, "切换音频设备后没能继续播放。".to_string());
@@ -1381,11 +1387,13 @@ fn follow_default_output(
     let attached = attach_player(&new_output, player, &path, resume, volume, state, watchdog);
     *output = Some(new_output);
     if let Err(err) = attached {
-        // 重建失败：这条路径在新设备上也用不了了，清掉以免下次拖进度条再失败一次。
-        *current_path = None;
+        // 重建失败：这条路径在新设备上也没用了（`take` 之后不塞回去），
+        // 别让下次拖进度条再失败一次。
         log_engine_failure("切换音频设备后重新打开失败", &err);
         set_error(state, "切换音频设备后没能继续播放。".to_string());
+        return;
     }
+    *current_path = Some(path);
 }
 
 /// 秒 → `mm:ss`。
@@ -2642,23 +2650,33 @@ mod tests {
             .expect("首个输出应该把错误槽交出来");
         *first.lock().unwrap() = Some(StreamFailure::DeviceLost);
 
-        std::thread::sleep(std::time::Duration::from_millis(300));
-        let snap = engine.snapshot();
-        assert!(
-            snap.error.is_empty(),
-            "播完之后设备失效不该报错停机：{}",
-            snap.error
-        );
-        assert!(snap.finished, "仍然是播完状态，UI 才能切下一首");
-        assert_eq!(
-            snap.finished_seq, finished_seq,
-            "不能重复上报播完，否则 UI 会连跳两首"
-        );
-        assert_eq!(
-            opens.load(Ordering::SeqCst),
-            opens_before,
-            "播完了没有可接的位置，不该再开输出"
-        );
+        // 音频线程每 100ms 才看一眼错误槽：持续采样到 2 秒上限，
+        // 慢机器只会让观察窗口变长，不会因为「这一拍还没轮到」变成假绿。
+        // shortcut: 要精确证明 `_ if ended` 被执行，得给引擎换可控时钟；
+        // 现在靠「窗口内这几条不变量一直不变」兜住。
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        loop {
+            let snap = engine.snapshot();
+            assert!(
+                snap.error.is_empty(),
+                "播完之后设备失效不该报错停机：{}",
+                snap.error
+            );
+            assert!(snap.finished, "仍然是播完状态，UI 才能切下一首");
+            assert_eq!(
+                snap.finished_seq, finished_seq,
+                "不能重复上报播完，否则 UI 会连跳两首"
+            );
+            assert_eq!(
+                opens.load(Ordering::SeqCst),
+                opens_before,
+                "播完了没有可接的位置，不该再开输出"
+            );
+            if std::time::Instant::now() >= deadline {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
     }
 
     /// 重试用尽才落回旧行为：报错停机，等用户手动播放。
@@ -2708,9 +2726,10 @@ mod tests {
             !snap.playing && !snap.finished,
             "报错后停住，等用户手动播放"
         );
+        let opens = opens.load(Ordering::SeqCst);
         assert!(
-            opens.load(Ordering::SeqCst) <= 1 + RECONNECT_ATTEMPTS as usize,
-            "启动开一次 + 最多每个重试开一次，用完就停"
+            opens >= 2 && opens <= 1 + RECONNECT_ATTEMPTS as usize,
+            "启动开一次 + 每个重试开一次：真试过重连，而且用完就停，实际 {opens}"
         );
     }
 
