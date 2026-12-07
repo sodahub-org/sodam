@@ -641,12 +641,8 @@ impl DeviceWatcher {
     ///
     /// 自动重连已经处理过这次设备变化：不对齐的话，下一个轮询周期会把它再算成一次
     /// 「切换」并再重建一遍输出（白停一次声音）。
-    fn reset(&mut self, current: Option<String>) {
-        // 探不到设备时保留旧基线：抹空的话，下一次真换设备会被当成
-        // 「首次探测」而漏掉一次跟随（跟 poll 的处理保持一致）。
-        if current.is_some() {
-            self.last = current;
-        }
+    fn reset(&mut self, current: String) {
+        self.last = Some(current);
         self.ticks = 0;
     }
 }
@@ -844,6 +840,14 @@ fn set_recovery_paused(
     }
 }
 
+/// seek 重建时要不要出声：重连窗口里按用户最新的暂停意图，否则按播放器现状。
+fn seek_keeps_paused(recovery: &Option<DeviceRecovery>, player: &Option<rodio::Player>) -> bool {
+    match recovery {
+        Some(step) => step.resume.paused,
+        None => player.as_ref().is_some_and(rodio::Player::is_paused),
+    }
+}
+
 /// 自动重连的一次尝试：拿当前默认设备重开输出，再把播放器按失效前的位置接上。
 #[allow(clippy::too_many_arguments)]
 fn try_reconnect(
@@ -973,9 +977,6 @@ fn audio_thread(
             .as_ref()
             .is_some_and(|step| std::time::Instant::now() >= step.next_at)
         {
-            // 开流之前先采一次默认设备：开完再采的话，中间这一小段发生的切换
-            // 会被当成基线，之后轮询就再也发现不了它。
-            let baseline = probe();
             let outcome = match &recovery {
                 Some(step) => try_reconnect(
                     step,
@@ -996,9 +997,12 @@ fn audio_thread(
                     finished_reported = false;
                     // 接上了先记时间：稳定播放够久预算才清零。
                     budget.resumed(std::time::Instant::now());
-                    // 这次设备变化已经由重连处理过：把轮询基线对齐到开流前采到的
-                    // 默认设备，免得 2 秒后又把它算成一次「切换」再重建一遍。
-                    device_watcher.reset(baseline);
+                    // 这次设备变化已经由重连处理过：把轮询基线对齐到刚开出来的设备，
+                    // 免得 2 秒后又把它算成一次「切换」再重建一遍。
+                    // 探不到就保留旧基线；拔设备那几秒经常短暂探不到。
+                    if let Some(current) = probe() {
+                        device_watcher.reset(current);
+                    }
                 }
                 ReconnectStep::Unavailable => {
                     if budget.attempt_failed() {
@@ -1237,10 +1241,7 @@ fn audio_thread(
                 let volume = state.lock().map(|snap| snap.volume).unwrap_or(1.0);
                 // 用户主动拖进度条优先于自动重连：这一跳之后按新位置重开，
                 // 但重连窗口里按下的暂停态要继承下来，不能一拖进度就自己出声。
-                let paused = match &recovery {
-                    Some(step) => step.resume.paused,
-                    None => player.as_ref().is_some_and(rodio::Player::is_paused),
-                };
+                let paused = seek_keeps_paused(&recovery, &player);
                 recovery = None;
                 budget.reset();
                 let in_place = player
@@ -1333,22 +1334,21 @@ fn follow_default_output(
     if let Some(previous) = player.take() {
         previous.stop();
     }
-    *output = Some(new_output);
-
     let Some(resume) = resume else {
         // 没在播（已停止 / 已播完）：换好输出即可，下一次装载直接用新设备。
         *current_path = None;
+        *output = Some(new_output);
         return;
     };
     let Some(path) = current_path.as_deref() else {
         // 有位置却没路可重开：别让界面以为还在播，报一句实话。
+        *output = Some(new_output);
         set_error(state, "切换音频设备后没能继续播放。".to_string());
         return;
     };
-    let Some(device) = output.as_ref() else {
-        return;
-    };
-    if let Err(err) = attach_player(device, player, path, resume, volume, state, watchdog) {
+    let attached = attach_player(&new_output, player, path, resume, volume, state, watchdog);
+    *output = Some(new_output);
+    if let Err(err) = attached {
         log_engine_failure("切换音频设备后重新打开失败", &err);
         set_error(state, "切换音频设备后没能继续播放。".to_string());
     }
@@ -1638,7 +1638,7 @@ mod tests {
 
         // 自动重连已经处理过这次切换：对齐基线后，轮询不再把它算成一次新切换。
         *device.borrow_mut() = Some("wasapi:usb-headset".to_string());
-        watcher.reset(probe());
+        watcher.reset("wasapi:usb-headset".to_string());
         assert!(advance(&mut watcher, &mut probe)
             .iter()
             .all(|changed| !changed));
@@ -2469,8 +2469,13 @@ mod tests {
         let engine = PlaybackEngine::with_output(
             0.0,
             move |failures| {
-                counted.fetch_add(1, Ordering::SeqCst);
+                let attempt = counted.fetch_add(1, Ordering::SeqCst);
                 recorded.lock().unwrap().push(failures);
+                // 启动成功；第一次重连故意失败，让重连窗口多开一会儿，
+                // 好让暂停和拖进度条真的落在窗口里。
+                if attempt == 1 {
+                    return Err(rodio::DeviceSinkError::NoDevice);
+                }
                 Ok(fake_output())
             },
             || Some("wasapi:speakers".to_string()),
@@ -2500,7 +2505,18 @@ mod tests {
             .expect("首个输出应该把错误槽交出来");
         *first.lock().unwrap() = Some(StreamFailure::DeviceLost);
 
-        // 重连还没接上就按暂停，再拖到 12 秒。
+        // 先等重连真的发生（第一次尝试失败）：否则 pause/seek 打的还是旧播放器，
+        // 三条断言照样全过，测的根本不是重连窗口。
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while std::time::Instant::now() < deadline && opens.load(Ordering::SeqCst) < 2 {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(
+            opens.load(Ordering::SeqCst) >= 2,
+            "重连没有真的发生，用例没咬住窗口"
+        );
+
+        // 在重连窗口里按暂停，再拖到 12 秒。
         engine.pause();
         wait_for(&engine, |snap| !snap.playing);
         engine.seek(12.0);
@@ -2514,6 +2530,40 @@ mod tests {
             snap.position_seconds
         );
         assert!(snap.error.is_empty(), "不该报错：{}", snap.error);
+    }
+
+    /// 重连窗口里 seek 重建要继承暂停意图，不能一拖进度就自己出声。
+    #[test]
+    fn seek_inherits_the_pause_intent_from_recovery() {
+        let state = Arc::new(Mutex::new(PlaybackSnapshot {
+            playing: true,
+            ..Default::default()
+        }));
+        let mut recovery = Some(DeviceRecovery::start(
+            ResumePoint {
+                position: std::time::Duration::from_secs(5),
+                paused: false,
+            },
+            std::time::Instant::now(),
+            reconnect_delay(0),
+        ));
+        set_recovery_paused(&mut recovery, &state, true);
+        assert!(
+            seek_keeps_paused(&recovery, &None),
+            "重连窗口里暂停后拖进度条不能自己出声"
+        );
+
+        // 没有重连进度时按播放器现状；没有播放器就不出声。
+        assert!(!seek_keeps_paused(&None, &None));
+        let playing = Some(DeviceRecovery::start(
+            ResumePoint {
+                position: std::time::Duration::from_secs(5),
+                paused: false,
+            },
+            std::time::Instant::now(),
+            reconnect_delay(0),
+        ));
+        assert!(!seek_keeps_paused(&playing, &None));
     }
 
     /// 重试用尽才落回旧行为：报错停机，等用户手动播放。
