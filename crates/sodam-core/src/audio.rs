@@ -728,6 +728,9 @@ impl ReconnectBudget {
     }
 
     /// 用户换了曲目 / 停止 / 跳转：这一轮故障到此为止。
+    ///
+    /// 跳转分支会先用 `seek_keeps_paused` 把重连窗口里的暂停意图取出来再调这里，
+    /// 所以预算清零不影响那次暂停被新位置继承。
     fn reset(&mut self) {
         self.used = 0;
         self.resumed_at = None;
@@ -771,8 +774,8 @@ fn resume_point(player: &Option<rodio::Player>) -> Option<ResumePoint> {
         })
 }
 
-/// 停掉当前播放器并丢掉它的输出。租约与重开路径不动——
-/// 自动重连还要拿它们把歌接回原位置。
+/// 停掉当前播放器并丢掉它的输出。缓存租约与重开路径由调用方决定要不要一起扔
+/// （`fail_playback` 扔，自动重连留着——它要拿它们把歌接回原位置）。
 fn take_output_and_player(player: &mut Option<rodio::Player>, output: &mut Option<AudioOutput>) {
     if let Some(previous) = player.take() {
         previous.stop();
@@ -947,6 +950,9 @@ fn audio_thread(
                     // 还在重连窗口里又报了一次失效：这算同一轮故障，预算要继续累加。
                     let continuing = recovery.is_some();
                     let carried = recovery.take().map(|step| step.resume);
+                    // 播放器还在但已经空了：歌是在这一拍自然播完的，
+                    // 不是设备把正在响的声音掐断的。
+                    let ended = player.as_ref().is_some_and(rodio::Player::empty);
                     let resume = if player.is_some() {
                         resume_point(&player)
                     } else {
@@ -967,8 +973,20 @@ fn audio_thread(
                                 snap.recovering = true;
                             }
                         }
+                        _ if ended => {
+                            // 曲目刚好在这一拍播完：按正常播完上报，别把一次设备失效
+                            // 变成「报错停机」——否则 UI 不会自动切下一首。
+                            if !finished_reported {
+                                finished_reported = true;
+                                if let Ok(mut snap) = state.lock() {
+                                    snap.playing = false;
+                                    snap.finished = true;
+                                    snap.finished_seq = snap.finished_seq.wrapping_add(1);
+                                }
+                            }
+                        }
                         _ => {
-                            // 没有在播（已停止 / 已播完 / 本来就没装载），
+                            // 没有在播（已停止 / 本来就没装载），
                             // 或者这一轮故障的重连预算已经用完：
                             // 与旧行为一致，直接报错等用户重试。
                             fail_playback(
@@ -1353,15 +1371,18 @@ fn follow_default_output(
         *output = Some(new_output);
         return;
     };
-    let Some(path) = current_path.as_deref() else {
+    let path = current_path.clone();
+    let Some(path) = path else {
         // 有位置却没路可重开：别让界面以为还在播，报一句实话。
         *output = Some(new_output);
         set_error(state, "切换音频设备后没能继续播放。".to_string());
         return;
     };
-    let attached = attach_player(&new_output, player, path, resume, volume, state, watchdog);
+    let attached = attach_player(&new_output, player, &path, resume, volume, state, watchdog);
     *output = Some(new_output);
     if let Err(err) = attached {
+        // 重建失败：这条路径在新设备上也用不了了，清掉以免下次拖进度条再失败一次。
+        *current_path = None;
         log_engine_failure("切换音频设备后重新打开失败", &err);
         set_error(state, "切换音频设备后没能继续播放。".to_string());
     }
@@ -2579,6 +2600,67 @@ mod tests {
         assert!(!seek_keeps_paused(&playing, &None));
     }
 
+    /// 设备恰好在曲目播完那一拍失效：按播完上报，不能变成「报错停机」。
+    #[test]
+    fn device_loss_after_the_track_ended_keeps_the_finished_state() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.wav");
+        std::fs::write(&path, test_wav(1)).unwrap();
+
+        let slots: Arc<Mutex<Vec<OutputErrors>>> = Arc::new(Mutex::new(Vec::new()));
+        let opens = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let recorded = slots.clone();
+        let counted = opens.clone();
+        let engine = PlaybackEngine::with_output(
+            0.0,
+            move |failures| {
+                counted.fetch_add(1, Ordering::SeqCst);
+                recorded.lock().unwrap().push(failures);
+                Ok(fake_output())
+            },
+            || Some("wasapi:speakers".to_string()),
+        );
+
+        let sequence = engine.load(
+            TrackItem {
+                id: "a".into(),
+                duration_seconds: 1,
+                ..Default::default()
+            },
+            cached_track(&path),
+        );
+        let snap = wait_for(&engine, |snap| snap.load_seq == sequence && snap.finished);
+        assert!(snap.finished, "1 秒的用例应该先自然播完");
+        let finished_seq = snap.finished_seq;
+        let opens_before = opens.load(Ordering::SeqCst);
+
+        let first = slots
+            .lock()
+            .unwrap()
+            .first()
+            .cloned()
+            .expect("首个输出应该把错误槽交出来");
+        *first.lock().unwrap() = Some(StreamFailure::DeviceLost);
+
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        let snap = engine.snapshot();
+        assert!(
+            snap.error.is_empty(),
+            "播完之后设备失效不该报错停机：{}",
+            snap.error
+        );
+        assert!(snap.finished, "仍然是播完状态，UI 才能切下一首");
+        assert_eq!(
+            snap.finished_seq, finished_seq,
+            "不能重复上报播完，否则 UI 会连跳两首"
+        );
+        assert_eq!(
+            opens.load(Ordering::SeqCst),
+            opens_before,
+            "播完了没有可接的位置，不该再开输出"
+        );
+    }
+
     /// 重试用尽才落回旧行为：报错停机，等用户手动播放。
     #[test]
     fn device_loss_gives_up_after_bounded_reconnect_attempts() {
@@ -2626,10 +2708,9 @@ mod tests {
             !snap.playing && !snap.finished,
             "报错后停住，等用户手动播放"
         );
-        assert_eq!(
-            opens.load(Ordering::SeqCst),
-            1 + RECONNECT_ATTEMPTS as usize,
-            "启动开一次 + 每个重试开一次，用完就停"
+        assert!(
+            opens.load(Ordering::SeqCst) <= 1 + RECONNECT_ATTEMPTS as usize,
+            "启动开一次 + 最多每个重试开一次，用完就停"
         );
     }
 

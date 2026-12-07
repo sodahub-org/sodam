@@ -537,6 +537,39 @@ mod tests {
         assert_eq!(reporter.played_ms(), 2000);
     }
 
+    /// 重连窗口里点暂停：上报的时长只算真正听到的那一段。
+    #[test]
+    fn pause_during_recovery_reports_only_the_listened_time() {
+        let mut reporter = PlayReporter::silent(Settings::default());
+        let t0 = Instant::now();
+        reporter.observe_at(&snapshot("a", 0.0, true), t0);
+        reporter.observe_at(&snapshot("a", 1.0, true), t0 + Duration::from_millis(1000));
+
+        let mut recovering = snapshot("a", 1.0, true);
+        recovering.recovering = true;
+        reporter.observe_at(&recovering, t0 + Duration::from_millis(4000));
+
+        // 窗口里按下暂停：`audio_over` 报的是 `played_ms`，
+        // 也就是真正听到的这 1 秒，没声音的 3 秒不算。
+        let mut paused = snapshot("a", 1.0, false);
+        paused.recovering = true;
+        reporter.observe_at(&paused, t0 + Duration::from_millis(4500));
+        assert_eq!(reporter.played_ms(), 1000);
+    }
+
+    /// 本来就没在播就进了重连窗口：不能凭空开始计时。
+    #[test]
+    fn entering_recovery_without_playback_counts_nothing() {
+        let mut reporter = PlayReporter::silent(Settings::default());
+        let t0 = Instant::now();
+        reporter.observe_at(&snapshot("a", 0.0, false), t0);
+
+        let mut recovering = snapshot("a", 0.0, true);
+        recovering.recovering = true;
+        reporter.observe_at(&recovering, t0 + Duration::from_millis(3000));
+        assert_eq!(reporter.played_ms(), 0, "没出声的重连窗口不计收听时长");
+    }
+
     #[test]
     fn paused_time_is_not_counted() {
         let mut reporter = PlayReporter::silent(Settings::default());
