@@ -135,6 +135,7 @@ impl PlayReporter {
         self.current = None;
         self.records.clear();
         self.was_playing = false;
+        self.was_audible = false;
         self.last_observe = Instant::now();
         self.gate = Some(IdentityGate {
             until_forget_seq: forget_seq_target,

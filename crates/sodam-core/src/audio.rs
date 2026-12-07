@@ -471,6 +471,27 @@ fn sync_progress(state: &Arc<Mutex<PlaybackSnapshot>>, player: &rodio::Player) {
     }
 }
 
+/// 曲目播完的收口：判定 + 写快照在同一把锁里做完，免得两把锁之间 UI 正好拖了进度条
+/// （`seek()` 会同时置 `seek_pending`、清 `finished`），把播完事件漏过去。
+///
+/// 返回 `true` = 这一次上报了播完（`finished` / `finished_seq` 已写好）。
+fn report_completion_if_needed(
+    state: &Arc<Mutex<PlaybackSnapshot>>,
+    empty: bool,
+    finished_reported: bool,
+) -> bool {
+    let Ok(mut snap) = state.lock() else {
+        return false;
+    };
+    if !should_report_completion(empty, finished_reported, snap.seek_pending) {
+        return false;
+    }
+    snap.playing = false;
+    snap.finished = true;
+    snap.finished_seq = snap.finished_seq.wrapping_add(1);
+    true
+}
+
 fn should_report_completion(empty: bool, finished_reported: bool, seek_pending: bool) -> bool {
     empty && !finished_reported && !seek_pending
 }
@@ -977,15 +998,8 @@ fn audio_thread(
                             // 曲目刚好在这一拍播完：按正常播完上报，别把一次设备失效
                             // 变成「报错停机」——否则 UI 不会自动切下一首。
                             // 判定走和普通播完同一条规则：跳转在途中先不报，等新位置接上。
-                            let seek_pending =
-                                state.lock().map(|snap| snap.seek_pending).unwrap_or(false);
-                            if should_report_completion(true, finished_reported, seek_pending) {
+                            if report_completion_if_needed(&state, true, finished_reported) {
                                 finished_reported = true;
-                                if let Ok(mut snap) = state.lock() {
-                                    snap.playing = false;
-                                    snap.finished = true;
-                                    snap.finished_seq = snap.finished_seq.wrapping_add(1);
-                                }
                             }
                         }
                         _ => {
@@ -1102,14 +1116,8 @@ fn audio_thread(
                 // 播完：置 finished，UI 会据此自动切下一首
                 // 注意：sync_progress 会把 playing 置 false，所以这里不能用 playing 判断，
                 // 必须用本地的 finished_reported 标志（否则自动下一首永远不触发）。
-                let seek_pending = state.lock().map(|snap| snap.seek_pending).unwrap_or(false);
-                if should_report_completion(current.empty(), finished_reported, seek_pending) {
+                if report_completion_if_needed(&state, current.empty(), finished_reported) {
                     finished_reported = true;
-                    if let Ok(mut snap) = state.lock() {
-                        snap.playing = false;
-                        snap.finished = true;
-                        snap.finished_seq = snap.finished_seq.wrapping_add(1);
-                    }
                 }
             }
             // 设备切换放在「播完」判定**之后**：如果恰好在这个 tick 播完，
@@ -1543,6 +1551,41 @@ mod tests {
         assert!(should_report_completion(true, false, false));
         assert!(!should_report_completion(true, true, false));
         assert!(!should_report_completion(false, false, false));
+    }
+
+    /// 播完上报的收口：三种组合都要咬住，尤其是「跳转在途中」不能被判成播完。
+    #[test]
+    fn completion_report_is_held_while_a_seek_is_pending() {
+        // 跳转在途中：压住，快照不动。
+        let state = Arc::new(Mutex::new(PlaybackSnapshot {
+            seek_pending: true,
+            ..Default::default()
+        }));
+        assert!(!report_completion_if_needed(&state, true, false));
+        {
+            let snap = state.lock().unwrap();
+            assert!(!snap.finished, "跳转在途中不能报播完");
+            assert_eq!(snap.finished_seq, 0);
+        }
+
+        // 已经报过：不重复报。
+        let state = Arc::new(Mutex::new(PlaybackSnapshot::default()));
+        assert!(!report_completion_if_needed(&state, true, true));
+        assert_eq!(state.lock().unwrap().finished_seq, 0);
+
+        // 正常播完：报一次。
+        let state = Arc::new(Mutex::new(PlaybackSnapshot::default()));
+        assert!(report_completion_if_needed(&state, true, false));
+        {
+            let snap = state.lock().unwrap();
+            assert!(snap.finished && !snap.playing);
+            assert_eq!(snap.finished_seq, 1);
+        }
+
+        // 还没播完：不报。
+        let state = Arc::new(Mutex::new(PlaybackSnapshot::default()));
+        assert!(!report_completion_if_needed(&state, false, false));
+        assert_eq!(state.lock().unwrap().finished_seq, 0);
     }
 
     #[test]
