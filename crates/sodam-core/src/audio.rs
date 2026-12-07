@@ -24,6 +24,7 @@ use std::sync::{Arc, Mutex};
 use crate::log_outlet::{log_event, LogLevel, LogTopic};
 use crate::models::TrackItem;
 use crate::session::CachedTrack;
+use rodio::Source as _;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 // 错误文案约定：描述「用户现在能做什么」，不复述驱动/解码器原文；
@@ -466,6 +467,11 @@ fn sync_progress(state: &Arc<Mutex<PlaybackSnapshot>>, player: &rodio::Player) {
     let position = player.get_pos().as_secs_f64();
     let playing = !player.is_paused() && !player.empty();
     if let Ok(mut snap) = state.lock() {
+        // 重建后的播放器要等音频回调拉过第一帧，get_pos() 才会从 0 跳到目标位置。
+        // 这一拍先留住重建时写好的位置，免得进度条闪回 0。
+        if position == 0.0 && snap.position_seconds > 0.05 {
+            return;
+        }
         snap.position_seconds = position;
         snap.playing = playing;
     }
@@ -540,15 +546,22 @@ fn rebuild_player_at(
             return Err(TRACK_FILE_UNREADABLE.to_string());
         }
     };
-    let (player, source) = rodio::Player::new();
+    let (player, mut source) = rodio::Player::new();
     player.set_volume(volume);
     player.append(decoder);
-    // 先暂停再挂到 mixer，避免 seek 完成前往旧起点漏出几毫秒声音。
+    // 先暂停，再在挂到 mixer 之前定位，避免往旧起点漏出几毫秒声音。
     player.pause();
-    mixer.add(source);
-    if position > std::time::Duration::ZERO && player.try_seek(position).is_err() {
-        return Err("音频源不支持后退/跳转".to_string());
+    if position > std::time::Duration::ZERO {
+        // 队列里的 current 还是 Empty，直接 seek 会返回 NotSupported；
+        // 先拉一帧把当前音源物化出来，这一帧会被下面的 seek 冲掉。
+        let _ = source.next();
+        // 直接 seek 音源：同步执行，不经过 Player::try_seek 的反馈通道，
+        // 也不等音频回调。输出设备已经死了也能立即返回。
+        if source.try_seek(position).is_err() {
+            return Err("音频源不支持后退/跳转".to_string());
+        }
     }
+    mixer.add(source);
     if !paused {
         player.play();
     }
@@ -646,22 +659,26 @@ impl DeviceWatcher {
         }
     }
 
-    /// 每个 tick 调用一次；返回 `true` 表示默认设备确实换了。
-    fn poll(&mut self, probe: &mut impl FnMut() -> Option<String>) -> bool {
+    /// 每个 tick 调用一次；返回候选设备表示默认设备换了，调用方开流成功后再 `reset`。
+    ///
+    /// 这里**不**直接改基线：开流可能失败（目标设备在枚举瞬间又消失），
+    /// 失败时基线必须留在旧设备，下一轮轮询才会再报一次。
+    fn poll(&mut self, probe: &mut impl FnMut() -> Option<String>) -> Option<String> {
         self.ticks = self.ticks.saturating_add(1);
         if self.ticks < DEVICE_POLL_TICKS {
-            return false;
+            return None;
         }
         self.ticks = 0;
-        let Some(current) = probe() else {
-            return false;
-        };
-        let changed = match &self.last {
-            Some(previous) => *previous != current,
-            None => false,
-        };
-        self.last = Some(current);
-        changed
+        let current = probe()?;
+        match self.last.clone() {
+            Some(previous) if previous == current => None,
+            Some(_) => Some(current),
+            // 还没有基线：只采纳，不算切换（启动时没有设备、重连后探测失败都走这里）。
+            None => {
+                self.last = Some(current);
+                None
+            }
+        }
     }
 
     /// 把基线对齐到当前默认设备。
@@ -670,6 +687,12 @@ impl DeviceWatcher {
     /// 「切换」并再重建一遍输出（白停一次声音）。
     fn reset(&mut self, current: String) {
         self.last = Some(current);
+        self.ticks = 0;
+    }
+
+    /// 丢掉基线：下一次探测只采纳当前设备，不算切换。
+    fn reset_unknown(&mut self) {
+        self.last = None;
         self.ticks = 0;
     }
 }
@@ -771,6 +794,26 @@ enum ReconnectStep {
     Unavailable,
     /// 输出开了但接不回去（文件读不出来等）：重试没用，按这条文案停机。
     Unrecoverable(String),
+}
+
+/// 设备失效那一拍的三路决策：能接回去就重连，歌刚好播完就按播完上报，否则报错停机。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DeviceLossOutcome {
+    Recover(ResumePoint),
+    Finish,
+    Fail,
+}
+
+fn device_loss_outcome(
+    resume: Option<ResumePoint>,
+    ended: bool,
+    budget_allows: bool,
+) -> DeviceLossOutcome {
+    match resume {
+        Some(resume) if budget_allows => DeviceLossOutcome::Recover(resume),
+        _ if ended => DeviceLossOutcome::Finish,
+        _ => DeviceLossOutcome::Fail,
+    }
 }
 
 /// 重连次数上限：覆盖蓝牙耳机重新握手通常要的那几秒。
@@ -983,9 +1026,9 @@ fn audio_thread(
                     // 自动重连要拿它们把歌接回原位置。
                     take_output_and_player(&mut player, &mut output);
                     // 没有在播时不碰预算：那种情况直接落回旧行为。
-                    let recoverable = resume.is_some() && budget.begin_recovery(now, continuing);
-                    match resume {
-                        Some(resume) if recoverable => {
+                    let budget_allows = resume.is_some() && budget.begin_recovery(now, continuing);
+                    match device_loss_outcome(resume, ended, budget_allows) {
+                        DeviceLossOutcome::Recover(resume) => {
                             recovery =
                                 Some(DeviceRecovery::start(resume, now, budget.next_delay()));
                             // 界面继续显示「在播」，但播放记录要把这段没声音的
@@ -994,7 +1037,7 @@ fn audio_thread(
                                 snap.recovering = true;
                             }
                         }
-                        _ if ended => {
+                        DeviceLossOutcome::Finish => {
                             // 曲目刚好在这一拍播完：按正常播完上报，别把一次设备失效
                             // 变成「报错停机」——否则 UI 不会自动切下一首。
                             // 判定走和普通播完同一条规则：跳转在途中先不报，等新位置接上。
@@ -1002,7 +1045,7 @@ fn audio_thread(
                                 finished_reported = true;
                             }
                         }
-                        _ => {
+                        DeviceLossOutcome::Fail => {
                             // 没有在播（已停止 / 本来就没装载），
                             // 或者这一轮故障的重连预算已经用完：
                             // 与旧行为一致，直接报错等用户重试。
@@ -1050,9 +1093,11 @@ fn audio_thread(
                     budget.resumed(std::time::Instant::now());
                     // 这次设备变化已经由重连处理过：把轮询基线对齐到这次重连的起点，
                     // 免得 2 秒后又把它算成一次「切换」再重建一遍。
-                    // 探不到就保留旧基线；拔设备那几秒经常短暂探不到。
-                    if let Some(current) = baseline {
-                        device_watcher.reset(current);
+                    // 探不到就把基线置空（待对齐）：下一次探测只采纳，不算切换；
+                    // 保留旧基线会把「用户插回旧设备、系统默认也切回去」当成没变化。
+                    match baseline {
+                        Some(current) => device_watcher.reset(current),
+                        None => device_watcher.reset_unknown(),
                     }
                 }
                 ReconnectStep::Unavailable => {
@@ -1125,16 +1170,20 @@ fn audio_thread(
             // 丢掉，finished 永远不触发，播放会卡在上一首的结尾。
             // 系统默认输出设备被切换（Windows 音响 → USB 耳机、macOS 换 AirPods…）：
             // 已打开的流仍绑在旧设备上，不重建就得重启应用才生效。
-            if output.is_some() && device_watcher.poll(&mut probe) {
-                follow_default_output(
-                    &mut output,
-                    &mut player,
-                    &mut current_path,
-                    &mut watchdog,
-                    &state,
-                    &stream_error,
-                    &mut open_output,
-                );
+            if output.is_some() {
+                if let Some(candidate) = device_watcher.poll(&mut probe) {
+                    if follow_default_output(
+                        &mut output,
+                        &mut player,
+                        &mut current_path,
+                        &mut watchdog,
+                        &state,
+                        &stream_error,
+                        &mut open_output,
+                    ) {
+                        device_watcher.reset(candidate);
+                    }
+                }
             }
             continue;
         };
@@ -1290,17 +1339,6 @@ fn audio_thread(
                 let paused = seek_keeps_paused(&recovery, &player);
                 recovery = None;
                 budget.reset();
-                let in_place = player
-                    .as_ref()
-                    .filter(|current| !current.empty())
-                    .is_some_and(|current| current.try_seek(target).is_ok() && !current.empty());
-                if in_place {
-                    mark_seek_succeeded(&state, seconds, !paused);
-                    finished_reported = false;
-                    watchdog = OutputWatchdog::new(std::time::Instant::now());
-                    continue;
-                }
-
                 if let Some(previous) = player.take() {
                     previous.stop();
                 }
@@ -1369,13 +1407,14 @@ fn follow_default_output(
     state: &Arc<Mutex<PlaybackSnapshot>>,
     stream_error: &OutputErrors,
     open_output: &mut impl FnMut(OutputErrors) -> OutputResult,
-) {
+) -> bool {
     // 先把续播信息取出来，再去动旧流。
     let resume = resume_point(player);
     let volume = state.lock().map(|snap| snap.volume).unwrap_or(1.0);
 
     let Ok(new_output) = open_output(stream_error.clone()) else {
-        return;
+        // 打开失败：基线不动，下一轮轮询会再报同一个候选，不会把这次切换吞掉。
+        return false;
     };
     if let Some(previous) = player.take() {
         previous.stop();
@@ -1384,13 +1423,13 @@ fn follow_default_output(
         // 没在播（已停止 / 已播完）：换好输出即可，下一次装载直接用新设备。
         *current_path = None;
         *output = Some(new_output);
-        return;
+        return true;
     };
     let Some(path) = current_path.take() else {
         // 有位置却没路可重开：别让界面以为还在播，报一句实话。
         *output = Some(new_output);
         set_error(state, "切换音频设备后没能继续播放。".to_string());
-        return;
+        return true;
     };
     let attached = attach_player(&new_output, player, &path, resume, volume, state, watchdog);
     *output = Some(new_output);
@@ -1399,9 +1438,10 @@ fn follow_default_output(
         // 别让下次拖进度条再失败一次。
         log_engine_failure("切换音频设备后重新打开失败", &err);
         set_error(state, "切换音频设备后没能继续播放。".to_string());
-        return;
+        return true;
     }
     *current_path = Some(path);
+    true
 }
 
 /// 秒 → `mm:ss`。
@@ -1537,7 +1577,7 @@ mod tests {
     fn advance(
         watcher: &mut DeviceWatcher,
         probe: &mut impl FnMut() -> Option<String>,
-    ) -> Vec<bool> {
+    ) -> Vec<Option<String>> {
         (0..DEVICE_POLL_TICKS)
             .map(|_| watcher.poll(probe))
             .collect()
@@ -1662,18 +1702,19 @@ mod tests {
         // 没换设备：一个周期内一次都不报。
         assert!(advance(&mut watcher, &mut probe)
             .iter()
-            .all(|changed| !changed));
+            .all(|tick| tick.is_none()));
 
-        // 切到 USB 耳机：只在真正探测的那一个 tick 报一次。
+        // 切到 USB 耳机：只在真正探测的那一个 tick 报一次候选。
         *device.borrow_mut() = Some("wasapi:usb-headset".to_string());
         let ticks = advance(&mut watcher, &mut probe);
-        assert_eq!(ticks.iter().filter(|changed| **changed).count(), 1);
-        assert!(ticks.last().copied().unwrap_or(false));
+        let changed: Vec<String> = ticks.iter().flatten().cloned().collect();
+        assert_eq!(changed, vec!["wasapi:usb-headset".to_string()]);
 
-        // 之后不再重复报（否则会持续重建输出）。
+        // 开流成功、基线提交之后不再重复报（否则会持续重建输出）。
+        watcher.reset(changed[0].clone());
         assert!(advance(&mut watcher, &mut probe)
             .iter()
-            .all(|changed| !changed));
+            .all(|tick| tick.is_none()));
     }
 
     #[test]
@@ -1686,26 +1727,26 @@ mod tests {
         *device.borrow_mut() = Some("coreaudio:builtin".to_string());
         assert!(advance(&mut watcher, &mut probe)
             .iter()
-            .all(|changed| !changed));
+            .all(|tick| tick.is_none()));
 
         // 探测失败（一瞬间拿不到默认设备）不能把正在播的歌打断。
         *device.borrow_mut() = None;
         assert!(advance(&mut watcher, &mut probe)
             .iter()
-            .all(|changed| !changed));
+            .all(|tick| tick.is_none()));
 
         // 设备回来且没变：不报切换。
         *device.borrow_mut() = Some("coreaudio:builtin".to_string());
         assert!(advance(&mut watcher, &mut probe)
             .iter()
-            .all(|changed| !changed));
+            .all(|tick| tick.is_none()));
 
         // 真正换成 AirPods 才报。
         *device.borrow_mut() = Some("coreaudio:airpods".to_string());
         assert_eq!(
             advance(&mut watcher, &mut probe)
                 .iter()
-                .filter(|changed| **changed)
+                .filter(|tick| tick.is_some())
                 .count(),
             1
         );
@@ -1722,17 +1763,64 @@ mod tests {
         watcher.reset("wasapi:usb-headset".to_string());
         assert!(advance(&mut watcher, &mut probe)
             .iter()
-            .all(|changed| !changed));
+            .all(|tick| tick.is_none()));
 
         // 之后再真的换设备，仍然恰好报一次。
         *device.borrow_mut() = Some("wasapi:bluetooth".to_string());
         assert_eq!(
             advance(&mut watcher, &mut probe)
                 .iter()
-                .filter(|changed| **changed)
+                .filter(|tick| tick.is_some())
                 .count(),
             1
         );
+    }
+
+    /// 开流失败时基线不能先提交，否则下一次轮询会把它当成「没变化」，再也不重试。
+    #[test]
+    fn device_watcher_retries_a_switch_until_the_caller_commits_it() {
+        let device = std::rc::Rc::new(std::cell::RefCell::new(Some("wasapi:speakers".to_string())));
+        let mut watcher = DeviceWatcher::new(Some("wasapi:speakers".to_string()));
+        let mut probe = || device.borrow().clone();
+
+        *device.borrow_mut() = Some("wasapi:usb-headset".to_string());
+        let first: Vec<String> = advance(&mut watcher, &mut probe)
+            .into_iter()
+            .flatten()
+            .collect();
+        assert_eq!(first, vec!["wasapi:usb-headset".to_string()]);
+
+        // 开流失败：调用方不 reset。下一轮还要报同一个候选，不能当成没变化。
+        let second: Vec<String> = advance(&mut watcher, &mut probe)
+            .into_iter()
+            .flatten()
+            .collect();
+        assert_eq!(
+            second,
+            vec!["wasapi:usb-headset".to_string()],
+            "失败后要能重试"
+        );
+
+        // 开流成功：提交基线，之后不再报。
+        watcher.reset("wasapi:usb-headset".to_string());
+        assert!(advance(&mut watcher, &mut probe)
+            .iter()
+            .all(|tick| tick.is_none()));
+    }
+
+    /// 重连后 probe 失败：基线置空（待对齐），下一次探测只采纳，不算切换。
+    #[test]
+    fn device_watcher_reset_unknown_adopts_the_next_device_without_a_switch() {
+        let mut watcher = DeviceWatcher::new(Some("wasapi:speakers".to_string()));
+        let mut probe = || Some("wasapi:usb-headset".to_string());
+
+        watcher.reset_unknown();
+        assert!(advance(&mut watcher, &mut probe)
+            .iter()
+            .all(|tick| tick.is_none()));
+        assert!(advance(&mut watcher, &mut probe)
+            .iter()
+            .all(|tick| tick.is_none()));
     }
 
     #[test]
@@ -1914,6 +2002,75 @@ mod tests {
             "seek 应该被明确拒绝并写一条新错误，而不是拿 A 的缓存路径重新开播"
         );
         assert!(!snap.playing, "不能播出上一首 A 的声音");
+    }
+
+    /// 重建播放器不能在等音频回调的地方卡住：输出已经死了（没有线程拉样本）时，
+    /// 旧写法里的 `Player::try_seek` 会永远停在 `feedback.recv()`。
+    #[test]
+    fn rebuild_does_not_wait_for_a_dead_output() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.wav");
+        std::fs::write(&path, test_wav(30)).unwrap();
+
+        let channels = rodio::ChannelCount::new(2).expect("2 channels");
+        let rate = rodio::SampleRate::new(8_000).expect("8kHz");
+        let (mixer, source) = rodio::mixer::mixer(channels, rate);
+        // 保留消费者但一次也不拉：模拟「音频回调已经停了」。
+        let _keep_alive = source;
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let result =
+                rebuild_player_at(&mixer, &path, std::time::Duration::from_secs(3), 0.0, false);
+            let _ = tx.send(result.is_ok());
+        });
+
+        let returned = rx.recv_timeout(std::time::Duration::from_secs(1));
+        assert!(
+            matches!(&returned, Ok(true)),
+            "重建不能在等音频回调时卡住：{returned:?}"
+        );
+    }
+
+    /// 重建后的第一拍不能把进度条写回 0。
+    #[test]
+    fn seek_rebuilds_at_the_requested_position_without_falling_back_to_zero() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.wav");
+        std::fs::write(&path, test_wav(30)).unwrap();
+
+        let engine = PlaybackEngine::with_output(0.0, |_| Ok(fake_output()), || None);
+        let sequence = engine.load(
+            TrackItem {
+                id: "a".into(),
+                duration_seconds: 30,
+                ..Default::default()
+            },
+            cached_track(&path),
+        );
+        let snap = wait_for(&engine, |snap| snap.load_seq == sequence && snap.playing);
+        assert!(snap.error.is_empty(), "装载不该失败：{}", snap.error);
+
+        engine.seek(3.0);
+        let snap = wait_for(&engine, |snap| {
+            !snap.seek_pending && (snap.position_seconds - 3.0).abs() < 0.3
+        });
+        assert!(
+            (snap.position_seconds - 3.0).abs() < 0.3,
+            "seek 没到 3 秒：{}",
+            snap.position_seconds
+        );
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(500);
+        while std::time::Instant::now() < deadline {
+            let snap = engine.snapshot();
+            assert!(
+                snap.position_seconds > 2.0,
+                "重建后进度闪回了 0：{}",
+                snap.position_seconds
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
     }
 
     #[test]
@@ -2168,6 +2325,30 @@ mod tests {
             .map(|attempt| reconnect_delay(attempt).as_millis())
             .collect();
         assert_eq!(millis, vec![150, 300, 600, 1200, 2400, 2400]);
+    }
+
+    #[test]
+    fn device_loss_outcome_prefers_recover_then_finish_then_fail() {
+        let resume = ResumePoint {
+            position: std::time::Duration::from_secs(5),
+            paused: false,
+        };
+        assert_eq!(
+            device_loss_outcome(Some(resume), false, true),
+            DeviceLossOutcome::Recover(resume)
+        );
+        assert_eq!(
+            device_loss_outcome(Some(resume), false, false),
+            DeviceLossOutcome::Fail
+        );
+        assert_eq!(
+            device_loss_outcome(None, true, false),
+            DeviceLossOutcome::Finish
+        );
+        assert_eq!(
+            device_loss_outcome(None, false, false),
+            DeviceLossOutcome::Fail
+        );
     }
 
     /// 重连预算：一开就死不能无限重连，稳定播放够久才清零。
