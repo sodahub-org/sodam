@@ -462,9 +462,9 @@ fn load_failed(
     }
 }
 
-/// 重建后允许 `get_pos()` 还是 0 的一小段时间（秒）：这段时间里保留重建时写好的位置，
-/// 免得进度条闪回 0；回调拉过样本后正常写回。
-const REBUILD_POSITION_GRACE_SECONDS: f64 = 0.05;
+/// 重建后 `get_pos()` 还可能读到 0 的位置阈值（秒）：快照位置大于它时，
+/// 这一拍先不把 0 写回去，免得进度条闪回 0；回调拉过样本后正常写回。
+const ZERO_POSITION_GRACE_SECONDS: f64 = 0.05;
 
 fn sync_progress(state: &Arc<Mutex<PlaybackSnapshot>>, player: &rodio::Player) {
     // 不拿快照锁调用 rodio，避免设备/解码器锁等待传染到 UI 的 snapshot()。
@@ -473,7 +473,7 @@ fn sync_progress(state: &Arc<Mutex<PlaybackSnapshot>>, player: &rodio::Player) {
     if let Ok(mut snap) = state.lock() {
         // 重建后的播放器要等音频回调拉过第一帧，get_pos() 才会从 0 跳到目标位置。
         // 只跳过位置，playing 仍要立刻跟随暂停/播放，否则重建后马上点暂停会多显示一拍「在播」。
-        if position != 0.0 || snap.position_seconds <= REBUILD_POSITION_GRACE_SECONDS {
+        if position != 0.0 || snap.position_seconds <= ZERO_POSITION_GRACE_SECONDS {
             snap.position_seconds = position;
         }
         snap.playing = playing;
@@ -801,8 +801,8 @@ enum ReconnectStep {
 
 /// 设备失效那一拍的三路决策：能接回去就重连，歌刚好播完就按播完上报，否则报错停机。
 ///
-/// `player_present` 不单独进参数：播放器不在时 `resume` 来自重连进度，
-/// 决策只看有没有可接的位置、是不是刚好播完、预算够不够。
+/// 决策只看有没有可接的位置、是不是刚好播完、预算够不够；
+/// 播放器是否存在已经体现在 `resume` 的来源上。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum DeviceLossOutcome {
     Recover(ResumePoint),
@@ -1032,7 +1032,8 @@ fn audio_thread(
                     // 自动重连要拿它们把歌接回原位置。
                     take_output_and_player(&mut player, &mut output);
                     // 没有在播时不碰预算：那种情况直接落回旧行为。
-                    let budget_allows = resume.is_some() && budget.begin_recovery(now, continuing);
+                    let budget_allows =
+                        resume.is_some_and(|_| budget.begin_recovery(now, continuing));
                     match device_loss_outcome(resume, ended, budget_allows) {
                         DeviceLossOutcome::Recover(resume) => {
                             recovery =
@@ -2075,6 +2076,14 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
         assert!(landed, "seek 没有落在 3 秒附近");
+
+        // 快照位置是 seek()/mark_seek_succeeded 写进去的；这里再证明播放头真的从 3 秒往前走。
+        let snap = wait_for(&engine, |snap| snap.position_seconds > 3.05);
+        assert!(
+            snap.position_seconds > 3.05,
+            "seek 后播放头没有继续走：{}",
+            snap.position_seconds
+        );
     }
 
     #[test]
