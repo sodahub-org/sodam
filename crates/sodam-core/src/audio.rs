@@ -3104,11 +3104,13 @@ mod tests {
 
         let slots: Arc<Mutex<Vec<OutputErrors>>> = Arc::new(Mutex::new(Vec::new()));
         let opens = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let probes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let device: Arc<Mutex<Option<String>>> =
             Arc::new(Mutex::new(Some("wasapi:speakers".to_string())));
         let recorded = slots.clone();
         let counted = opens.clone();
         let probed = device.clone();
+        let probed_count = probes.clone();
         let engine = PlaybackEngine::with_output(
             0.0,
             move |failures| {
@@ -3120,7 +3122,10 @@ mod tests {
                 }
                 Ok(fake_output())
             },
-            move || probed.lock().unwrap().clone(),
+            move || {
+                probed_count.fetch_add(1, Ordering::SeqCst);
+                probed.lock().unwrap().clone()
+            },
         );
 
         let sequence = engine.load(
@@ -3147,8 +3152,16 @@ mod tests {
         assert!(snap.error.is_empty(), "重试成功后不该报错：{}", snap.error);
         assert!(snap.playing, "重试成功后要接着播");
 
-        // 成功后基线提交，不能再白重建一次。
-        std::thread::sleep(std::time::Duration::from_millis(2500));
+        // 成功后基线提交：等下一轮探测真的发生，确认它不会再白重建一次。
+        let settled = probes.load(Ordering::SeqCst);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while std::time::Instant::now() < deadline && probes.load(Ordering::SeqCst) == settled {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert!(
+            probes.load(Ordering::SeqCst) > settled,
+            "切换成功后设备轮询没有继续"
+        );
         assert_eq!(opens.load(Ordering::SeqCst), 3, "切换成功后不该再重建");
     }
 
@@ -3161,11 +3174,13 @@ mod tests {
 
         let slots: Arc<Mutex<Vec<OutputErrors>>> = Arc::new(Mutex::new(Vec::new()));
         let opens = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let probes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let device: Arc<Mutex<Option<String>>> =
             Arc::new(Mutex::new(Some("wasapi:speakers".to_string())));
         let recorded = slots.clone();
         let counted = opens.clone();
         let probed = device.clone();
+        let probed_count = probes.clone();
         let engine = PlaybackEngine::with_output(
             0.0,
             move |failures| {
@@ -3173,7 +3188,10 @@ mod tests {
                 recorded.lock().unwrap().push(failures);
                 Ok(fake_output())
             },
-            move || probed.lock().unwrap().clone(),
+            move || {
+                probed_count.fetch_add(1, Ordering::SeqCst);
+                probed.lock().unwrap().clone()
+            },
         );
 
         let sequence = engine.load(
@@ -3204,8 +3222,17 @@ mod tests {
         assert!(engine.snapshot().playing, "重连后要接着播");
 
         // 设备回来了：基线置空时只采纳，不该再重建一次。
+        // 等下一轮探测真的发生，别靠固定睡眠猜轮询时机（macOS 上会抖）。
+        let adopted_at = probes.load(Ordering::SeqCst);
         *device.lock().unwrap() = Some("wasapi:usb-headset".to_string());
-        std::thread::sleep(std::time::Duration::from_millis(2500));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while std::time::Instant::now() < deadline && probes.load(Ordering::SeqCst) == adopted_at {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert!(
+            probes.load(Ordering::SeqCst) > adopted_at,
+            "待对齐的设备轮询没有发生"
+        );
         assert_eq!(opens.load(Ordering::SeqCst), 2, "待对齐不该触发重建");
 
         // 之后再真的换设备，仍然能跟随。
