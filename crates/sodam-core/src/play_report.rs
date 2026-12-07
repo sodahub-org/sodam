@@ -74,10 +74,15 @@ pub struct PlayReporter {
     last_observe: Instant,
     /// 上一拍是否在播（识别「播放 → 暂停」）。
     was_playing: bool,
+    /// 上一拍是否真的在出声（在播且不在重连窗口）：切歌结算只看这个。
+    was_audible: bool,
     /// 换身份后的观察闸门：到点前喂来的曲目都可能是排队旧装载写回的残留。
     gate: Option<IdentityGate>,
     /// 是否真的发网络请求（单测里关掉，避免真发埋点）。
     emit: bool,
+    /// 单测用：每次上报结束记一笔（是不是暂停, 时长），用来断言上报口径。
+    #[cfg(test)]
+    ended: Vec<(bool, i64)>,
 }
 
 impl PlayReporter {
@@ -90,6 +95,9 @@ impl PlayReporter {
             records: Vec::new(),
             last_observe: Instant::now(),
             was_playing: false,
+            was_audible: false,
+            #[cfg(test)]
+            ended: Vec::new(),
             gate: None,
             emit: true,
         }
@@ -127,6 +135,7 @@ impl PlayReporter {
         self.current = None;
         self.records.clear();
         self.was_playing = false;
+        self.was_audible = false;
         self.last_observe = Instant::now();
         self.gate = Some(IdentityGate {
             until_forget_seq: forget_seq_target,
@@ -175,13 +184,16 @@ impl PlayReporter {
         }
 
         // 1) 曲目变化：结束上一首，开始新的一首。
+        // 「这一拍在不在出声」比「在不在播」严格：重连窗口里界面显示在播但没有声音。
+        let audible = snapshot.playing && !snapshot.recovering;
         let snapshot_id = snapshot.track_id.trim();
         let current_id = self.current.as_ref().map(|c| c.track_id.as_str());
         let track_changed = current_id != Some(snapshot_id);
         if track_changed {
             if let Some(mut previous) = self.current.take() {
-                // 本拍的时长属于上一首（它一直在播），不能算到新曲目头上。
-                if self.was_playing {
+                // 本拍的时长属于上一首，不能算到新曲目头上；
+                // 上一拍还在重连窗口（没出声）就不加这一截。
+                if self.was_audible {
                     previous.played_ms = previous.played_ms.saturating_add(delta_ms);
                 }
                 let reason = if previous.finished {
@@ -218,7 +230,8 @@ impl PlayReporter {
                 current.duration_seconds = snapshot.duration_seconds;
             }
             // 切曲那一拍上面已经把时长记给上一首了，这里不再重复计。
-            if snapshot.playing && !track_changed {
+            // 设备失效后的自动重连窗口界面仍显示在播，但没声音，不能算收听时长。
+            if audible && !track_changed {
                 current.played_ms = current.played_ms.saturating_add(delta_ms);
             }
             if snapshot.playing
@@ -242,13 +255,17 @@ impl PlayReporter {
 
         // 3) 「播放 → 暂停」：上报一次时长（官方 `audio_over` / `pause`）。
         if self.was_playing && !snapshot.playing {
-            if let Some(current) = self.current.as_ref() {
-                if !current.finished && current.played_ms > 0 {
-                    self.report_end(current.clone(), PlayEndReason::Pause);
-                }
+            let ended = self
+                .current
+                .as_ref()
+                .filter(|current| !current.finished && current.played_ms > 0)
+                .cloned();
+            if let Some(current) = ended {
+                self.report_end(current, PlayEndReason::Pause);
             }
         }
         self.was_playing = snapshot.playing;
+        self.was_audible = audible;
     }
 
     /// 内存里当前曲目的已播放毫秒（测试 / 诊断用）。
@@ -308,7 +325,10 @@ impl PlayReporter {
         }
     }
 
-    fn report_end(&self, current: CurrentPlay, reason: PlayEndReason) {
+    fn report_end(&mut self, current: CurrentPlay, reason: PlayEndReason) {
+        #[cfg(test)]
+        self.ended
+            .push((matches!(reason, PlayEndReason::Pause), current.played_ms));
         let finished = current.finished;
         let media = MediaRef::track(current.track_id);
         self.spawn_duration(
@@ -518,6 +538,86 @@ mod tests {
     }
 
     #[test]
+    fn recovery_time_is_not_counted_as_listening() {
+        let mut reporter = PlayReporter::silent(Settings::default());
+        let t0 = Instant::now();
+        reporter.observe_at(&snapshot("a", 0.0, true), t0);
+        reporter.observe_at(&snapshot("a", 1.0, true), t0 + Duration::from_millis(1000));
+        assert_eq!(reporter.played_ms(), 1000);
+
+        // 设备失效后自动重连 3 秒：界面仍显示在播，但没声音，不能算收听时长。
+        let mut recovering = snapshot("a", 1.0, true);
+        recovering.recovering = true;
+        reporter.observe_at(&recovering, t0 + Duration::from_millis(4000));
+        assert_eq!(reporter.played_ms(), 1000, "重连窗口不能计进收听时长");
+
+        // 接上后继续计。
+        reporter.observe_at(&snapshot("a", 2.0, true), t0 + Duration::from_millis(5000));
+        assert_eq!(reporter.played_ms(), 2000);
+    }
+
+    /// 重连窗口里点暂停：只上报真正听到的那一段。
+    #[test]
+    fn pause_during_recovery_reports_only_the_listened_time() {
+        let mut reporter = PlayReporter::silent(Settings::default());
+        let t0 = Instant::now();
+        reporter.observe_at(&snapshot("a", 0.0, true), t0);
+        reporter.observe_at(&snapshot("a", 1.0, true), t0 + Duration::from_millis(1000));
+
+        let mut recovering = snapshot("a", 1.0, true);
+        recovering.recovering = true;
+        reporter.observe_at(&recovering, t0 + Duration::from_millis(4000));
+        assert!(
+            reporter.ended.is_empty(),
+            "重连窗口本身不该被当成一次暂停上报"
+        );
+
+        let mut paused = snapshot("a", 1.0, false);
+        paused.recovering = true;
+        reporter.observe_at(&paused, t0 + Duration::from_millis(4500));
+        assert_eq!(
+            reporter.ended,
+            vec![(true, 1000)],
+            "暂停上报只算真正听到的 1 秒，没声音的 3 秒不算"
+        );
+    }
+
+    /// 本来没在播就进了重连窗口：不计时，也不该冒出一条暂停上报。
+    #[test]
+    fn entering_recovery_without_playback_counts_nothing() {
+        let mut reporter = PlayReporter::silent(Settings::default());
+        let t0 = Instant::now();
+        reporter.observe_at(&snapshot("a", 0.0, false), t0);
+
+        let mut recovering = snapshot("a", 0.0, true);
+        recovering.recovering = true;
+        reporter.observe_at(&recovering, t0 + Duration::from_millis(3000));
+        assert_eq!(reporter.played_ms(), 0, "没出声的重连窗口不计收听时长");
+        assert!(reporter.ended.is_empty(), "没播过就没有暂停可上报");
+    }
+
+    /// 从重连窗口里切歌：重连那几秒不能算给上一首。
+    #[test]
+    fn track_change_out_of_recovery_does_not_add_the_window() {
+        let mut reporter = PlayReporter::silent(Settings::default());
+        let t0 = Instant::now();
+        reporter.observe_at(&snapshot("a", 0.0, true), t0);
+        reporter.observe_at(&snapshot("a", 1.0, true), t0 + Duration::from_millis(1000));
+
+        let mut recovering = snapshot("a", 1.0, true);
+        recovering.recovering = true;
+        reporter.observe_at(&recovering, t0 + Duration::from_millis(4000));
+
+        reporter.observe_at(&snapshot("b", 0.0, true), t0 + Duration::from_millis(4500));
+        let previous = reporter.records.last().expect("上一首应该被记住");
+        assert_eq!(
+            previous.played_ms, 1000,
+            "上一首只算真正听到的 1 秒，重连那 3 秒不算"
+        );
+        assert_eq!(reporter.played_ms(), 0, "新曲从头计");
+    }
+
+    #[test]
     fn paused_time_is_not_counted() {
         let mut reporter = PlayReporter::silent(Settings::default());
         let t0 = Instant::now();
@@ -618,6 +718,7 @@ mod tests {
         assert!(reporter.records.is_empty(), "历史记录要清掉");
         assert!(reporter.played_media().is_empty(), "上报用的播放列表也要空");
         assert!(!reporter.was_playing, "旧账号的播放状态不能留下");
+        assert!(!reporter.was_audible, "旧账号的出声状态不能留下");
         assert_eq!(reporter.played_ms(), 0);
         assert!(!reporter.progress_reported());
         assert_eq!(reporter.settings.cookie, "sessionid_ss=b", "要换上新设置");
