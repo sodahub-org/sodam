@@ -1543,17 +1543,10 @@ mod tests {
             .collect()
     }
 
-    #[test]
-    fn pending_seek_suppresses_completion_until_it_finishes() {
-        // 音频线程还没取到 Seek 时，旧的空 Player 不能再次上报完成；
-        // 否则 UI 会消费新事件并自动下一首，正是 issue #50 的复现路径。
-        assert!(!should_report_completion(true, false, true));
-        assert!(should_report_completion(true, false, false));
-        assert!(!should_report_completion(true, true, false));
-        assert!(!should_report_completion(false, false, false));
-    }
-
-    /// 播完上报的收口：三种组合都要咬住，尤其是「跳转在途中」不能被判成播完。
+    /// 播完上报的收口：四种组合都要咬住，尤其是「跳转在途中」不能被判成播完。
+    ///
+    /// 音频线程还没取到 Seek 时，旧的空 Player 不能再次上报完成；
+    /// 否则 UI 会消费新事件并自动下一首，正是 issue #50 的复现路径。
     #[test]
     fn completion_report_is_held_while_a_seek_is_pending() {
         // 跳转在途中：压住，快照不动。
@@ -1573,8 +1566,11 @@ mod tests {
         assert!(!report_completion_if_needed(&state, true, true));
         assert_eq!(state.lock().unwrap().finished_seq, 0);
 
-        // 正常播完：报一次。
-        let state = Arc::new(Mutex::new(PlaybackSnapshot::default()));
+        // 正常播完：报一次，顺手把 playing 清掉。
+        let state = Arc::new(Mutex::new(PlaybackSnapshot {
+            playing: true,
+            ..Default::default()
+        }));
         assert!(report_completion_if_needed(&state, true, false));
         {
             let snap = state.lock().unwrap();

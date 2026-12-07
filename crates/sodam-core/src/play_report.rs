@@ -718,6 +718,7 @@ mod tests {
         assert!(reporter.records.is_empty(), "历史记录要清掉");
         assert!(reporter.played_media().is_empty(), "上报用的播放列表也要空");
         assert!(!reporter.was_playing, "旧账号的播放状态不能留下");
+        assert!(!reporter.was_audible, "旧账号的出声状态不能留下");
         assert_eq!(reporter.played_ms(), 0);
         assert!(!reporter.progress_reported());
         assert_eq!(reporter.settings.cookie, "sessionid_ss=b", "要换上新设置");
