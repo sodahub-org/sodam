@@ -218,7 +218,8 @@ impl PlayReporter {
                 current.duration_seconds = snapshot.duration_seconds;
             }
             // 切曲那一拍上面已经把时长记给上一首了，这里不再重复计。
-            if snapshot.playing && !track_changed {
+            // 设备失效后的自动重连窗口界面仍显示在播，但没声音，不能算收听时长。
+            if snapshot.playing && !snapshot.recovering && !track_changed {
                 current.played_ms = current.played_ms.saturating_add(delta_ms);
             }
             if snapshot.playing
@@ -514,6 +515,25 @@ mod tests {
         reporter.observe_at(&snapshot("a", 0.0, true), t0);
         reporter.observe_at(&snapshot("a", 1.0, true), t0 + Duration::from_millis(1000));
         reporter.observe_at(&snapshot("a", 2.0, true), t0 + Duration::from_millis(2000));
+        assert_eq!(reporter.played_ms(), 2000);
+    }
+
+    #[test]
+    fn recovery_time_is_not_counted_as_listening() {
+        let mut reporter = PlayReporter::silent(Settings::default());
+        let t0 = Instant::now();
+        reporter.observe_at(&snapshot("a", 0.0, true), t0);
+        reporter.observe_at(&snapshot("a", 1.0, true), t0 + Duration::from_millis(1000));
+        assert_eq!(reporter.played_ms(), 1000);
+
+        // 设备失效后自动重连 3 秒：界面仍显示在播，但没声音，不能算收听时长。
+        let mut recovering = snapshot("a", 1.0, true);
+        recovering.recovering = true;
+        reporter.observe_at(&recovering, t0 + Duration::from_millis(4000));
+        assert_eq!(reporter.played_ms(), 1000, "重连窗口不能计进收听时长");
+
+        // 接上后继续计。
+        reporter.observe_at(&snapshot("a", 2.0, true), t0 + Duration::from_millis(5000));
         assert_eq!(reporter.played_ms(), 2000);
     }
 

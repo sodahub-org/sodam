@@ -44,6 +44,9 @@ pub struct PlaybackSnapshot {
     pub track_id: String,
     pub title: String,
     pub playing: bool,
+    /// 设备失效后正在自动重连：界面仍显示「在播」，但这段时间没有声音。
+    /// 播放记录据此把重连窗口排除在收听时长之外。
+    pub recovering: bool,
     pub position_seconds: f64,
     pub duration_seconds: f64,
     pub volume: f32,
@@ -378,6 +381,7 @@ fn record_error(snap: &mut PlaybackSnapshot, message: String) {
     snap.error_seq = snap.error_seq.wrapping_add(1);
     snap.playing = false;
     snap.finished = false;
+    snap.recovering = false;
 }
 
 fn clear_error(snap: &mut PlaybackSnapshot) {
@@ -425,6 +429,7 @@ fn stop_playback_state(snap: &mut PlaybackSnapshot) {
     snap.playing = false;
     snap.finished = false;
     snap.seek_pending = false;
+    snap.recovering = false;
     snap.position_seconds = 0.0;
 }
 
@@ -474,6 +479,7 @@ fn mark_seek_succeeded(state: &Arc<Mutex<PlaybackSnapshot>>, seconds: f64, playi
     if let Ok(mut snap) = state.lock() {
         snap.seek_pending = false;
         snap.finished = false;
+        snap.recovering = false;
         clear_error(&mut snap);
         snap.position_seconds = seconds;
         snap.playing = playing;
@@ -817,6 +823,7 @@ fn attach_player(
     if let Ok(mut snap) = state.lock() {
         snap.position_seconds = resume.position.as_secs_f64();
         snap.playing = !resume.paused;
+        snap.recovering = false;
         clear_error(&mut snap);
     }
     Ok(())
@@ -954,6 +961,11 @@ fn audio_thread(
                         Some(resume) if recoverable => {
                             recovery =
                                 Some(DeviceRecovery::start(resume, now, budget.next_delay()));
+                            // 界面继续显示「在播」，但播放记录要把这段没声音的
+                            // 窗口排除在收听时长之外。
+                            if let Ok(mut snap) = state.lock() {
+                                snap.recovering = true;
+                            }
                         }
                         _ => {
                             // 没有在播（已停止 / 已播完 / 本来就没装载），
@@ -1166,6 +1178,7 @@ fn audio_thread(
                     snap.quality = quality.clone();
                     snap.quality_rank = quality_rank;
                     snap.preview = preview;
+                    snap.recovering = false;
                     clear_error(&mut snap);
                     snap.finished = false;
                     snap.seek_pending = false;
