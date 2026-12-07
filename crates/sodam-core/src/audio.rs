@@ -2039,6 +2039,54 @@ mod tests {
         );
     }
 
+    /// 音频线程在死输出上 seek：必须在固定时间内回到「seek 完成」，不能永久卡住。
+    #[test]
+    fn seek_on_a_dead_output_returns_to_the_ui() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.wav");
+        std::fs::write(&path, test_wav(30)).unwrap();
+
+        let keep: Arc<Mutex<Vec<rodio::mixer::MixerSource>>> = Arc::new(Mutex::new(Vec::new()));
+        let keep_in_open = keep.clone();
+        let engine = PlaybackEngine::with_output(
+            0.0,
+            move |_| {
+                let channels = rodio::ChannelCount::new(2).expect("2 channels");
+                let rate = rodio::SampleRate::new(8_000).expect("8kHz");
+                let (mixer, source) = rodio::mixer::mixer(channels, rate);
+                // 保留消费者但不拉：这个输出永远不会回调。
+                keep_in_open.lock().unwrap().push(source);
+                Ok(AudioOutput::detached(mixer))
+            },
+            || None,
+        );
+
+        let sequence = engine.load(
+            TrackItem {
+                id: "a".into(),
+                duration_seconds: 30,
+                ..Default::default()
+            },
+            cached_track(&path),
+        );
+        let snap = wait_for(&engine, |snap| snap.load_seq == sequence);
+        assert!(snap.error.is_empty(), "装载不该失败：{}", snap.error);
+
+        engine.seek(3.0);
+        let snap = wait_for(&engine, |snap| !snap.seek_pending);
+        assert!(!snap.seek_pending, "seek 在期限内没有返回");
+        assert!(
+            snap.error.is_empty(),
+            "死输出上 seek 不该报错：{}",
+            snap.error
+        );
+        assert!(
+            (snap.position_seconds - 3.0).abs() < 0.5,
+            "seek 位置不对：{}",
+            snap.position_seconds
+        );
+    }
+
     /// 重建后的第一拍不能把进度条写回 0。
     #[test]
     fn seek_rebuilds_at_the_requested_position_without_falling_back_to_zero() {
