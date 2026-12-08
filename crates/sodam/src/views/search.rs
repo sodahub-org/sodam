@@ -299,6 +299,9 @@ fn search_history_panel(root: &Root, cx: &mut Context<Root>) -> AnyElement {
         .bg(theme::surface_elevated())
         .border_1()
         .border_color(theme::border())
+        .on_mouse_down(MouseButton::Left, |_event, window, _cx| {
+            window.prevent_default();
+        })
         .child(
             div()
                 .flex()
