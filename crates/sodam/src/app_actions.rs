@@ -9659,6 +9659,71 @@ mod queue_switch_callback_tests {
         });
     }
 
+    /// 已在专辑页时，再点当前专辑曲目的歌名或播放条标题，不该清空列表重载。
+    #[gpui::test]
+    async fn reopening_the_current_album_is_a_noop(cx: &mut TestAppContext) {
+        use sodam_core::models::{AlbumDetail, AlbumItem};
+
+        let root = open_root(cx);
+        cx.update_entity(&root, |root, cx| {
+            let album = AlbumItem {
+                id: "album-1".to_string(),
+                title: "专辑一".to_string(),
+                ..Default::default()
+            };
+            let song = TrackItem {
+                album_id: album.id.clone(),
+                ..track("song-1")
+            };
+            root.nav = Nav::Album;
+            root.open_album = Some(AlbumDetail {
+                album,
+                tracks: vec![song.clone()],
+            });
+            root.loading_album = false;
+            let before = root.open_album.clone();
+
+            root.open_track_album(song, cx);
+
+            assert_eq!(root.open_album, before, "当前专辑不该被清空重载");
+            assert!(!root.loading_album, "不该进入重载态");
+            assert_eq!(root.nav, Nav::Album);
+        });
+    }
+
+    /// 已在音乐人页时，再点当前音乐人曲目的歌手名或播放条歌手名，不该重载详情。
+    #[gpui::test]
+    async fn reopening_the_current_artist_is_a_noop(cx: &mut TestAppContext) {
+        use sodam_core::models::{ArtistDetail, ArtistItem};
+
+        let root = open_root(cx);
+        cx.update_entity(&root, |root, cx| {
+            let artist = ArtistItem {
+                id: "artist-1".to_string(),
+                name: "歌手一".to_string(),
+                ..Default::default()
+            };
+            let song = TrackItem {
+                artist_id: artist.id.clone(),
+                ..track("song-1")
+            };
+            root.nav = Nav::Artist;
+            root.open_artist = Some(ArtistDetail {
+                artist,
+                tracks: vec![song.clone()],
+                ..Default::default()
+            });
+            root.loading_artist = false;
+            let before = root.open_artist.clone();
+
+            root.open_track_artist(song, cx);
+
+            assert_eq!(root.open_artist, before, "当前音乐人详情不该被清空重载");
+            assert!(!root.loading_artist, "不该进入重载态");
+            assert_eq!(root.nav, Nav::Artist);
+        });
+    }
+
     /// fixture 防线自检：断言的是 `Root::new` **构造时的真实状态**。
     ///
     /// 沙箱 config.json 在构造之前写好，所以这里的字段就是构造的输入。

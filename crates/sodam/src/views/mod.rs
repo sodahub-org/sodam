@@ -320,57 +320,75 @@ fn track_row(
                 // 读起来像是挂在歌手列上；前置也不影响未标记行的排版。
                 .when(unplayable, |this| this.child(unplayable_mark()))
                 .child(
+                    // 外层占住标题列宽度，保证 VIP 徽章仍在列尾；内层只包住文字，
+                    // 标题右侧的空白落给整行（点空白即播放，点歌名才进专辑）。
                     div()
-                        .id(("track-title-link", index))
                         .w(px(text_width))
                         .flex_none()
+                        .flex()
+                        .flex_row()
+                        .items_center()
                         .min_w(px(0.0))
-                        .truncate()
-                        .cursor_pointer()
-                        .text_size(theme::Text::Body.size())
-                        .text_color(theme::text())
-                        .hover(|style| style.text_color(theme::accent()))
-                        .on_mouse_down(MouseButton::Left, |_event, _window, cx| {
-                            cx.stop_propagation();
-                        })
-                        .on_click({
-                            let track = track.clone();
-                            move |_event: &ClickEvent, _window, cx: &mut gpui::App| {
-                                let track = track.clone();
-                                title_entity.update(cx, |root, cx| {
-                                    root.open_track_album(track, cx);
-                                });
-                            }
-                        })
-                        .child(track.title.clone()),
+                        .child(
+                            div()
+                                .id(("track-title-link", index))
+                                .min_w(px(0.0))
+                                .max_w(px(text_width))
+                                .truncate()
+                                .cursor_pointer()
+                                .text_size(theme::Text::Body.size())
+                                .text_color(theme::text())
+                                .hover(|style| style.text_color(theme::accent()))
+                                .on_mouse_down(MouseButton::Left, |_event, _window, cx| {
+                                    cx.stop_propagation();
+                                })
+                                .on_click({
+                                    let track = track.clone();
+                                    move |_event: &ClickEvent, _window, cx: &mut gpui::App| {
+                                        let track = track.clone();
+                                        title_entity.update(cx, |root, cx| {
+                                            root.open_track_album(track, cx);
+                                        });
+                                    }
+                                })
+                                .child(track.title.clone()),
+                        ),
                 )
                 .when(track.vip, |this| this.child(vip_badge()))
         })
         .when(cols.artist, |this| {
             this.child(
                 div()
-                    .id(("track-artist-link", index))
                     .w(px(COL_ARTIST))
                     .flex_none()
+                    .flex()
+                    .flex_row()
+                    .items_center()
                     .min_w(px(0.0))
-                    .truncate()
-                    .cursor_pointer()
-                    .text_size(theme::Text::Small.size())
-                    .text_color(theme::text_muted())
-                    .hover(|style| style.text_color(theme::accent()))
-                    .on_mouse_down(MouseButton::Left, |_event, _window, cx| {
-                        cx.stop_propagation();
-                    })
-                    .on_click({
-                        let track = track.clone();
-                        move |_event: &ClickEvent, _window, cx: &mut gpui::App| {
-                            let track = track.clone();
-                            artist_entity.update(cx, |root, cx| {
-                                root.open_track_artist(track, cx);
-                            });
-                        }
-                    })
-                    .child(track.artist.clone()),
+                    .child(
+                        div()
+                            .id(("track-artist-link", index))
+                            .min_w(px(0.0))
+                            .max_w(px(COL_ARTIST))
+                            .truncate()
+                            .cursor_pointer()
+                            .text_size(theme::Text::Small.size())
+                            .text_color(theme::text_muted())
+                            .hover(|style| style.text_color(theme::accent()))
+                            .on_mouse_down(MouseButton::Left, |_event, _window, cx| {
+                                cx.stop_propagation();
+                            })
+                            .on_click({
+                                let track = track.clone();
+                                move |_event: &ClickEvent, _window, cx: &mut gpui::App| {
+                                    let track = track.clone();
+                                    artist_entity.update(cx, |root, cx| {
+                                        root.open_track_artist(track, cx);
+                                    });
+                                }
+                            })
+                            .child(track.artist.clone()),
+                    ),
             )
         })
         .when(cols.album, |this| {

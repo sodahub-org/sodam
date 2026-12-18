@@ -298,6 +298,14 @@ impl Root {
         if track.album_id.is_empty() {
             return;
         }
+        if self.nav == Nav::Album
+            && self
+                .open_album
+                .as_ref()
+                .is_some_and(|detail| detail.album.id == track.album_id)
+        {
+            return;
+        }
         self.open_album_page(
             AlbumItem {
                 id: track.album_id,
@@ -316,6 +324,14 @@ impl Root {
         cx: &mut Context<Self>,
     ) {
         if track.artist_id.is_empty() {
+            return;
+        }
+        if self.nav == Nav::Artist
+            && self
+                .open_artist
+                .as_ref()
+                .is_some_and(|detail| detail.artist.id == track.artist_id)
+        {
             return;
         }
         self.open_artist_page(
