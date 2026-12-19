@@ -71,6 +71,7 @@ pending_track（正在装载的新歌）
 改动会热重载，重载时同样补环境变量（#185）。例外：用户在界面上显式登出后，本次运行里
 热重载不再用 `SODA_COOKIE` 补回 Cookie（#192）。这个记号不落盘，重启后仍按环境变量启动；
 它只在扫码登录成功、或外部把非空 Cookie 写进配置文件并被热重载应用时解除。
+`SODAM_AUDIO_BACKEND` 是另一个例外：它由音频线程直接读取，不走 `Settings::merged_with_env`，也不参与热重载。
 
 ## 线程与异步
 
@@ -89,7 +90,9 @@ libresoda 的 HTTP 和下载是阻塞的；GPUI 渲染不能阻塞。规则如�
 TrackItem + cache path
   → CachedTrack（本地路径、音质、缓存租约）
   → PlaybackEngine::load(track, cached) → 装载序号
-  → rodio Decoder + Sink
+  → rodio Decoder + Player/Mixer
+  → Linux: PipeWire F32LE stream（默认）或 cpal 默认输出（fallback）
+  → macOS/Windows: cpal 默认输出
   → snapshot: track_id / title / playing / position / duration / quality / error
 ```
 
@@ -118,8 +121,16 @@ TrackItem + cache path
 
 系统默认输出设备被切换时（音响 → USB 耳机），播放线程每 2 秒探测一次默认设备 ID，
 变化后换新输出并从原位置续播 —— Windows(WASAPI) / macOS(CoreAudio) 的流在创建时就
-绑死设备，不重建就得重启应用才生效。Linux 的 cpal ALSA 后端恒为单一的 `default` 设备，
-现有流由 PipeWire/WirePlumber 自动迁到新的默认节点，因此探测不会触发（行为与修复前一致）。
+绑死设备，不重建就得重启应用才生效。Linux 优先打开原生 PipeWire 流（`f32le` / 48 kHz /
+双声道），由 PipeWire 自己接到默认 sink；解码、seek、音量与暂停仍由 rodio `Mixer` /
+`Player` 负责。PipeWire 不可用（没有 socket、连接失败、协商格式失败）时自动回退到
+cpal ALSA `default`，因此没有 PipeWire 的机器仍可播放。PipeWire **初始化失败**后，
+本次进程内后续开流直接走 ALSA，避免反复等待不可用的 PipeWire；运行期 `Error` /
+`Unconnected` 只触发现有重连流程，重连时仍会尝试原生后端，若再次初始化失败则回退 ALSA。
+`SODAM_AUDIO_BACKEND=pipewire` 可显式重试原生后端，`SODAM_AUDIO_BACKEND=alsa` 强制 ALSA。
+旧 ALSA 路径通常表现为单一 `default` 设备，PipeWire/WirePlumber 也会迁移现有流，
+所以常见情况下设备轮询不会触发；但代码仍每 2 秒探测 cpal 默认设备 ID，若该 ID 变化
+仍会按既有逻辑重建输出。
 
 歌词 ticker 在没有窗口时睡 1s；判断 `cx.windows()` 仍需借一次 app 上下文，所以地板是每秒一次，
 这次借用也计入 loop probe 的 app 次数。有窗口但不在歌词页时仍走 120ms 空闲档；只有确实要

@@ -23,7 +23,7 @@ jobs:
       matrix:
         include:
           - arch: x86_64
-            runner: ubuntu-latest
+            runner: ubuntu-24.04
           - arch: aarch64
             runner: ubuntu-24.04-arm
     steps:
@@ -33,10 +33,10 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            build-essential pkg-config git \
+            build-essential pkg-config git clang \
             libasound2-dev libdbus-1-dev libfontconfig1-dev \
             libfreetype-dev libxkbcommon-dev libxkbcommon-x11-dev \
-            libxcb1-dev
+            libxcb1-dev libpipewire-0.3-dev
 
       - uses: dtolnay/rust-toolchain@stable
         with:

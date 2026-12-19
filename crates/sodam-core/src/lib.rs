@@ -18,6 +18,8 @@ pub mod log_outlet;
 pub mod login;
 pub mod mem;
 pub mod models;
+#[cfg(all(target_os = "linux", feature = "pipewire"))]
+pub(crate) mod pipewire_output;
 pub mod play_failure;
 pub mod play_report;
 pub mod playback_trace;

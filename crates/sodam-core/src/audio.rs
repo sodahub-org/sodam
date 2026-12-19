@@ -1,6 +1,6 @@
 //! 播放引擎：用 rodio 播放 libresoda 解密后的本地文件。
 //!
-//! 设计：`OutputStream` 在 rodio 0.20 里是 `!Send`，所以**音频对象全部留在专属线程**，
+//! 设计：`OutputStream` 在 rodio 中不是 `Send`，所以**音频对象全部留在专属线程**，
 //! UI 侧只通过命令通道操作、通过 `Arc<Mutex<PlaybackSnapshot>>` 读状态。
 //!
 //! 没有可用音频设备时**不 panic**：把错误写进快照，界面照常能跑（用户可能没接耳机）。
@@ -8,7 +8,8 @@
 //! **跟随系统默认输出设备**：Windows(WASAPI)、macOS(CoreAudio) 下流在创建时就跟设备
 //! 绑死，切换默认设备（音响 → USB 耳机）对已开的流无效，必须重建；否则要重启应用才生效。
 //! 播放线程每 2 秒探测一次默认设备 ID，变化时换新输出并从原位置续播。
-//! Linux 的 cpal ALSA 后端恒返回 `default` 单一设备，且 PipeWire/WirePlumber 会把现有流
+//! Linux 优先使用原生 PipeWire 输出；不可用时回退到 cpal ALSA `default`。
+//! ALSA 后端恒返回 `default` 单一设备，且 PipeWire/WirePlumber 会把现有流
 //! 自动迁到新的默认节点，因此探测天然不触发 —— 行为与修复前一致。
 //!
 //! **设备失效自动重连**：拔耳机、切虚拟声卡（FxSound 这类）时，WASAPI 会让已经打开的流
@@ -26,6 +27,9 @@ use crate::models::TrackItem;
 use crate::session::CachedTrack;
 use rodio::Source as _;
 use std::sync::atomic::{AtomicU64, Ordering};
+
+#[cfg(all(target_os = "linux", feature = "pipewire"))]
+use crate::pipewire_output;
 
 // 错误文案约定：描述「用户现在能做什么」，不复述驱动/解码器原文；
 // 技术原文一律进日志。文案不许承诺引擎没在做的事——「正在重新获取」就不实：
@@ -113,7 +117,7 @@ impl PlaybackSnapshot {
 
 /// 流错误分两类：设备没了可以换当前默认设备重连；其余按原行为停机报错。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum StreamFailure {
+pub(crate) enum StreamFailure {
     /// 设备被拔出 / 换掉了（`DeviceNotAvailable` / `StreamInvalidated`）：
     /// 当前输出已经不可用，但换当前默认设备还能接着播。
     DeviceLost,
@@ -121,15 +125,22 @@ enum StreamFailure {
     Fatal,
 }
 
-type OutputErrors = Arc<Mutex<Option<StreamFailure>>>;
+pub(crate) type OutputErrors = Arc<Mutex<Option<StreamFailure>>>;
 
 /// 音频输出句柄：系统流由 `_sink` 保活，只留 `Mixer` 会让声音立刻停掉。
 ///
 /// 包一层是为了测试：没有声卡的 CI 也能塞一个「只有 mixer、没有系统流」的输出，
 /// 把装载成功这条路径跑到。
-struct AudioOutput {
+#[allow(dead_code)]
+enum OutputSink {
+    Rodio(rodio::MixerDeviceSink),
+    #[cfg(all(target_os = "linux", feature = "pipewire"))]
+    PipeWire(crate::pipewire_output::PipeWireSink),
+}
+
+pub(crate) struct AudioOutput {
     mixer: rodio::mixer::Mixer,
-    _sink: Option<rodio::MixerDeviceSink>,
+    _sink: Option<OutputSink>,
     /// 开流前选中的默认设备 id，用来对齐轮询基线；`open_sink_or_fallback()` 可能
     /// 落到别的设备，所以别当它是实际出声的设备。
     selected_device_id: Option<String>,
@@ -139,7 +150,20 @@ impl AudioOutput {
     fn from_sink(sink: rodio::MixerDeviceSink, selected_device_id: Option<String>) -> Self {
         Self {
             mixer: sink.mixer().clone(),
-            _sink: Some(sink),
+            _sink: Some(OutputSink::Rodio(sink)),
+            selected_device_id,
+        }
+    }
+
+    #[cfg(all(target_os = "linux", feature = "pipewire"))]
+    pub(crate) fn from_pipe_wire(
+        sink: crate::pipewire_output::PipeWireSink,
+        mixer: rodio::mixer::Mixer,
+        selected_device_id: Option<String>,
+    ) -> Self {
+        Self {
+            mixer,
+            _sink: Some(OutputSink::PipeWire(sink)),
             selected_device_id,
         }
     }
@@ -620,8 +644,48 @@ fn default_output_device() -> Option<rodio::cpal::Device> {
     rodio::cpal::default_host().default_output_device()
 }
 
+#[cfg(all(target_os = "linux", feature = "pipewire"))]
+fn prefer_pipe_wire(backend: Option<&str>) -> bool {
+    backend != Some("alsa")
+}
+
+#[cfg(all(target_os = "linux", feature = "pipewire"))]
+fn force_pipe_wire(backend: Option<&str>) -> bool {
+    backend == Some("pipewire")
+}
+
 fn open_output(errors: OutputErrors) -> OutputResult {
     use rodio::cpal::traits::DeviceTrait;
+
+    #[cfg(all(target_os = "linux", feature = "pipewire"))]
+    {
+        let backend = std::env::var("SODAM_AUDIO_BACKEND").ok();
+        let retry_pipe_wire = force_pipe_wire(backend.as_deref());
+        if prefer_pipe_wire(backend.as_deref())
+            && (retry_pipe_wire || !pipewire_output::unavailable())
+        {
+            match pipewire_output::open_output(errors.clone()) {
+                Ok(output) => {
+                    log_event(
+                        LogLevel::Info,
+                        LogTopic::Audio,
+                        "pipewire_output_opened",
+                        &[],
+                    );
+                    return Ok(output);
+                }
+                Err(err) => {
+                    let detail = err.to_string();
+                    log_event(
+                        LogLevel::Warn,
+                        LogTopic::Audio,
+                        "pipewire_output_failed",
+                        &[("detail", detail.as_str())],
+                    );
+                }
+            }
+        }
+    }
 
     let device = default_output_device().ok_or(rodio::DeviceSinkError::NoDevice)?;
     let selected_device_id = device.id().ok().map(|id| id.to_string());
@@ -656,7 +720,7 @@ impl OutputWatchdog {
 }
 
 /// 探测系统默认输出设备的稳定 ID（`None` = 现在拿不到默认设备）。
-fn probe_default_output_id() -> Option<String> {
+pub(crate) fn probe_default_output_id() -> Option<String> {
     use rodio::cpal::traits::DeviceTrait;
 
     default_output_device()?.id().ok().map(|id| id.to_string())
@@ -1560,6 +1624,72 @@ pub fn clear_cache() -> crate::cache::ClearReport {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(all(target_os = "linux", feature = "pipewire"))]
+    #[test]
+    #[ignore = "requires a running PipeWire session"]
+    fn pipewire_output_opens_with_live_session() {
+        let errors = Arc::new(Mutex::new(None));
+        let output =
+            pipewire_output::open_output(errors).expect("PipeWire session should accept a stream");
+        assert!(matches!(output._sink, Some(OutputSink::PipeWire(_))));
+    }
+
+    #[cfg(all(target_os = "linux", feature = "pipewire"))]
+    #[test]
+    #[ignore = "requires a running PipeWire session"]
+    fn pipewire_plays_generated_wav() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.wav");
+        std::fs::write(&path, test_wav(5)).unwrap();
+
+        let native_errors = Arc::new(Mutex::new(None));
+        let used_native = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let used_in_open = used_native.clone();
+        let engine = PlaybackEngine::with_output(
+            1.0,
+            move |errors| {
+                let _ = errors;
+                let output = pipewire_output::open_output(native_errors.clone())
+                    .map_err(|_| rodio::DeviceSinkError::NoDevice)?;
+                used_in_open.store(true, std::sync::atomic::Ordering::SeqCst);
+                Ok(output)
+            },
+            || None,
+        );
+        let seq = engine.load(
+            TrackItem {
+                id: "pw-live".into(),
+                duration_seconds: 5,
+                ..Default::default()
+            },
+            cached_track(&path),
+        );
+        let snap = wait_for(&engine, |snap| snap.load_seq == seq);
+        assert!(
+            snap.error.is_empty(),
+            "原生 PipeWire 装载失败：{}",
+            snap.error
+        );
+        assert!(snap.playing);
+        let progressed = wait_for(&engine, |snap| snap.position_seconds > 0.0);
+        assert!(
+            used_native.load(std::sync::atomic::Ordering::SeqCst),
+            "测试不能通过 ALSA fallback 假通过"
+        );
+        assert!(progressed.position_seconds > 0.0);
+    }
+
+    #[cfg(all(target_os = "linux", feature = "pipewire"))]
+    #[test]
+    fn pipewire_is_preferred_unless_alsa_is_forced() {
+        assert!(prefer_pipe_wire(None));
+        assert!(prefer_pipe_wire(Some("pipewire")));
+        assert!(!prefer_pipe_wire(Some("alsa")));
+        assert!(!force_pipe_wire(None));
+        assert!(force_pipe_wire(Some("pipewire")));
+        assert!(!force_pipe_wire(Some("alsa")));
+    }
 
     /// 「清空缓存」连贡献者图一起删、删除数算一份；图不在时不再计数，
     /// 也不影响 incomplete 口径（#342）。
