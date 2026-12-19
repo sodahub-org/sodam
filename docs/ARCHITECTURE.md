@@ -308,8 +308,8 @@ TrackItem + cache path
 
 - 详情页使用 `nav_history` 做返回。
 - 歌手页 / 专辑页由 `app_search.rs` 拉取并缓存在 `open_artist` / `open_album`。
-- 曲目里的歌名和歌手可以打开专辑 / 音乐人页；点击事件会 stop propagation，
-  避免触发行点击播放。
+- 曲目里的封面和歌手可以打开专辑 / 音乐人页；点击事件会 stop propagation，
+  避免触发行点击播放。歌名和其他非交互区域落回整行，播放歌曲。
 
 ## 队列与历史
 

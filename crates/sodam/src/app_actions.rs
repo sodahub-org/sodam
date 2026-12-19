@@ -9659,7 +9659,7 @@ mod queue_switch_callback_tests {
         });
     }
 
-    /// 已在专辑页时，再点当前专辑曲目的歌名或播放条标题，不该清空列表重载。
+    /// 已在专辑页时，再点当前专辑曲目的封面或播放条标题，不该清空列表重载。
     #[gpui::test]
     async fn reopening_the_current_album_is_a_noop(cx: &mut TestAppContext) {
         use sodam_core::models::{AlbumDetail, AlbumItem};
