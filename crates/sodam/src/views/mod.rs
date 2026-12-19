@@ -212,7 +212,7 @@ fn track_row(
     let like_entity = entity.clone();
     let menu_entity = entity.clone();
     let menu_track = track.clone();
-    let title_entity = entity.clone();
+    let cover_entity = entity.clone();
     let artist_entity = entity.clone();
     div()
         .id(("track", index))
@@ -294,14 +294,31 @@ fn track_row(
                 )
         })
         .child({
-            // 封面：只在「这一行真的被渲染出来」时才把 URL 丢进请求队列，
+            // 封面：点击打开专辑页，并阻止冒泡避免同时触发行播放。
+            // 只在「这一行真的被渲染出来」时才把 URL 丢进请求队列，
             // 没滚到的行不会发任何请求（虚拟列表天然只渲染可见行）。
             let url = &track.cover;
             let lookup = covers.lookup(url);
             if lookup.should_request {
                 cover_mailbox.request(url);
             }
-            cover(lookup.path, theme::size::ROW_ART, theme::radius::ART)
+            div()
+                .id(("track-cover-link", index))
+                .flex_none()
+                .cursor_pointer()
+                .on_mouse_down(MouseButton::Left, |_event, _window, cx| {
+                    cx.stop_propagation();
+                })
+                .on_click({
+                    let track = track.clone();
+                    move |_event: &ClickEvent, _window, cx: &mut gpui::App| {
+                        let track = track.clone();
+                        cover_entity.update(cx, |root, cx| {
+                            root.open_track_album(track, cx);
+                        });
+                    }
+                })
+                .child(cover(lookup.path, theme::size::ROW_ART, theme::radius::ART))
         })
         .child({
             // 标题列宽度由 columns_for 显式算出（与表头同宽）；
@@ -320,28 +337,15 @@ fn track_row(
                 // 读起来像是挂在歌手列上；前置也不影响未标记行的排版。
                 .when(unplayable, |this| this.child(unplayable_mark()))
                 .child(
+                    // 标题只负责排版与截断，不单独绑定跳转：点歌名和其它
+                    // 非交互区域都落回整行，正常播放歌曲。
                     div()
-                        .id(("track-title-link", index))
                         .w(px(text_width))
                         .flex_none()
                         .min_w(px(0.0))
                         .truncate()
-                        .cursor_pointer()
                         .text_size(theme::Text::Body.size())
                         .text_color(theme::text())
-                        .hover(|style| style.text_color(theme::accent()))
-                        .on_mouse_down(MouseButton::Left, |_event, _window, cx| {
-                            cx.stop_propagation();
-                        })
-                        .on_click({
-                            let track = track.clone();
-                            move |_event: &ClickEvent, _window, cx: &mut gpui::App| {
-                                let track = track.clone();
-                                title_entity.update(cx, |root, cx| {
-                                    root.open_track_album(track, cx);
-                                });
-                            }
-                        })
                         .child(track.title.clone()),
                 )
                 .when(track.vip, |this| this.child(vip_badge()))
@@ -349,28 +353,36 @@ fn track_row(
         .when(cols.artist, |this| {
             this.child(
                 div()
-                    .id(("track-artist-link", index))
                     .w(px(COL_ARTIST))
                     .flex_none()
+                    .flex()
+                    .flex_row()
+                    .items_center()
                     .min_w(px(0.0))
-                    .truncate()
-                    .cursor_pointer()
-                    .text_size(theme::Text::Small.size())
-                    .text_color(theme::text_muted())
-                    .hover(|style| style.text_color(theme::accent()))
-                    .on_mouse_down(MouseButton::Left, |_event, _window, cx| {
-                        cx.stop_propagation();
-                    })
-                    .on_click({
-                        let track = track.clone();
-                        move |_event: &ClickEvent, _window, cx: &mut gpui::App| {
-                            let track = track.clone();
-                            artist_entity.update(cx, |root, cx| {
-                                root.open_track_artist(track, cx);
-                            });
-                        }
-                    })
-                    .child(track.artist.clone()),
+                    .child(
+                        div()
+                            .id(("track-artist-link", index))
+                            .min_w(px(0.0))
+                            .max_w(px(COL_ARTIST))
+                            .truncate()
+                            .cursor_pointer()
+                            .text_size(theme::Text::Small.size())
+                            .text_color(theme::text_muted())
+                            .hover(|style| style.text_color(theme::accent()))
+                            .on_mouse_down(MouseButton::Left, |_event, _window, cx| {
+                                cx.stop_propagation();
+                            })
+                            .on_click({
+                                let track = track.clone();
+                                move |_event: &ClickEvent, _window, cx: &mut gpui::App| {
+                                    let track = track.clone();
+                                    artist_entity.update(cx, |root, cx| {
+                                        root.open_track_artist(track, cx);
+                                    });
+                                }
+                            })
+                            .child(track.artist.clone()),
+                    ),
             )
         })
         .when(cols.album, |this| {
