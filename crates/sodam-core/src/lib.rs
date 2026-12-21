@@ -3,6 +3,7 @@
 //! 这里**不依赖 GPUI**，方便单独测试与复用（未来做 CLI/TUI 或守护进程都能直接用）。
 
 pub mod audio;
+pub mod audio_config;
 pub mod cache;
 pub mod cache_check;
 pub mod color;

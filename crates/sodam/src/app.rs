@@ -930,6 +930,13 @@ impl Root {
             mut write_back,
         } = sodam_core::config::load_for_startup(&config_path);
         let mut settings = settings.merged_with_env();
+        // 音频输出配置归一后同时反映到界面与领域层；启动与热重载共用同一套规则。
+        let (backend, rate) = sodam_core::audio_config::configure(
+            &settings.audio_backend,
+            settings.audio_sample_rate,
+        );
+        settings.audio_backend = backend;
+        settings.audio_sample_rate = rate;
         // 设置页的「详细日志」要覆盖启动就生效：日志出口在 `main` 里已建好，
         // 这里补上开关状态（环境变量那一路已在出口初始化时读过，两者取并集）。
         log_outlet::set_global_detailed(settings.detailed_logs);

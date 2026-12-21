@@ -186,6 +186,14 @@ pub struct Settings {
     /// 音质偏好来源：记录是用户选择（`user`）、程序推导（`derived`）还是旧配置未知（`unknown`）。
     #[serde(default)]
     pub quality_source: crate::quality::QualitySource,
+    /// Linux 音频输出方式：`auto`（默认，优先 PipeWire 失败回退 ALSA）/ `pipewire` / `alsa`。
+    /// 非 Linux 平台保留字段但不生效。
+    #[serde(default)]
+    pub audio_backend: String,
+    /// 输出采样率：`44100` / `48000` / `96000` / `192000`。
+    /// 默认 48000；开流时应用，改动会重建输出并从原位置续播。
+    #[serde(default = "crate::audio_config::default_sample_rate")]
+    pub audio_sample_rate: u32,
     /// 当前音量与静音前音量（0..=1）。旧配置缺字段时沿用 100%。
     pub volume: f32,
     pub volume_before_mute: f32,
@@ -628,6 +636,12 @@ fn sanitize_config_value(value: &mut serde_json::Value) -> Vec<String> {
     // 放过去会让整份配置解析失败（#185）。
     let is_f32 = |value: &serde_json::Value| serde_json::from_value::<f32>(value.clone()).is_ok();
     let is_u64 = |value: &serde_json::Value| serde_json::from_value::<u64>(value.clone()).is_ok();
+    let is_u32 = |value: &serde_json::Value| serde_json::from_value::<u32>(value.clone()).is_ok();
+    let is_known_backend = |value: &serde_json::Value| {
+        value
+            .as_str()
+            .is_some_and(crate::audio_config::is_known_backend)
+    };
     let is_usize =
         |value: &serde_json::Value| serde_json::from_value::<usize>(value.clone()).is_ok();
     // 字符串数组：元素类型也要对得上。
@@ -673,6 +687,8 @@ fn sanitize_config_value(value: &mut serde_json::Value) -> Vec<String> {
         drop_unless(key, &is_f32);
     }
     drop_unless("audio_cache_limit_mb", &is_u64);
+    drop_unless("audio_backend", &is_known_backend);
+    drop_unless("audio_sample_rate", &is_u32);
     drop_unless("active_signer", &is_usize);
     drop_unless("signers", &is_signer_list);
     // 布尔字段（PR #348 四审）：`signer_env_selected` 从 config.json 读，
@@ -989,6 +1005,8 @@ impl Default for Settings {
             //（见 crate::quality）。不再按会员等级推导一个具体档位写回。
             quality: crate::quality::AUTO.to_string(),
             quality_source: crate::quality::QualitySource::Unknown,
+            audio_backend: crate::audio_config::DEFAULT_BACKEND.to_string(),
+            audio_sample_rate: crate::audio_config::DEFAULT_SAMPLE_RATE,
             volume: 1.0,
             volume_before_mute: 1.0,
             play_mode: crate::queue::PlayMode::default(),
@@ -2255,6 +2273,9 @@ impl Settings {
             login_install_id,
             quality,
             quality_source,
+            // 音频输出配置：不在 SessionInputs 里；改动重建输出并从原位置续播，不重建会话。
+            audio_backend: _,
+            audio_sample_rate: _,
             // —— 即时生效：会话不持，改了当场就能用 ——
             volume: _,
             volume_before_mute: _,
@@ -4536,6 +4557,9 @@ mod tests {
             login_install_id,
             quality,
             quality_source,
+            // 音频输出配置重建输出并从原位置续播，不重建会话。
+            audio_backend: _,
+            audio_sample_rate: _,
             volume,
             volume_before_mute,
             play_mode,

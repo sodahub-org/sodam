@@ -6243,6 +6243,13 @@ impl Root {
         // 签名服务在热重载里被换（PR #348 三轮审查，diff 外 Major）：在途装载
         // 失败回来时按「请求发起时的签名身份」比对（四审 L4460），换过就只能
         // 当过期结论丢掉——这里不需要额外的纪元计数。
+        // 音频输出与启动共用归一规则：env 覆盖、非法值回退，界面显示即为实际生效值。
+        let (audio_backend, audio_rate) = sodam_core::audio_config::configure(
+            &incoming.audio_backend,
+            incoming.audio_sample_rate,
+        );
+        incoming.audio_backend = audio_backend;
+        incoming.audio_sample_rate = audio_rate;
         self.settings = incoming.clone();
 
         // 主题：与 `set_ui_theme*` 同一套应用逻辑（认不得的值回到跟随系统），不落盘。
