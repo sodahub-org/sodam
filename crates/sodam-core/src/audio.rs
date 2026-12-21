@@ -218,6 +218,8 @@ enum Command {
         forget: bool,
     },
     SetVolume(f32),
+    /// 设置页改变输出方式/采样率后，重建输出并从原位置续播。
+    ReconfigureAudio,
     /// 跳转到指定秒数
     Seek {
         seconds: f64,
@@ -398,6 +400,11 @@ impl PlaybackEngine {
         }
     }
 
+    /// 输出方式/采样率变化后重建音频输出；音频线程会复用当前续播点。
+    pub fn reconfigure_audio(&self) {
+        self.send(Command::ReconfigureAudio);
+    }
+
     /// 跳转到指定秒数（越界会被引擎裁剪到 [0, 时长]）。
     pub fn seek(&self, seconds: f64) {
         if !seconds.is_finite() {
@@ -437,6 +444,15 @@ fn clear_error(snap: &mut PlaybackSnapshot) {
 fn set_error(state: &Arc<Mutex<PlaybackSnapshot>>, message: String) {
     if let Ok(mut snap) = state.lock() {
         record_error(&mut snap, message);
+    }
+}
+
+/// 非致命提示：只写错误行，不改播放/完成状态。
+/// 用于“设置已保存，但切换失败、旧输出仍在播”的路径。
+fn set_error_keep_playing(state: &Arc<Mutex<PlaybackSnapshot>>, message: String) {
+    if let Ok(mut snap) = state.lock() {
+        snap.error = message;
+        snap.error_seq = snap.error_seq.wrapping_add(1);
     }
 }
 
@@ -546,6 +562,20 @@ fn report_completion_if_needed(
 
 fn should_report_completion(empty: bool, finished_reported: bool, seek_pending: bool) -> bool {
     empty && !finished_reported && !seek_pending
+}
+
+/// 重配输出前先结清已经播完的曲目：否则 `follow_default_output` 会拿走空播放器，
+/// 下一 tick 没有 `current` 可查，自动下一首的 `finished` 事件就丢了。
+fn report_completion_before_reconfigure(
+    player: &Option<rodio::Player>,
+    state: &Arc<Mutex<PlaybackSnapshot>>,
+    finished_reported: bool,
+) -> bool {
+    if player.as_ref().is_some_and(|current| current.empty()) {
+        report_completion_if_needed(state, true, finished_reported) || finished_reported
+    } else {
+        finished_reported
+    }
 }
 
 fn mark_seek_succeeded(state: &Arc<Mutex<PlaybackSnapshot>>, seconds: f64, playing: bool) {
@@ -1096,7 +1126,7 @@ fn audio_thread(
     mut open_output: impl FnMut(OutputErrors) -> OutputResult,
     mut probe: impl FnMut() -> Option<String>,
 ) {
-    let stream_error = Arc::new(Mutex::new(None));
+    let mut stream_error = Arc::new(Mutex::new(None));
     // 失效的输出会在下一次装载时重新打开，不把启动时/休眠后的失败永久锁死。
     let mut output = match open_output(stream_error.clone()) {
         Ok(device) => Some(device),
@@ -1307,7 +1337,7 @@ fn audio_thread(
                         &mut current_path,
                         &mut watchdog,
                         &state,
-                        &stream_error,
+                        &mut stream_error,
                         &mut open_output,
                     ) {
                         device_watcher.reset(candidate);
@@ -1517,11 +1547,55 @@ fn audio_thread(
                     snap.volume = volume;
                 }
             }
+            Command::ReconfigureAudio => {
+                finished_reported =
+                    report_completion_before_reconfigure(&player, &state, finished_reported);
+                if output.is_none() {
+                    match open_output(stream_error.clone()) {
+                        Ok(device) => {
+                            output = Some(device);
+                            if let Some(current) = probe() {
+                                device_watcher.reset(current);
+                            }
+                        }
+                        Err(err) => {
+                            log_engine_failure("重配音频输出失败", &err);
+                            set_error_keep_playing(
+                                &state,
+                                "音频输出重配失败，已保留当前输出。".to_string(),
+                            );
+                        }
+                    }
+                } else if follow_default_output(
+                    &mut output,
+                    &mut player,
+                    &mut current_path,
+                    &mut watchdog,
+                    &state,
+                    &mut stream_error,
+                    &mut open_output,
+                ) {
+                    if let Some(current) = probe() {
+                        device_watcher.reset(current);
+                    }
+                } else {
+                    set_error_keep_playing(
+                        &state,
+                        "音频输出重配失败，已保留当前输出。".to_string(),
+                    );
+                }
+            }
         }
         if let Some(current) = &player {
-            sync_progress(&state, current);
+            sync_progress(&state, current, latency_hint(&output));
         }
     }
+}
+
+fn latency_hint(output: &Option<AudioOutput>) -> std::time::Duration {
+    output
+        .as_ref()
+        .map_or(std::time::Duration::ZERO, AudioOutput::latency)
 }
 
 /// 默认设备变化后把输出重建到新设备，并从原位置继续播放。

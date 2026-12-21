@@ -6264,6 +6264,12 @@ impl Root {
         if old.detailed_logs != incoming.detailed_logs {
             log_outlet::set_global_detailed(incoming.detailed_logs);
         }
+        // 音频输出配置：外部改配置也真正切流，不只在内存里换个数字。
+        if old.audio_backend != incoming.audio_backend
+            || old.audio_sample_rate != incoming.audio_sample_rate
+        {
+            self.engine.reconfigure_audio();
+        }
         // 音量与静音前音量：直接喂引擎（set_volume 内部已钳制）。
         if old.volume != incoming.volume || old.volume_before_mute != incoming.volume_before_mute {
             self.engine.set_volume(incoming.volume);
