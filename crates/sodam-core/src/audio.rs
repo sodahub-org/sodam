@@ -1729,6 +1729,229 @@ pub fn clear_cache() -> crate::cache::ClearReport {
 mod tests {
     use super::*;
 
+    #[test]
+    #[ignore = "requires a system audio device"]
+    fn system_output_opens_with_configured_rate() {
+        let _lock = crate::env_test_lock();
+        let _backend = crate::EnvGuard::set("SODAM_AUDIO_BACKEND", std::ffi::OsStr::new("alsa"));
+        let _rate = crate::EnvGuard::set("SODAM_AUDIO_RATE", std::ffi::OsStr::new("96000"));
+        let output = open_output(Arc::new(Mutex::new(None))).expect("system output should open");
+        match output._sink {
+            Some(OutputSink::Rodio(sink)) => {
+                // 真机用例必须验证配置真正生效；设备不支持时应能看出回退。
+                assert_eq!(sink.config().sample_rate().get(), 96_000);
+            }
+            #[cfg(all(target_os = "linux", feature = "pipewire"))]
+            Some(OutputSink::PipeWire(_)) => panic!("forced ALSA should not select PipeWire"),
+            None => panic!("system output should keep a sink alive"),
+        }
+    }
+
+    #[cfg(all(target_os = "linux", feature = "pipewire"))]
+    #[test]
+    #[ignore = "requires a running PipeWire session"]
+    fn pipewire_output_opens_with_live_session() {
+        let errors = Arc::new(Mutex::new(None));
+        let output =
+            pipewire_output::open_output(errors).expect("PipeWire session should accept a stream");
+        assert!(matches!(output._sink, Some(OutputSink::PipeWire(_))));
+    }
+
+    #[cfg(all(target_os = "linux", feature = "pipewire"))]
+    #[test]
+    #[ignore = "requires a running PipeWire session"]
+    fn pipewire_plays_generated_wav() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.wav");
+        std::fs::write(&path, test_wav(5)).unwrap();
+
+        let native_errors = Arc::new(Mutex::new(None));
+        let used_native = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let used_in_open = used_native.clone();
+        let engine = PlaybackEngine::with_output(
+            1.0,
+            move |errors| {
+                let _ = errors;
+                let output = pipewire_output::open_output(native_errors.clone())
+                    .map_err(|_| rodio::DeviceSinkError::NoDevice)?;
+                used_in_open.store(true, std::sync::atomic::Ordering::SeqCst);
+                Ok(output)
+            },
+            || None,
+        );
+        let seq = engine.load(
+            TrackItem {
+                id: "pw-live".into(),
+                duration_seconds: 5,
+                ..Default::default()
+            },
+            cached_track(&path),
+        );
+        let snap = wait_for(&engine, |snap| snap.load_seq == seq);
+        assert!(
+            snap.error.is_empty(),
+            "原生 PipeWire 装载失败：{}",
+            snap.error
+        );
+        assert!(snap.playing);
+        let progressed = wait_for(&engine, |snap| snap.position_seconds > 0.0);
+        assert!(
+            used_native.load(std::sync::atomic::Ordering::SeqCst),
+            "测试不能通过 ALSA fallback 假通过"
+        );
+        assert!(progressed.position_seconds > 0.0);
+    }
+
+    #[test]
+    fn output_switch_discards_errors_from_the_retired_stream() {
+        let mut stream_error: OutputErrors = Arc::new(Mutex::new(None));
+        let retired_errors = stream_error.clone();
+        let mut open = move |_errors: OutputErrors| {
+            // 旧流在等待新流就绪期间报告失效。
+            *retired_errors.lock().unwrap() = Some(StreamFailure::DeviceLost);
+            Ok(fake_output_with_id(Some("new")))
+        };
+        let mut output = Some(fake_output_with_id(Some("old")));
+        let mut player = None;
+        let mut current_path = None;
+        let mut watchdog = OutputWatchdog::new(std::time::Instant::now());
+        let state = Arc::new(Mutex::new(PlaybackSnapshot::default()));
+
+        assert!(follow_default_output(
+            &mut output,
+            &mut player,
+            &mut current_path,
+            &mut watchdog,
+            &state,
+            &mut stream_error,
+            &mut open,
+        ));
+        assert!(stream_error.lock().unwrap().is_none());
+        assert_eq!(
+            output
+                .as_ref()
+                .and_then(|output| output.selected_device_id()),
+            Some("new")
+        );
+    }
+
+    #[test]
+    fn reconfigure_reports_completion_for_empty_player() {
+        let (player, _source) = rodio::Player::new();
+        assert!(player.empty());
+        let state = Arc::new(Mutex::new(PlaybackSnapshot::default()));
+
+        assert!(report_completion_before_reconfigure(
+            &Some(player),
+            &state,
+            false
+        ));
+        let snap = state.lock().unwrap();
+        assert!(snap.finished);
+        assert_eq!(snap.finished_seq, 1);
+    }
+
+    #[test]
+    fn reconfigure_failure_preserves_playback_state() {
+        let state = Arc::new(Mutex::new(PlaybackSnapshot {
+            playing: true,
+            finished: false,
+            recovering: true,
+            ..Default::default()
+        }));
+
+        set_error_keep_playing(&state, "音频输出重配失败，已保留当前输出。".to_string());
+        let snap = state.lock().unwrap();
+        assert!(snap.playing);
+        assert!(!snap.finished);
+        assert!(snap.recovering);
+        assert!(!snap.error.is_empty());
+        assert_eq!(snap.error_seq, 1);
+    }
+
+    #[test]
+    fn reconfigure_audio_reopens_output_and_keeps_playing() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.wav");
+        std::fs::write(&path, test_wav(5)).unwrap();
+        let opens = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let worker_opens = opens.clone();
+        let engine = PlaybackEngine::with_output(
+            1.0,
+            move |_| {
+                worker_opens.fetch_add(1, Ordering::SeqCst);
+                Ok(fake_output())
+            },
+            || None,
+        );
+        let seq = engine.load(
+            TrackItem {
+                id: "reconfigure".into(),
+                duration_seconds: 5,
+                ..Default::default()
+            },
+            cached_track(&path),
+        );
+        let snap = wait_for(&engine, |snap| snap.load_seq == seq);
+        assert!(snap.playing, "装载后应继续播放");
+
+        engine.reconfigure_audio();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while opens.load(Ordering::SeqCst) < 2 && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert_eq!(opens.load(Ordering::SeqCst), 2, "设置变化必须重开输出");
+        let snap = wait_for(&engine, |snap| snap.position_seconds > 0.0);
+        assert!(snap.playing && snap.error.is_empty());
+    }
+
+    #[test]
+    fn output_switch_captures_resume_after_candidate_opens() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.wav");
+        std::fs::write(&path, test_wav(30)).unwrap();
+
+        let channels = rodio::ChannelCount::new(2).expect("2 channels");
+        let rate = rodio::SampleRate::new(8_000).expect("8kHz");
+        let (mixer, source) = rodio::mixer::mixer(channels, rate);
+        let _source = source;
+        let mut output = Some(AudioOutput::detached_with_id(mixer, Some("old".into())));
+        let mut player = Some(
+            rebuild_player_at(
+                output.as_ref().unwrap().mixer(),
+                &path,
+                std::time::Duration::ZERO,
+                1.0,
+                false,
+            )
+            .unwrap(),
+        );
+        let state = Arc::new(Mutex::new(PlaybackSnapshot::default()));
+        let state_for_open = state.clone();
+        let mut open = move |_errors: OutputErrors| {
+            // 候选输出初始化期间旧流继续播放；快照位置随之前进。
+            state_for_open.lock().unwrap().position_seconds = 2.0;
+            Ok(fake_output_with_id(Some("new")))
+        };
+        let mut current_path = Some(path);
+        let mut watchdog = OutputWatchdog::new(std::time::Instant::now());
+        let mut stream_error: OutputErrors = Arc::new(Mutex::new(None));
+
+        assert!(follow_default_output(
+            &mut output,
+            &mut player,
+            &mut current_path,
+            &mut watchdog,
+            &state,
+            &mut stream_error,
+            &mut open,
+        ));
+        assert!(
+            (state.lock().unwrap().position_seconds - 2.0).abs() < 0.01,
+            "resume 应在候选输出打开后取，而不是打开前"
+        );
+    }
+
     /// 「清空缓存」连贡献者图一起删、删除数算一份；图不在时不再计数，
     /// 也不影响 incomplete 口径（#342）。
     #[test]
