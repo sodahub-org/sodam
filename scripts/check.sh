@@ -41,15 +41,15 @@ run() {
 }
 
 echo "== cargo check（jobs=${JOBS}, mem<=${MEM_MAX}）=="
-run cargo check --offline --workspace
+run cargo check --offline --locked --workspace
 
 echo "== cargo fmt --check =="
 run cargo fmt --all -- --check
 
 echo "== cargo clippy（-D warnings）=="
-run cargo clippy --offline --workspace --all-targets -- -D warnings
+run cargo clippy --offline --locked --workspace --all-targets -- -D warnings
 
 echo "== cargo test =="
-run cargo test --offline --workspace
+run cargo test --offline --locked --workspace
 
 echo "全部通过 ✅"

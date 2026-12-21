@@ -17,7 +17,8 @@ path = "src/main.rs"
 workspace = true
 
 [dependencies]
-sodam-core = { path = "../sodam-core" }
+# 应用需要 Linux 原生 PipeWire 输出；库 crate 保持零系统依赖默认。
+sodam-core = { path = "../sodam-core", features = ["pipewire"] }
 anyhow.workspace = true
 sys-locale.workspace = true
 gpui.workspace = true
