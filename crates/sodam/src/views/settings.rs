@@ -1950,6 +1950,15 @@ mod tests {
     use super::*;
     use sodam_core::cache::CacheUsage;
 
+    #[test]
+    fn audio_rate_options_match_supported_rates() {
+        let shown: Vec<u32> = AUDIO_RATE_OPTIONS
+            .iter()
+            .map(|(rate, _, _)| *rate)
+            .collect();
+        assert_eq!(shown, sodam_core::audio_config::SUPPORTED_RATES);
+    }
+
     fn usage(bytes: u64, files: usize, songs: usize, incomplete: bool) -> CacheUsage {
         CacheUsage {
             bytes,
