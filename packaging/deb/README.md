@@ -35,12 +35,18 @@ desktop 入口与图标和 pacman 包共用 `packaging/arch/sodam.desktop` 与
 | Arch | Debian / Ubuntu |
 | --- | --- |
 | `alsa-lib` | `libasound2` |
+| `pipewire` | `libpipewire-0.3-0` |
+| `pipewire-session-manager`（可选） | `pipewire-session-manager`（Recommends） |
 | `dbus` | `libdbus-1-3` |
 | `fontconfig` | `libfontconfig1` |
 | `freetype2` | `libfreetype6` |
 | `hicolor-icon-theme` | `hicolor-icon-theme` |
 | `libxkbcommon` | `libxkbcommon0` |
 | `libxcb` | `libxcb1` |
+
+`pipewire-session-manager` 只是 Recommends：没装它时二进制仍默认先尝试 PipeWire，
+连接失败或 5 秒就绪超时后自动回退到 cpal 默认设备；设置 `SODAM_AUDIO_BACKEND=alsa`
+可跳过尝试直接走 ALSA。
 
 包版本是 `<upstream>-<release>`（例如 `0.3.9-1`），文件名按发布约定只带 upstream 版本。
 Debian 与 Ubuntu 上都没有 GPG 签名的 apt 源，所以只提供单包下载 + `SHA256SUMS` 校验，

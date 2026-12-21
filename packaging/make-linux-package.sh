@@ -38,6 +38,8 @@ size = ${installed_size}
 arch = ${target_arch}
 license = AGPL-3.0-or-later
 depend = alsa-lib
+depend = pipewire
+optdepend = pipewire-session-manager: native PipeWire playback routing
 depend = dbus
 depend = fontconfig
 depend = freetype2
@@ -46,6 +48,9 @@ depend = libxkbcommon
 depend = libxcb
 makedepend = cargo
 makedepend = git
+makedepend = clang
+makedepend = pkgconf
+makedepend = libpipewire
 PKGINFO
 
 output="sodam-${version}-${release}-${target_arch}.pkg.tar.zst"
