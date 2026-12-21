@@ -1612,14 +1612,15 @@ fn follow_default_output(
     current_path: &mut Option<PathBuf>,
     watchdog: &mut OutputWatchdog,
     state: &Arc<Mutex<PlaybackSnapshot>>,
-    stream_error: &OutputErrors,
+    stream_error: &mut OutputErrors,
     open_output: &mut impl FnMut(OutputErrors) -> OutputResult,
 ) -> bool {
-    // 先把续播信息取出来，再去动旧流。
-    let resume = resume_point(player, state);
     let volume = state.lock().map(|snap| snap.volume).unwrap_or(1.0);
 
-    let new_output = match open_output(stream_error.clone()) {
+    // 切换期间旧流仍然活着：给它单独的错误槽，避免旧流在等待新流就绪时
+    // 写入的错误被 worker 误判成新流失效。新流接管后才替换全局错误槽。
+    let candidate_errors: OutputErrors = Arc::new(Mutex::new(None));
+    let new_output = match open_output(candidate_errors.clone()) {
         Ok(output) => output,
         Err(err) => {
             // 打开失败：基线不动，下一轮轮询会再报同一个候选，不会把这次切换吞掉。
@@ -1628,9 +1629,15 @@ fn follow_default_output(
             return false;
         }
     };
+    // 候选输出打开可能等待 PipeWire 初始化；这期间旧流仍在播放，
+    // 所以必须在打开成功后再取续播位置，避免把等待期已播过的音频重播一遍。
+    let resume = resume_point(player, state, latency_hint(output));
     if let Some(previous) = player.take() {
         previous.stop();
     }
+    // 旧播放器和旧输出都停掉后，才让新流的错误槽成为后续唯一的错误来源。
+    *output = None;
+    *stream_error = candidate_errors;
     let Some(resume) = resume else {
         // 没在播（已停止 / 已播完）：换好输出即可，下一次装载直接用新设备。
         *current_path = None;
