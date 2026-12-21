@@ -1259,6 +1259,50 @@ impl Root {
         cx.notify();
     }
 
+    /// 设置页「音频输出方式」：立即写配置并重建输出，从原位置续播，不重建会话。
+    #[cfg(target_os = "linux")]
+    pub fn set_audio_backend(&mut self, backend: &str, cx: &mut Context<Self>) {
+        let (backend, rate) =
+            sodam_core::audio_config::configure(backend, self.settings.audio_sample_rate);
+        self.settings.audio_backend = backend;
+        self.settings.audio_sample_rate = rate;
+        self.engine.reconfigure_audio();
+        self.save_settings();
+        let label =
+            match sodam_core::audio_config::parse_backend(Some(&self.settings.audio_backend)) {
+                sodam_core::audio_config::BackendChoice::Auto => self.tr("自动"),
+                sodam_core::audio_config::BackendChoice::PipeWire => self.tr("PipeWire"),
+                sodam_core::audio_config::BackendChoice::Alsa => self.tr("ALSA"),
+            };
+        let message = self.localized(
+            "音频输出设置已保存：{}；失败时保留当前输出并提示",
+            &[label.to_string()],
+        );
+        self.set_status_text(message);
+        cx.notify();
+    }
+
+    /// 设置页「输出采样率」：立即写配置并重建输出，从原位置续播，不重建会话。
+    pub fn set_audio_sample_rate(&mut self, rate: u32, cx: &mut Context<Self>) {
+        let (backend, rate) =
+            sodam_core::audio_config::configure(&self.settings.audio_backend, rate);
+        self.settings.audio_backend = backend;
+        self.settings.audio_sample_rate = rate;
+        self.engine.reconfigure_audio();
+        self.save_settings();
+        let label = if rate % 1000 == 0 {
+            format!("{} kHz", rate / 1000)
+        } else {
+            format!("{:.1} kHz", rate as f64 / 1000.0)
+        };
+        let message = self.localized(
+            "输出采样率设置已保存：{}；失败时保留当前输出并提示",
+            &[label],
+        );
+        self.set_status_text(message);
+        cx.notify();
+    }
+
     /// 设置页「详细日志」开关：写进配置并即时生效，重启后保持。
     pub fn set_detailed_logs(&mut self, enabled: bool, cx: &mut Context<Self>) {
         self.settings.detailed_logs = enabled;

@@ -302,7 +302,7 @@ fn account_section(root: &Root, cx: &mut Context<Root>) -> AnyElement {
 
 /// 设置页里的一行「单选」：标题 + 说明 + 选中勾。
 ///
-/// 窗口按钮与关闭行为两处共用；`enabled = false` 时置灰且不可点。
+/// 音频输出、窗口按钮与关闭行为共用；`enabled = false` 时置灰且不可点。
 fn choice_row(
     id: String,
     title: &'static str,
@@ -361,6 +361,184 @@ fn choice_row(
     } else {
         row.into_any_element()
     }
+}
+
+/// 音频选项的可见文案：由 `root.tr(title)` / `root.tr(hint)` 动态传入，
+/// 静态扫描器看不到，i18n 测试用这份清单守住英文词典。
+#[cfg(target_os = "linux")]
+pub(crate) const AUDIO_BACKEND_LABEL_KEYS: [&str; 6] = [
+    "自动（推荐）",
+    "优先原生 PipeWire，失败后回退 ALSA",
+    "PipeWire",
+    "强制尝试原生 PipeWire；失败后仍回退 ALSA",
+    "ALSA",
+    "跳过 PipeWire，直接使用系统默认 ALSA 设备",
+];
+
+pub(crate) const AUDIO_RATE_LABEL_KEYS: [&str; 8] = [
+    "44.1 kHz",
+    "CD 音源；需要音频设备支持",
+    "48 kHz（默认）",
+    "兼容性与稳定性最好",
+    "96 kHz",
+    "适合 24/96 无损；需要设备支持",
+    "192 kHz",
+    "成本更高，需音频设备也支持",
+];
+
+/// 设置页选项与 `audio_config::SUPPORTED_RATES` 共用同一份值。
+const AUDIO_RATE_OPTIONS: [(u32, &str, &str); 4] = [
+    (
+        sodam_core::audio_config::SUPPORTED_RATES[0],
+        AUDIO_RATE_LABEL_KEYS[0],
+        AUDIO_RATE_LABEL_KEYS[1],
+    ),
+    (
+        sodam_core::audio_config::SUPPORTED_RATES[1],
+        AUDIO_RATE_LABEL_KEYS[2],
+        AUDIO_RATE_LABEL_KEYS[3],
+    ),
+    (
+        sodam_core::audio_config::SUPPORTED_RATES[2],
+        AUDIO_RATE_LABEL_KEYS[4],
+        AUDIO_RATE_LABEL_KEYS[5],
+    ),
+    (
+        sodam_core::audio_config::SUPPORTED_RATES[3],
+        AUDIO_RATE_LABEL_KEYS[6],
+        AUDIO_RATE_LABEL_KEYS[7],
+    ),
+];
+
+/// 音频输出设置：采样率全平台可用，输出方式仅 Linux 有意义。
+///
+/// 改动立即落盘，并向音频线程发重建命令；新流打开后再停旧流并从原位置续播。
+fn audio_output_section(root: &Root, cx: &mut Context<Root>) -> Vec<AnyElement> {
+    let rate_env = sodam_core::audio_config::env_rate_override().is_some();
+    let backend_env = sodam_core::audio_config::env_backend_override().is_some();
+    let env_override = rate_env || (cfg!(target_os = "linux") && backend_env);
+    let mut rows = vec![div()
+        .flex()
+        .flex_col()
+        .gap(px(theme::space::XS))
+        .child(
+            div()
+                .text_size(theme::Text::Large.size())
+                .font_weight(gpui::FontWeight::SEMIBOLD)
+                .text_color(theme::text())
+                .child(root.tr("音频输出")),
+        )
+        .child(
+            div()
+                .text_size(theme::Text::Small.size())
+                .text_color(theme::text_muted())
+                .child(if cfg!(target_os = "linux") {
+                    root.tr("选择播放输出方式；切换后会从原位置续播")
+                } else {
+                    root.tr("使用系统默认输出设备；切换后会从原位置续播")
+                }),
+        )
+        .when(env_override, |this| {
+            this.child(
+                div()
+                    .text_size(theme::Text::Tiny.size())
+                    .text_color(theme::text_faint())
+                    .child(root.tr("环境变量已设置，对应音频选择置灰且不生效")),
+            )
+        })
+        .into_any_element()];
+
+    #[cfg(target_os = "linux")]
+    {
+        use sodam_core::audio_config::BackendChoice;
+
+        let backend = sodam_core::audio_config::parse_backend(Some(&root.settings.audio_backend));
+        let backend_rows = [
+            (
+                BackendChoice::Auto,
+                AUDIO_BACKEND_LABEL_KEYS[0],
+                AUDIO_BACKEND_LABEL_KEYS[1],
+            ),
+            (
+                BackendChoice::PipeWire,
+                AUDIO_BACKEND_LABEL_KEYS[2],
+                AUDIO_BACKEND_LABEL_KEYS[3],
+            ),
+            (
+                BackendChoice::Alsa,
+                AUDIO_BACKEND_LABEL_KEYS[4],
+                AUDIO_BACKEND_LABEL_KEYS[5],
+            ),
+        ]
+        .into_iter()
+        .map(|(value, title, hint)| {
+            let key = value.as_key();
+            choice_row(
+                format!("audio-backend-{key}"),
+                root.tr(title),
+                root.tr(hint),
+                value == backend,
+                !backend_env,
+                cx.listener(move |root, _event: &ClickEvent, _window, cx| {
+                    root.set_audio_backend(key, cx);
+                }),
+            )
+        })
+        .collect::<Vec<_>>();
+        rows.push(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(theme::space::XS))
+                .children(backend_rows)
+                .into_any_element(),
+        );
+    }
+
+    let rate_rows = AUDIO_RATE_OPTIONS
+        .into_iter()
+        .map(|(value, title, hint)| {
+            choice_row(
+                format!("audio-rate-{value}"),
+                root.tr(title),
+                root.tr(hint),
+                value == root.settings.audio_sample_rate,
+                !rate_env,
+                cx.listener(move |root, _event: &ClickEvent, _window, cx| {
+                    root.set_audio_sample_rate(value, cx);
+                }),
+            )
+        })
+        .collect::<Vec<_>>();
+    rows.push(
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(theme::space::XS))
+            .child(
+                div()
+                    .text_size(theme::Text::Body.size())
+                    .font_weight(gpui::FontWeight::MEDIUM)
+                    .text_color(theme::text())
+                    .child(root.tr("输出采样率")),
+            )
+            .child(
+                div()
+                    .text_size(theme::Text::Small.size())
+                    .text_color(theme::text_muted())
+                    .child(root.tr("默认 48 kHz；更高采样率需要音频设备支持")),
+            )
+            .into_any_element(),
+    );
+    rows.push(
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(theme::space::XS))
+            .children(rate_rows)
+            .into_any_element(),
+    );
+    rows
 }
 
 /// Linux 专属：窗口控制按钮的显示策略。
@@ -1139,6 +1317,7 @@ pub(crate) fn settings_view(
         .child(search_history_section(root, cx))
         .children(window_controls_section(root, cx))
         .child(close_behavior_section(root, cx))
+        .children(audio_output_section(root, cx))
         .child(
             div()
                 .flex()
