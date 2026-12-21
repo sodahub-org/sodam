@@ -71,6 +71,9 @@ pending_track（正在装载的新歌）
 改动会热重载，重载时同样补环境变量（#185）。例外：用户在界面上显式登出后，本次运行里
 热重载不再用 `SODA_COOKIE` 补回 Cookie（#192）。这个记号不落盘，重启后仍按环境变量启动；
 它只在扫码登录成功、或外部把非空 Cookie 写进配置文件并被热重载应用时解除。
+`SODAM_AUDIO_BACKEND` / `SODAM_AUDIO_RATE` 优先级高于设置页字段。启动与热重载统一经
+`audio_config::effective_settings()` 做环境变量覆盖和字段归一，音频线程读取归一后的全局配置；
+界面显示、配置字段与实际开流保持同一口径。
 
 ## 线程与异步
 
@@ -89,7 +92,9 @@ libresoda 的 HTTP 和下载是阻塞的；GPUI 渲染不能阻塞。规则如�
 TrackItem + cache path
   → CachedTrack（本地路径、音质、缓存租约）
   → PlaybackEngine::load(track, cached) → 装载序号
-  → rodio Decoder + Sink
+  → rodio Decoder + Player/Mixer
+  → Linux: PipeWire F32LE stream（默认）或 cpal 默认输出（fallback）
+  → macOS/Windows: cpal 默认输出
   → snapshot: track_id / title / playing / position / duration / quality / error
 ```
 
@@ -118,8 +123,23 @@ TrackItem + cache path
 
 系统默认输出设备被切换时（音响 → USB 耳机），播放线程每 2 秒探测一次默认设备 ID，
 变化后换新输出并从原位置续播 —— Windows(WASAPI) / macOS(CoreAudio) 的流在创建时就
-绑死设备，不重建就得重启应用才生效。Linux 的 cpal ALSA 后端恒为单一的 `default` 设备，
-现有流由 PipeWire/WirePlumber 自动迁到新的默认节点，因此探测不会触发（行为与修复前一致）。
+绑死设备，不重建就得重启应用才生效。Linux 优先打开原生 PipeWire 流（`f32le` / 双声道，
+默认 48 kHz），由 PipeWire 自己接到默认 sink；macOS / Windows 使用系统默认输出设备。
+设置页「音频输出」提供 44.1/48/96/192 kHz 选择，Linux 额外提供自动 / PipeWire / ALSA 输出方式；
+环境变量 `SODAM_AUDIO_BACKEND` / `SODAM_AUDIO_RATE` 在合法明确时优先级更高。非 Linux 平台通过
+`DeviceSinkBuilder::with_sample_rate()` 把采样率传给 cpal，设备不支持时由 rodio 回退并记录
+`output_rate_fallback`。PipeWire 流显式协商 20ms buffer，位置快照按 PipeWire 报告的设备延迟
+扣除预填充，避免歌词抢在声音前面。设置变化会发 `ReconfigureAudio` 给音频线程：先打开新输出，
+再从原播放位置接回后停旧流；不随曲目切换，避免重建流导致爆音或无声窗口。
+解码、seek、音量与暂停仍由 rodio `Mixer` / `Player` 负责。PipeWire stream 不请求 `RT_PROCESS`：回调中的 `MixerSource::next()` 会触发
+rodio 同步解码/读包，不是 RT-safe 工作。PipeWire 不可用（没有 socket、连接失败、
+协商格式失败或 5 秒就绪超时）时自动回退到 cpal ALSA `default`，因此没有 PipeWire 的机器仍可播放。
+PipeWire **初始化失败**后，本次进程内后续开流默认直接走 ALSA，避免反复等待不可用的 PipeWire；
+运行期 `Error` / `Unconnected` 只触发现有重连流程，重连时仍会尝试原生后端，若再次初始化失败则回退 ALSA。
+`SODAM_AUDIO_BACKEND=pipewire` 可显式重试原生后端，`SODAM_AUDIO_BACKEND=alsa` 强制 ALSA。
+旧 ALSA 路径通常表现为单一 `default` 设备，PipeWire/WirePlumber 也会迁移现有流，
+所以常见情况下设备轮询不会触发；但代码仍每 2 秒探测 cpal 默认设备 ID，若该 ID 变化
+仍会按既有逻辑重建输出。
 
 歌词 ticker 在没有窗口时睡 1s；判断 `cx.windows()` 仍需借一次 app 上下文，所以地板是每秒一次，
 这次借用也计入 loop probe 的 app 次数。有窗口但不在歌词页时仍走 120ms 空闲档；只有确实要
