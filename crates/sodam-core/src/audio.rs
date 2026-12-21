@@ -523,9 +523,14 @@ fn load_failed(
     }
 }
 
-fn sync_progress(state: &Arc<Mutex<PlaybackSnapshot>>, player: &rodio::Player) {
+fn sync_progress(
+    state: &Arc<Mutex<PlaybackSnapshot>>,
+    player: &rodio::Player,
+    latency: std::time::Duration,
+) {
     // 不拿快照锁调用 rodio，避免设备/解码器锁等待传染到 UI 的 snapshot()。
-    let position = player.get_pos().as_secs_f64();
+    // rodio 的 get_pos 是“已送进流”的位置，PipeWire 预填充会让它领先实际出声；扣掉设备前延迟。
+    let position = (player.get_pos().as_secs_f64() - latency.as_secs_f64()).max(0.0);
     let playing = !player.is_paused() && !player.empty();
     if let Ok(mut snap) = state.lock() {
         // 新播放器在音频回调拉到第一帧之前 get_pos() 是 0；这时别用 0 盖掉快照里的
@@ -972,9 +977,10 @@ fn reconnect_delay(attempt: u8) -> std::time::Duration {
 fn resume_point(
     player: &Option<rodio::Player>,
     state: &Arc<Mutex<PlaybackSnapshot>>,
+    latency: std::time::Duration,
 ) -> Option<ResumePoint> {
     let current = player.as_ref().filter(|current| !current.empty())?;
-    let reported = current.get_pos();
+    let reported = current.get_pos().saturating_sub(latency);
     let position = if reported.is_zero() {
         let fallback = state
             .lock()
@@ -1176,7 +1182,7 @@ fn audio_thread(
                     // 不是设备把正在响的声音掐断的。
                     let ended = player.as_ref().is_some_and(rodio::Player::empty);
                     let resume = if player.is_some() {
-                        resume_point(&player, &state)
+                        resume_point(&player, &state, latency_hint(&output))
                     } else {
                         carried
                     };
@@ -1316,7 +1322,7 @@ fn audio_thread(
                     finished_reported = true;
                     continue;
                 }
-                sync_progress(&state, current);
+                sync_progress(&state, current, latency_hint(&output));
                 // 播完：置 finished，UI 会据此自动切下一首
                 // 注意：sync_progress 会把 playing 置 false，所以这里不能用 playing 判断，
                 // 必须用本地的 finished_reported 标志（否则自动下一首永远不触发）。
@@ -1437,7 +1443,7 @@ fn audio_thread(
                     } else {
                         current.pause();
                     }
-                    sync_progress(&state, current);
+                    sync_progress(&state, current, latency_hint(&output));
                 } else if recovery.is_some() {
                     // 重连窗口里按当前意图取反：本来在播就改成暂停，反之亦然。
                     let pause = state.lock().map(|snap| snap.playing).unwrap_or(false);
@@ -1449,7 +1455,7 @@ fn audio_thread(
             Command::Play => {
                 if let Some(current) = &player {
                     current.play();
-                    sync_progress(&state, current);
+                    sync_progress(&state, current, latency_hint(&output));
                 } else {
                     set_recovery_paused(&mut recovery, &state, false);
                 }
@@ -1457,7 +1463,7 @@ fn audio_thread(
             Command::Pause => {
                 if let Some(current) = &player {
                     current.pause();
-                    sync_progress(&state, current);
+                    sync_progress(&state, current, latency_hint(&output));
                 } else {
                     set_recovery_paused(&mut recovery, &state, true);
                 }
@@ -2307,7 +2313,7 @@ mod tests {
             position_seconds: 0.03,
             ..Default::default()
         }));
-        sync_progress(&state, &player);
+        sync_progress(&state, &player, std::time::Duration::ZERO);
         assert_eq!(
             state.lock().unwrap().position_seconds,
             0.03,
@@ -2335,7 +2341,8 @@ mod tests {
             position_seconds: 0.03,
             ..Default::default()
         }));
-        let resume = resume_point(&Some(player), &state).expect("有播放器就该有续播点");
+        let resume = resume_point(&Some(player), &state, std::time::Duration::ZERO)
+            .expect("有播放器就该有续播点");
         assert_eq!(
             resume.position,
             std::time::Duration::from_secs_f64(0.03),
@@ -3548,6 +3555,37 @@ mod tests {
         assert_eq!(snap.volume, 1.0);
         assert!(!snap.playing);
         assert!(!snap.error.is_empty());
+    }
+
+    #[test]
+    #[ignore = "requires a system audio device and wall-clock timing"]
+    fn playback_position_tracks_wall_clock() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.wav");
+        std::fs::write(&path, test_wav(8)).unwrap();
+        let engine = PlaybackEngine::with_volume(1.0);
+        let seq = engine.load(
+            TrackItem {
+                id: "clock".into(),
+                duration_seconds: 8,
+                ..Default::default()
+            },
+            cached_track(&path),
+        );
+        let snap = wait_for(&engine, |snap| snap.load_seq == seq && snap.playing);
+        assert!(snap.error.is_empty(), "装载失败：{}", snap.error);
+        // 等首个有效位置再计时，避免把 100ms 快照节拍算成漂移。
+        let snap = wait_for(&engine, |snap| snap.position_seconds > 0.0);
+
+        let started = std::time::Instant::now();
+        let initial = snap.position_seconds;
+        std::thread::sleep(std::time::Duration::from_millis(2000));
+        let elapsed = started.elapsed().as_secs_f64();
+        let delta = engine.snapshot().position_seconds - initial;
+        assert!(
+            (delta - elapsed).abs() < 0.35,
+            "播放位置增量应跟随墙钟，实际 wall={elapsed:.3}s delta={delta:.3}s"
+        );
     }
 
     #[test]
