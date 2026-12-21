@@ -1,6 +1,6 @@
 //! 播放引擎：用 rodio 播放 libresoda 解密后的本地文件。
 //!
-//! 设计：`OutputStream` 在 rodio 0.20 里是 `!Send`，所以**音频对象全部留在专属线程**，
+//! 设计：`MixerDeviceSink` 在 rodio 中不是 `Send`，所以**音频对象全部留在专属线程**，
 //! UI 侧只通过命令通道操作、通过 `Arc<Mutex<PlaybackSnapshot>>` 读状态。
 //!
 //! 没有可用音频设备时**不 panic**：把错误写进快照，界面照常能跑（用户可能没接耳机）。
@@ -8,7 +8,8 @@
 //! **跟随系统默认输出设备**：Windows(WASAPI)、macOS(CoreAudio) 下流在创建时就跟设备
 //! 绑死，切换默认设备（音响 → USB 耳机）对已开的流无效，必须重建；否则要重启应用才生效。
 //! 播放线程每 2 秒探测一次默认设备 ID，变化时换新输出并从原位置续播。
-//! Linux 的 cpal ALSA 后端恒返回 `default` 单一设备，且 PipeWire/WirePlumber 会把现有流
+//! Linux 优先使用原生 PipeWire 输出；不可用时回退到 cpal ALSA `default`。
+//! ALSA 后端恒返回 `default` 单一设备，且 PipeWire/WirePlumber 会把现有流
 //! 自动迁到新的默认节点，因此探测天然不触发 —— 行为与修复前一致。
 //!
 //! **设备失效自动重连**：拔耳机、切虚拟声卡（FxSound 这类）时，WASAPI 会让已经打开的流
@@ -26,6 +27,9 @@ use crate::models::TrackItem;
 use crate::session::CachedTrack;
 use rodio::Source as _;
 use std::sync::atomic::{AtomicU64, Ordering};
+
+#[cfg(all(target_os = "linux", feature = "pipewire"))]
+use crate::pipewire_output;
 
 // 错误文案约定：描述「用户现在能做什么」，不复述驱动/解码器原文；
 // 技术原文一律进日志。文案不许承诺引擎没在做的事——「正在重新获取」就不实：
@@ -113,7 +117,7 @@ impl PlaybackSnapshot {
 
 /// 流错误分两类：设备没了可以换当前默认设备重连；其余按原行为停机报错。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum StreamFailure {
+pub(crate) enum StreamFailure {
     /// 设备被拔出 / 换掉了（`DeviceNotAvailable` / `StreamInvalidated`）：
     /// 当前输出已经不可用，但换当前默认设备还能接着播。
     DeviceLost,
@@ -121,25 +125,54 @@ enum StreamFailure {
     Fatal,
 }
 
-type OutputErrors = Arc<Mutex<Option<StreamFailure>>>;
+pub(crate) type OutputErrors = Arc<Mutex<Option<StreamFailure>>>;
+
+/// 实际出声的输出实现；`Rodio` 是 rodio/cpal sink，`PipeWire` 是 Linux 原生流。
+#[allow(dead_code)]
+enum OutputSink {
+    Rodio(rodio::MixerDeviceSink),
+    #[cfg(all(target_os = "linux", feature = "pipewire"))]
+    PipeWire(crate::pipewire_output::PipeWireSink),
+}
 
 /// 音频输出句柄：系统流由 `_sink` 保活，只留 `Mixer` 会让声音立刻停掉。
 ///
 /// 包一层是为了测试：没有声卡的 CI 也能塞一个「只有 mixer、没有系统流」的输出，
 /// 把装载成功这条路径跑到。
-struct AudioOutput {
+pub(crate) struct AudioOutput {
     mixer: rodio::mixer::Mixer,
-    _sink: Option<rodio::MixerDeviceSink>,
+    _sink: Option<OutputSink>,
     /// 开流前选中的默认设备 id，用来对齐轮询基线；`open_sink_or_fallback()` 可能
     /// 落到别的设备，所以别当它是实际出声的设备。
     selected_device_id: Option<String>,
 }
 
 impl AudioOutput {
+    fn latency(&self) -> std::time::Duration {
+        match &self._sink {
+            #[cfg(all(target_os = "linux", feature = "pipewire"))]
+            Some(OutputSink::PipeWire(sink)) => sink.latency(),
+            _ => std::time::Duration::ZERO,
+        }
+    }
+
     fn from_sink(sink: rodio::MixerDeviceSink, selected_device_id: Option<String>) -> Self {
         Self {
             mixer: sink.mixer().clone(),
-            _sink: Some(sink),
+            _sink: Some(OutputSink::Rodio(sink)),
+            selected_device_id,
+        }
+    }
+
+    #[cfg(all(target_os = "linux", feature = "pipewire"))]
+    pub(crate) fn from_pipe_wire(
+        sink: crate::pipewire_output::PipeWireSink,
+        mixer: rodio::mixer::Mixer,
+        selected_device_id: Option<String>,
+    ) -> Self {
+        Self {
+            mixer,
+            _sink: Some(OutputSink::PipeWire(sink)),
             selected_device_id,
         }
     }
@@ -623,14 +656,62 @@ fn default_output_device() -> Option<rodio::cpal::Device> {
 fn open_output(errors: OutputErrors) -> OutputResult {
     use rodio::cpal::traits::DeviceTrait;
 
+    #[cfg(all(target_os = "linux", feature = "pipewire"))]
+    {
+        use crate::audio_config::BackendChoice;
+        let use_pipewire = match crate::audio_config::backend() {
+            BackendChoice::Alsa => false,
+            BackendChoice::PipeWire => true,
+            BackendChoice::Auto => !pipewire_output::unavailable(),
+        };
+        if use_pipewire {
+            match pipewire_output::open_output(errors.clone()) {
+                Ok(output) => {
+                    log_event(
+                        LogLevel::Info,
+                        LogTopic::Audio,
+                        "pipewire_output_opened",
+                        &[],
+                    );
+                    return Ok(output);
+                }
+                Err(err) => {
+                    let detail = err.to_string();
+                    log_event(
+                        LogLevel::Warn,
+                        LogTopic::Audio,
+                        "pipewire_output_failed",
+                        &[("detail", detail.as_str())],
+                    );
+                }
+            }
+        }
+    }
+
     let device = default_output_device().ok_or(rodio::DeviceSinkError::NoDevice)?;
     let selected_device_id = device.id().ok().map(|id| id.to_string());
-    rodio::DeviceSinkBuilder::from_device(device)?
+    let requested_rate = crate::audio_config::sample_rate();
+    let sink = rodio::DeviceSinkBuilder::from_device(device)?
+        .with_sample_rate(std::num::NonZero::new(requested_rate).unwrap())
         .with_error_callback(move |err| {
             record_stream_error(&err, &errors);
         })
-        .open_sink_or_fallback()
-        .map(|sink| AudioOutput::from_sink(sink, selected_device_id))
+        .open_sink_or_fallback()?;
+    let actual_rate = sink.config().sample_rate().get();
+    if actual_rate != requested_rate {
+        let requested = requested_rate.to_string();
+        let actual = actual_rate.to_string();
+        log_event(
+            LogLevel::Warn,
+            LogTopic::Audio,
+            "output_rate_fallback",
+            &[
+                ("requested", requested.as_str()),
+                ("actual", actual.as_str()),
+            ],
+        );
+    }
+    Ok(AudioOutput::from_sink(sink, selected_device_id))
 }
 
 struct OutputWatchdog {
@@ -656,7 +737,7 @@ impl OutputWatchdog {
 }
 
 /// 探测系统默认输出设备的稳定 ID（`None` = 现在拿不到默认设备）。
-fn probe_default_output_id() -> Option<String> {
+pub(crate) fn probe_default_output_id() -> Option<String> {
     use rodio::cpal::traits::DeviceTrait;
 
     default_output_device()?.id().ok().map(|id| id.to_string())
