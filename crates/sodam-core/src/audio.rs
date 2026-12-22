@@ -1556,6 +1556,13 @@ fn audio_thread(
             Command::ReconfigureAudio => {
                 finished_reported =
                     report_completion_before_reconfigure(&player, &state, finished_reported);
+                // 设备失效后正在自动重连：此时还没有输出，别再额外开一次流。
+                // 把重连提前到下一 tick，直接用新配置开流并按原续播点接回，
+                // 避免双开流、回退到失效前的旧位置，或误报「已保留当前输出」。
+                if let Some(step) = recovery.as_mut() {
+                    step.next_at = std::time::Instant::now();
+                    continue;
+                }
                 if output.is_none() {
                     match open_output(stream_error.clone()) {
                         Ok(device) => {
@@ -1903,6 +1910,122 @@ mod tests {
         assert_eq!(opens.load(Ordering::SeqCst), 2, "设置变化必须重开输出");
         let snap = wait_for(&engine, |snap| snap.position_seconds > 0.0);
         assert!(snap.playing && snap.error.is_empty());
+    }
+
+    /// 设备失效后处于自动重连窗口时改音频设置：重配不能抢先多开一次流，
+    /// 下一次重连仍要按 recovery.resume 的位置与暂停态接回。
+    #[test]
+    fn reconfigure_during_recovery_does_not_open_a_second_stream() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.wav");
+        std::fs::write(&path, test_wav(30)).unwrap();
+
+        let slots: Arc<Mutex<Vec<OutputErrors>>> = Arc::new(Mutex::new(Vec::new()));
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let successful_opens = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let allow_resume = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let recorded = slots.clone();
+        let counted = calls.clone();
+        let opened = successful_opens.clone();
+        let resume_ready = allow_resume.clone();
+        let engine = PlaybackEngine::with_output(
+            0.0,
+            move |failures| {
+                let attempt = counted.fetch_add(1, Ordering::SeqCst);
+                recorded.lock().unwrap().push(failures);
+                // 启动成功；第一次重连失败把窗口撑开，之后的退避重试
+                // 等测试确认重配没有抢先开流再放行。
+                if attempt == 0 || (attempt >= 2 && resume_ready.load(Ordering::SeqCst)) {
+                    opened.fetch_add(1, Ordering::SeqCst);
+                    Ok(fake_output())
+                } else {
+                    Err(rodio::DeviceSinkError::NoDevice)
+                }
+            },
+            || Some("wasapi:speakers".to_string()),
+        );
+
+        let sequence = engine.load(
+            TrackItem {
+                id: "a".into(),
+                duration_seconds: 30,
+                ..Default::default()
+            },
+            cached_track(&path),
+        );
+        wait_for(&engine, |snap| snap.load_seq == sequence && snap.playing);
+        let snap = wait_for(&engine, |snap| snap.position_seconds > 0.1);
+        assert!(snap.position_seconds > 0.1, "等待进度增长超时");
+        engine.pause();
+        let snap = wait_for(&engine, |snap| !snap.playing);
+        let before = snap.position_seconds;
+
+        let first = slots
+            .lock()
+            .unwrap()
+            .first()
+            .cloned()
+            .expect("首个输出应该把错误槽交出来");
+        *first.lock().unwrap() = Some(StreamFailure::DeviceLost);
+
+        // 等第一次重连尝试失败：此时确实处于 recovery 窗口里。
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while std::time::Instant::now() < deadline
+            && (calls.load(Ordering::SeqCst) < 2 || !engine.snapshot().recovering)
+        {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(
+            calls.load(Ordering::SeqCst) >= 2 && engine.snapshot().recovering,
+            "重连没有真的发生，用例没咬住窗口"
+        );
+
+        let calls_before = calls.load(Ordering::SeqCst);
+        engine.reconfigure_audio();
+        // 音量回执排在重配命令之后，等它回来才证明重配已被处理。
+        let current = engine.snapshot().volume;
+        let mut ack = 0.42;
+        while (ack - current).abs() < 0.001 {
+            ack += 0.01;
+        }
+        engine.set_volume(ack);
+        let snap = wait_for(&engine, |snap| (snap.volume - ack).abs() < 0.001);
+        assert!(
+            (snap.volume - ack).abs() < 0.001,
+            "音量回执没有回来，说明重配命令没被处理"
+        );
+        assert!(
+            snap.error.is_empty(),
+            "重连窗口里的重配不该报错：{}",
+            snap.error
+        );
+        assert!(snap.recovering, "重配不该提前结束重连窗口");
+        assert_eq!(
+            successful_opens.load(Ordering::SeqCst),
+            1,
+            "重配不能抢先开出第二个输出"
+        );
+        assert!(
+            calls.load(Ordering::SeqCst) - calls_before <= 1,
+            "重配不能立即多开一次流（至多只有一次退避重试）"
+        );
+
+        // 放行退避重试：依然要走原来的 recovery.resume，按暂停态与旧位置接回。
+        allow_resume.store(true, Ordering::SeqCst);
+        let snap = wait_for(&engine, |snap| !snap.recovering && snap.error.is_empty());
+        assert!(!snap.recovering, "放行后应接回并结束重连窗口");
+        assert!(snap.error.is_empty(), "接回不该报错：{}", snap.error);
+        assert!(!snap.playing, "recovery.resume 的暂停态要保留");
+        assert!(
+            (snap.position_seconds - before).abs() < 0.5,
+            "续播位置要沿用 recovery.resume：before={before}, after={}",
+            snap.position_seconds
+        );
+        assert_eq!(
+            successful_opens.load(Ordering::SeqCst),
+            2,
+            "只允许启动 + 一次重连成功，重配不得额外开流"
+        );
     }
 
     #[test]
