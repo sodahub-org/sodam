@@ -50,7 +50,6 @@ makedepend = cargo
 makedepend = git
 makedepend = clang
 makedepend = pkgconf
-makedepend = libpipewire
 PKGINFO
 
 output="sodam-${version}-${release}-${target_arch}.pkg.tar.zst"

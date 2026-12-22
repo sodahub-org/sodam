@@ -935,10 +935,7 @@ impl Root {
         let mut settings = settings.merged_with_env();
         // 音频输出配置归一后只更新开流侧全局状态；环境变量覆盖不写回 settings，
         // 否则之后任意一次 save_settings 都会把 env 值永久落进 config.json。
-        let _ = sodam_core::audio_config::configure(
-            &settings.audio_backend,
-            settings.audio_sample_rate,
-        );
+        sodam_core::audio_config::configure(&settings.audio_backend, settings.audio_sample_rate);
         // 设置页的「详细日志」要覆盖启动就生效：日志出口在 `main` 里已建好，
         // 这里补上开关状态（环境变量那一路已在出口初始化时读过，两者取并集）。
         log_outlet::set_global_detailed(settings.detailed_logs);

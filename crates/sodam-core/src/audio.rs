@@ -130,6 +130,8 @@ pub(crate) enum StreamFailure {
 pub(crate) type OutputErrors = Arc<Mutex<Option<StreamFailure>>>;
 
 /// 实际出声的输出实现；`Rodio` 是 rodio/cpal sink，`PipeWire` 是 Linux 原生流。
+/// sink 字段只用于保活，不读取内部状态；clippy 的 dead_code 检查需要放行。
+#[allow(dead_code)]
 enum OutputSink {
     Rodio(rodio::MixerDeviceSink),
     #[cfg(all(target_os = "linux", feature = "pipewire"))]

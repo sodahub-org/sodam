@@ -1277,7 +1277,7 @@ impl Root {
         self.settings.audio_backend = sodam_core::audio_config::parse_backend(Some(backend))
             .as_key()
             .to_string();
-        let _ = sodam_core::audio_config::configure(
+        sodam_core::audio_config::configure(
             &self.settings.audio_backend,
             self.settings.audio_sample_rate,
         );
@@ -1299,11 +1299,13 @@ impl Root {
 
     /// 设置页「输出采样率」：立即写配置并重建输出，从原位置续播，不重建会话。
     pub fn set_audio_sample_rate(&mut self, rate: u32, cx: &mut Context<Self>) {
-        if !sodam_core::audio_config::SUPPORTED_RATES.contains(&rate) {
-            return;
-        }
+        let rate = if sodam_core::audio_config::SUPPORTED_RATES.contains(&rate) {
+            rate
+        } else {
+            sodam_core::audio_config::DEFAULT_SAMPLE_RATE
+        };
         self.settings.audio_sample_rate = rate;
-        let _ = sodam_core::audio_config::configure(
+        sodam_core::audio_config::configure(
             &self.settings.audio_backend,
             self.settings.audio_sample_rate,
         );
@@ -6314,10 +6316,7 @@ impl Root {
         if !sodam_core::audio_config::SUPPORTED_RATES.contains(&incoming.audio_sample_rate) {
             incoming.audio_sample_rate = sodam_core::audio_config::DEFAULT_SAMPLE_RATE;
         }
-        let _ = sodam_core::audio_config::configure(
-            &incoming.audio_backend,
-            incoming.audio_sample_rate,
-        );
+        sodam_core::audio_config::configure(&incoming.audio_backend, incoming.audio_sample_rate);
         self.settings = incoming.clone();
 
         // 主题：与 `set_ui_theme*` 同一套应用逻辑（认不得的值回到跟随系统），不落盘。

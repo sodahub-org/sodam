@@ -1956,6 +1956,10 @@ mod tests {
             .iter()
             .map(|(rate, _, _)| *rate)
             .collect();
+        assert_eq!(
+            AUDIO_RATE_OPTIONS.len(),
+            sodam_core::audio_config::SUPPORTED_RATES.len()
+        );
         assert_eq!(shown, vec![44_100, 48_000, 96_000, 192_000]);
     }
 
