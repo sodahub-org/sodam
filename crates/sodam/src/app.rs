@@ -48,11 +48,6 @@ pub(crate) const QUEUE_STOPPED_TEXT: &str = "设置没法保存了，重启应�
 /// 既不是网络也不是写入的失败（例如本地编码出错）：不指责任何一方，只说重试。
 pub(crate) const RETRY_TEXT: &str = "出现了一点问题，请重试。";
 
-/// 测速超时的文案（i18n key）：词典里要有英文条目，别让英文界面只显示「失败」。
-pub(crate) const SIGNER_MEASURE_TIMEOUT_TEXT: &str = "测速超时：DNS 解析或网络长时间无响应";
-/// 测速专用线程起不来或探测时 panic 的文案（i18n key）：词典里要有英文条目。
-pub(crate) const SIGNER_MEASURE_THREAD_TEXT: &str = "测速没能跑完，请重试";
-
 const COVER_MAILBOX_CAPACITY: usize = MAX_QUEUE;
 
 /// 渲染闭包够不到 `Root`，把封面需求丢进这个邮箱；`request` 顺带叫醒消费循环。

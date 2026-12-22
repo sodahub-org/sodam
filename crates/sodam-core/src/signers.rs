@@ -4,6 +4,7 @@
 //! 内置公共服务常量在 [`crate::config`]（`BUILTIN_COMMUNITY_SIGNER_*`）。
 
 use crate::config::SignerService;
+use crate::deadline::DeadlineResolver;
 use std::time::{Duration, Instant};
 
 /// 测延时的超时上限：超过就算失败，不再等。
@@ -236,6 +237,9 @@ pub enum UpsertOutcome {
 /// 先过和表单同一条校验：测速是不经表单、点一下就出网的入口，内网地址、明文
 /// 远程 http、带 userinfo 的地址都在发请求之前返回校验错误（不是超时），
 /// 不会真的去连那台机器。
+///
+/// DNS 解析与建连都单独限时（[`DeadlineResolver`] / `MEASURE_TIMEOUT`）：
+/// ureq 的整体超时盖不住慢解析与建连，卡住时在 `MEASURE_TIMEOUT` 量级内按失败返回。
 pub fn measure_signer_latency(url: &str) -> Result<u128, String> {
     let url = url.trim();
     validate_signer_url(url).map_err(str::to_string)?;
@@ -248,6 +252,11 @@ pub fn measure_signer_latency(url: &str) -> Result<u128, String> {
     let agent = ureq::AgentBuilder::new()
         // 302 也算「配置的端点应答了」，不要追着重定向目标打。
         .redirects(0)
+        // ureq 的整体超时盖不住 DNS 解析，挂同款 resolver 让解析也有时限。
+        .resolver(DeadlineResolver)
+        // `.timeout()` 盖不住建连（默认 timeout_connect 30 秒且优先于整体 timeout），
+        // 建连也压回 `MEASURE_TIMEOUT` 内。
+        .timeout_connect(MEASURE_TIMEOUT)
         .build();
     let result = agent.get(url).timeout(MEASURE_TIMEOUT).call();
     let elapsed = start.elapsed();
