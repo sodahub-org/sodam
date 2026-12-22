@@ -72,8 +72,8 @@ pending_track（正在装载的新歌）
 热重载不再用 `SODA_COOKIE` 补回 Cookie（#192）。这个记号不落盘，重启后仍按环境变量启动；
 它只在扫码登录成功、或外部把非空 Cookie 写进配置文件并被热重载应用时解除。
 `SODAM_AUDIO_BACKEND` / `SODAM_AUDIO_RATE` 优先级高于设置页字段。启动与热重载统一经
-`audio_config::normalize()` 归一配置字段、`audio_config::configure()` 做环境变量覆盖并写入
-开流侧全局状态；实际生效值用 `audio_config::backend()` / `sample_rate()` 读取，环境变量不写回
+`audio_config::apply()` 归一配置字段、做环境变量覆盖并写入开流侧全局状态；
+实际生效值用 `audio_config::backend()` / `sample_rate()` 读取，环境变量不写回
 配置文件。音频线程读取归一后的全局配置，界面显示与实际开流保持同一口径。
 
 ## 线程与异步

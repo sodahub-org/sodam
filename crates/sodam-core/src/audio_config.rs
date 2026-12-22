@@ -56,13 +56,6 @@ fn store(backend: &str, sample_rate: u32) {
     SAMPLE_RATE.store(rate, Ordering::SeqCst);
 }
 
-/// 按环境变量优先级和字段容错规则归一配置，并把结果写入开流侧全局状态。
-/// 实际生效值通过 `backend()` / `sample_rate()` 读取。
-pub fn configure(backend: &str, sample_rate: u32) {
-    let (backend, rate) = normalize(backend, sample_rate);
-    store(&backend, rate);
-}
-
 /// 归一用户配置字段并应用开流侧配置；启动、热重载、设置页回写共用。
 pub fn apply(backend: &mut String, sample_rate: &mut u32) {
     let (normalized_backend, normalized_rate) = normalize(backend, *sample_rate);
@@ -71,7 +64,7 @@ pub fn apply(backend: &mut String, sample_rate: &mut u32) {
     store(backend, *sample_rate);
 }
 
-/// 归一用户配置字段（不读环境变量），供启动、热重载和设置页回写共用。
+/// 归一用户配置字段（不读环境变量）；`apply` 使用。
 pub fn normalize(backend: &str, sample_rate: u32) -> (String, u32) {
     (
         parse_backend(Some(backend)).as_key().to_string(),
@@ -215,42 +208,61 @@ mod tests {
         assert_eq!(normalize("bogus", 44_100), ("auto".to_string(), 44_100));
     }
 
+    fn apply_fields(backend: &str, rate: u32) -> (String, u32) {
+        let mut backend = backend.to_string();
+        let mut rate = rate;
+        apply(&mut backend, &mut rate);
+        (backend, rate)
+    }
+
     #[test]
-    fn configure_keeps_config_backend_with_auto_env() {
+    fn apply_keeps_config_backend_with_auto_env() {
         let _lock = crate::env_test_lock();
         let _backend = crate::EnvGuard::set("SODAM_AUDIO_BACKEND", std::ffi::OsStr::new("auto"));
         let _rate = crate::EnvGuard::set("SODAM_AUDIO_RATE", std::ffi::OsStr::new("auto"));
-        configure("pipewire", 96_000);
+        apply_fields("pipewire", 96_000);
         #[cfg(any(not(target_os = "linux"), feature = "pipewire"))]
         assert_eq!(backend(), BackendChoice::PipeWire);
         assert_eq!(sample_rate(), 96_000);
     }
 
     #[test]
-    fn configure_env_overrides_valid_rate() {
+    fn apply_env_overrides_valid_rate() {
         let _lock = crate::env_test_lock();
         let _backend = crate::EnvGuard::set("SODAM_AUDIO_BACKEND", std::ffi::OsStr::new("auto"));
         let _rate = crate::EnvGuard::set("SODAM_AUDIO_RATE", std::ffi::OsStr::new("96000"));
-        configure("pipewire", 44_100);
+        apply_fields("pipewire", 44_100);
         assert_eq!(sample_rate(), 96_000);
     }
 
     #[cfg(all(target_os = "linux", feature = "pipewire"))]
     #[test]
-    fn configure_env_overrides_backend_on_linux() {
+    fn apply_env_overrides_backend_on_linux() {
         let _lock = crate::env_test_lock();
         let _backend = crate::EnvGuard::set("SODAM_AUDIO_BACKEND", std::ffi::OsStr::new("alsa"));
         let _rate = crate::EnvGuard::set("SODAM_AUDIO_RATE", std::ffi::OsStr::new("auto"));
-        configure("pipewire", 44_100);
+        apply_fields("pipewire", 44_100);
         assert_eq!(backend(), BackendChoice::Alsa);
     }
 
+    #[cfg(all(target_os = "linux", feature = "pipewire"))]
     #[test]
-    fn configure_ignores_invalid_env() {
+    fn apply_keeps_env_override_out_of_settings() {
+        let _lock = crate::env_test_lock();
+        let _backend = crate::EnvGuard::set("SODAM_AUDIO_BACKEND", std::ffi::OsStr::new("alsa"));
+        let _rate = crate::EnvGuard::set("SODAM_AUDIO_RATE", std::ffi::OsStr::new("auto"));
+        let (backend, rate) = apply_fields("pipewire", 44_100);
+        assert_eq!(backend, "pipewire");
+        assert_eq!(rate, 44_100);
+        assert_eq!(super::backend(), BackendChoice::Alsa);
+    }
+
+    #[test]
+    fn apply_ignores_invalid_env() {
         let _lock = crate::env_test_lock();
         let _backend = crate::EnvGuard::set("SODAM_AUDIO_BACKEND", std::ffi::OsStr::new("bogus"));
         let _rate = crate::EnvGuard::set("SODAM_AUDIO_RATE", std::ffi::OsStr::new("99999"));
-        configure("pipewire", 44_100);
+        apply_fields("pipewire", 44_100);
         #[cfg(any(not(target_os = "linux"), feature = "pipewire"))]
         assert_eq!(backend(), BackendChoice::PipeWire);
         assert_eq!(sample_rate(), 44_100);

@@ -1304,6 +1304,7 @@ impl Root {
         );
         self.engine.reconfigure_audio();
         self.save_settings();
+        let rate = self.settings.audio_sample_rate;
         let label = if rate % 1000 == 0 {
             format!("{} kHz", rate / 1000)
         } else {
