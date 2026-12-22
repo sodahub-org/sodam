@@ -199,15 +199,6 @@ mod tests {
         assert_eq!(parse_supported_rate("auto"), None);
     }
 
-    #[test]
-    fn normalize_config_fields() {
-        assert_eq!(
-            normalize("  PipeWire ", 12_345),
-            ("pipewire".to_string(), DEFAULT_SAMPLE_RATE)
-        );
-        assert_eq!(normalize("bogus", 44_100), ("auto".to_string(), 44_100));
-    }
-
     fn apply_fields(backend: &str, rate: u32) -> (String, u32) {
         let mut backend = backend.to_string();
         let mut rate = rate;
@@ -237,6 +228,7 @@ mod tests {
 
     #[test]
     fn apply_writes_normalized_fields() {
+        let _lock = crate::env_test_lock();
         assert_eq!(
             apply_fields("  PipeWire ", 12_345),
             ("pipewire".to_string(), 48_000)
@@ -250,10 +242,10 @@ mod tests {
         let _lock = crate::env_test_lock();
         let _backend = crate::EnvGuard::set("SODAM_AUDIO_BACKEND", std::ffi::OsStr::new("alsa"));
         let _rate = crate::EnvGuard::set("SODAM_AUDIO_RATE", std::ffi::OsStr::new("auto"));
-        let (backend, rate) = apply_fields("pipewire", 44_100);
-        assert_eq!(backend, "pipewire");
-        assert_eq!(rate, 44_100);
-        assert_eq!(super::backend(), BackendChoice::Alsa);
+        let (stored_backend, stored_rate) = apply_fields("pipewire", 44_100);
+        assert_eq!(stored_backend, "pipewire");
+        assert_eq!(stored_rate, 44_100);
+        assert_eq!(backend(), BackendChoice::Alsa);
     }
 
     #[test]
