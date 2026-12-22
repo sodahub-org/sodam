@@ -236,7 +236,8 @@ struct RecommendationLoadTicket {
 /// 必须一模一样，别养出两个版本。
 ///
 /// 阻塞调用放 `background_spawn`，不占 UI 线程；DNS 卡住时由 core 的
-/// resolver 在 `MEASURE_TIMEOUT` 内收手，不需要 UI 侧再和计时器赛跑。
+/// resolver 在 `DNS_TIMEOUT` 内收手（建连由 `MEASURE_TIMEOUT` 兜底），
+/// 不需要 UI 侧再和计时器赛跑。
 async fn run_signer_probe(this: gpui::WeakEntity<Root>, cx: &mut gpui::AsyncApp, url: String) {
     let probe_url = url.clone();
     let result = cx
@@ -605,8 +606,8 @@ impl Root {
     /// N × MEASURE_TIMEOUT；最坏等待压到「波数 × 超时」。波宽与错峰的取法
     /// 见两个常量的注释。
     ///
-    /// 每条测速的 DNS 解析与建连都由 core 限时，单条在 `MEASURE_TIMEOUT` 量级内
-    /// 收尾，不再靠 UI 侧计时器竞速。
+    /// DNS 卡住在 `DNS_TIMEOUT` 内失败，建连由 `MEASURE_TIMEOUT` 兜底；
+    /// 不再靠 UI 侧计时器竞速。
     pub fn measure_all_signers(&mut self, cx: &mut Context<Self>) {
         if self.signer_bulk_testing {
             return;

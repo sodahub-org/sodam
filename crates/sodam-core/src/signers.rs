@@ -10,6 +10,10 @@ use std::time::{Duration, Instant};
 /// 测延时的超时上限：超过就算失败，不再等。
 pub const MEASURE_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// 测速超时的用户文案（也是 i18n key）：DNS 解析、建连或读写超时都归到这里，
+/// 和普通网络失败分开显示。
+pub const MEASURE_TIMEOUT_TEXT: &str = "测速超时：DNS 解析或网络长时间无响应";
+
 /// 解析不出主机时显示这个占位（也是 i18n key）。
 ///
 /// 不返回原文：写坏的地址可能带密码（`https://user:pass@`）。
@@ -238,8 +242,8 @@ pub enum UpsertOutcome {
 /// 远程 http、带 userinfo 的地址都在发请求之前返回校验错误（不是超时），
 /// 不会真的去连那台机器。
 ///
-/// DNS 解析与建连都单独限时（[`DeadlineResolver`] / `MEASURE_TIMEOUT`）：
-/// ureq 的整体超时盖不住慢解析与建连，卡住时在 `MEASURE_TIMEOUT` 量级内按失败返回。
+/// DNS 解析、建连与读写都各自限时，超时统一返回 [`MEASURE_TIMEOUT_TEXT`]；
+/// 不再依赖 UI 侧计时器竞速。
 pub fn measure_signer_latency(url: &str) -> Result<u128, String> {
     let url = url.trim();
     validate_signer_url(url).map_err(str::to_string)?;
@@ -252,7 +256,7 @@ pub fn measure_signer_latency(url: &str) -> Result<u128, String> {
     let agent = ureq::AgentBuilder::new()
         // 302 也算「配置的端点应答了」，不要追着重定向目标打。
         .redirects(0)
-        // ureq 的整体超时盖不住 DNS 解析，挂同款 resolver 让解析也有时限。
+        // ureq 的整体超时盖不住 DNS 解析，解析另套一层时限。
         .resolver(DeadlineResolver)
         // `.timeout()` 盖不住建连（默认 timeout_connect 30 秒且优先于整体 timeout），
         // 建连也压回 `MEASURE_TIMEOUT` 内。
@@ -264,8 +268,25 @@ pub fn measure_signer_latency(url: &str) -> Result<u128, String> {
         Ok(_) => Ok(elapsed.as_millis()),
         // 服务器的 3xx/4xx/5xx 应答也算「应答了」：时延有效。
         Err(ureq::Error::Status(_, _)) => Ok(elapsed.as_millis()),
+        Err(err) if is_timeout_error(&err) => Err(MEASURE_TIMEOUT_TEXT.to_string()),
         Err(err) => Err(err.to_string()),
     }
+}
+
+/// 沿错误链找 `io::ErrorKind::TimedOut`：resolver 超时、建连超时和读写超时
+/// 都会被 ureq 包进多层 source。
+fn is_timeout_error(err: &ureq::Error) -> bool {
+    let mut source = <ureq::Error as std::error::Error>::source(err);
+    while let Some(error) = source {
+        if error
+            .downcast_ref::<std::io::Error>()
+            .is_some_and(|io_error| io_error.kind() == std::io::ErrorKind::TimedOut)
+        {
+            return true;
+        }
+        source = std::error::Error::source(error);
+    }
+    false
 }
 
 /// 测速用的端点：剥掉 query 与 fragment（可能带凭据的两段，PR #348 三轮审查）。

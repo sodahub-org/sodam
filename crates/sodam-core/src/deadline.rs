@@ -7,15 +7,11 @@ use std::sync::mpsc::{self, RecvTimeoutError};
 use std::thread;
 use std::time::Duration;
 
-/// DNS 解析单独限时（#336）。ureq 2.12 的整体 timeout 盖不住解析——官方文档
-/// 自己写明「Slow DNS resolution may cause a request to exceed the timeout,
-/// because the DNS request cannot be interrupted」。所以这段必须自己兜：
-/// 自定义 Resolver 把解析丢进辅助线程，主线程限时收结果。
+/// DNS 解析的默认限时。
 pub const DNS_TIMEOUT: Duration = Duration::from_secs(3);
 
-/// 把 DNS 解析套进 [`ureq`] 请求的时限：解析这段 ureq 自己的 timeout 管不了，
-/// 只能包成 [`ureq::Resolver`] 自己限时；到点按 [`ErrorKind::TimedOut`] 返回，
-/// 不等解析自己回来。
+/// 把 DNS 解析套进 [`ureq`] 请求的时限：包成 [`ureq::Resolver`] 自己限时，
+/// 解析到点按 [`ErrorKind::TimedOut`] 返回，不等它自己回来。
 pub struct DeadlineResolver;
 
 impl ureq::Resolver for DeadlineResolver {
@@ -35,7 +31,7 @@ impl ureq::Resolver for DeadlineResolver {
 /// 把一段可能卡死的解析工作丢进辅助线程，主线程只等 `timeout`：到点就报
 /// TimedOut，不等它自己回来（`ToSocketAddrs` 没有可中断的 API）。
 /// 超时后辅助线程还没干完也没人收了，随它自然结束，不影响下一次请求。
-pub fn spawn_with_timeout<T: Send + 'static>(
+fn spawn_with_timeout<T: Send + 'static>(
     work: impl FnOnce() -> std::io::Result<T> + Send + 'static,
     timeout: Duration,
 ) -> std::io::Result<T> {
