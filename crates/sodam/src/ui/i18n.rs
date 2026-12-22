@@ -95,7 +95,7 @@ impl Language {
             "已过期" => "Expired",
             "失败" => "Failed",
             "测速超时：DNS 解析或网络长时间无响应" => {
-                "Measure timeout: DNS resolution or no response"
+                "Speed test timed out: DNS lookup failed or the network isn't responding"
             }
             "正在保存…" => "Saving…",
             "已配置登录与签名服务，可以去「搜索」或「推荐」了" => "Signed in and signer ready. Try Discover or Search.",

@@ -268,25 +268,27 @@ pub fn measure_signer_latency(url: &str) -> Result<u128, String> {
         Ok(_) => Ok(elapsed.as_millis()),
         // 服务器的 3xx/4xx/5xx 应答也算「应答了」：时延有效。
         Err(ureq::Error::Status(_, _)) => Ok(elapsed.as_millis()),
-        Err(err) if is_timeout_error(&err) => Err(MEASURE_TIMEOUT_TEXT.to_string()),
-        Err(err) => Err(err.to_string()),
+        Err(err) => Err(match timeout_error_text(&err) {
+            Some(text) => text.to_string(),
+            None => err.to_string(),
+        }),
     }
 }
 
 /// 沿错误链找 `io::ErrorKind::TimedOut`：resolver 超时、建连超时和读写超时
-/// 都会被 ureq 包进多层 source。
-fn is_timeout_error(err: &ureq::Error) -> bool {
-    let mut source = <ureq::Error as std::error::Error>::source(err);
+/// 都会被 ureq 包进多层 source；命中就归到 [`MEASURE_TIMEOUT_TEXT`]。
+fn timeout_error_text(err: &(dyn std::error::Error + 'static)) -> Option<&'static str> {
+    let mut source = Some(err);
     while let Some(error) = source {
         if error
             .downcast_ref::<std::io::Error>()
             .is_some_and(|io_error| io_error.kind() == std::io::ErrorKind::TimedOut)
         {
-            return true;
+            return Some(MEASURE_TIMEOUT_TEXT);
         }
         source = std::error::Error::source(error);
     }
-    false
+    None
 }
 
 /// 测速用的端点：剥掉 query 与 fragment（可能带凭据的两段，PR #348 三轮审查）。
@@ -433,6 +435,36 @@ mod tests {
         assert_eq!(mask_token("05f8089b8c5f"), "••••8c5f");
         // 长度按字符数算，不按字节：中文 token 也不会被切成半个字符。
         assert_eq!(mask_token("令牌一二三四五"), "••••二三四五");
+    }
+
+    #[test]
+    fn timeout_error_chain_maps_to_measure_timeout_text() {
+        #[derive(Debug)]
+        struct Wrapper(Box<dyn std::error::Error + 'static>);
+
+        impl std::fmt::Display for Wrapper {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("wrapper")
+            }
+        }
+
+        impl std::error::Error for Wrapper {
+            fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+                Some(self.0.as_ref())
+            }
+        }
+
+        let timed_out = Wrapper(Box::new(Wrapper(Box::new(std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            "timed out",
+        )))));
+        assert_eq!(timeout_error_text(&timed_out), Some(MEASURE_TIMEOUT_TEXT));
+
+        let refused = Wrapper(Box::new(std::io::Error::new(
+            std::io::ErrorKind::ConnectionRefused,
+            "refused",
+        )));
+        assert_eq!(timeout_error_text(&refused), None);
     }
 
     #[test]

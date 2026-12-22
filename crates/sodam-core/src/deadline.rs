@@ -7,7 +7,7 @@ use std::sync::mpsc::{self, RecvTimeoutError};
 use std::thread;
 use std::time::Duration;
 
-/// DNS 解析的默认限时。
+/// DNS 解析的限时。
 pub const DNS_TIMEOUT: Duration = Duration::from_secs(3);
 
 /// 把 DNS 解析套进 [`ureq`] 请求的时限：包成 [`ureq::Resolver`] 自己限时，
