@@ -57,13 +57,9 @@ jobs:
       - name: Test
         run: cargo test --locked --workspace
 
-      # 工作区命令会把 sodam 的 pipewire feature 合并进 sodam-core；
-      # 单独守住「库默认不启用 PipeWire」与「启用 PipeWire」两种组合。
-      - name: Check sodam-core without pipewire feature
+      # 工作区测试会把 sodam-core 一起按 pipewire 特性编译；这一条单独守默认不启用时的编译/lint。
+      - name: Clippy sodam-core without pipewire feature
         run: cargo clippy -p sodam-core --locked --all-targets -- -D warnings
-
-      - name: Test sodam-core with pipewire feature
-        run: cargo test -p sodam-core --features pipewire --locked
 
   test-macos:
     name: macOS arm64

@@ -1274,9 +1274,10 @@ impl Root {
     /// 设置页「音频输出方式」：立即写配置并重建输出，从原位置续播，不重建会话。
     #[cfg(target_os = "linux")]
     pub fn set_audio_backend(&mut self, backend: &str, cx: &mut Context<Self>) {
-        self.settings.audio_backend = sodam_core::audio_config::parse_backend(Some(backend))
-            .as_key()
-            .to_string();
+        let (backend, rate) =
+            sodam_core::audio_config::normalize(backend, self.settings.audio_sample_rate);
+        self.settings.audio_backend = backend;
+        self.settings.audio_sample_rate = rate;
         sodam_core::audio_config::configure(
             &self.settings.audio_backend,
             self.settings.audio_sample_rate,
@@ -1299,11 +1300,9 @@ impl Root {
 
     /// 设置页「输出采样率」：立即写配置并重建输出，从原位置续播，不重建会话。
     pub fn set_audio_sample_rate(&mut self, rate: u32, cx: &mut Context<Self>) {
-        let rate = if sodam_core::audio_config::SUPPORTED_RATES.contains(&rate) {
-            rate
-        } else {
-            sodam_core::audio_config::DEFAULT_SAMPLE_RATE
-        };
+        let (backend, rate) =
+            sodam_core::audio_config::normalize(&self.settings.audio_backend, rate);
+        self.settings.audio_backend = backend;
         self.settings.audio_sample_rate = rate;
         sodam_core::audio_config::configure(
             &self.settings.audio_backend,
@@ -6309,13 +6308,12 @@ impl Root {
         // 失败回来时按「请求发起时的签名身份」比对（四审 L4460），换过就只能
         // 当过期结论丢掉——这里不需要额外的纪元计数。
         // 音频输出与启动共用归一规则：非法值回退；env 覆盖只在开流时生效，不写回配置。
-        incoming.audio_backend =
-            sodam_core::audio_config::parse_backend(Some(&incoming.audio_backend))
-                .as_key()
-                .to_string();
-        if !sodam_core::audio_config::SUPPORTED_RATES.contains(&incoming.audio_sample_rate) {
-            incoming.audio_sample_rate = sodam_core::audio_config::DEFAULT_SAMPLE_RATE;
-        }
+        let (audio_backend, audio_rate) = sodam_core::audio_config::normalize(
+            &incoming.audio_backend,
+            incoming.audio_sample_rate,
+        );
+        incoming.audio_backend = audio_backend;
+        incoming.audio_sample_rate = audio_rate;
         sodam_core::audio_config::configure(&incoming.audio_backend, incoming.audio_sample_rate);
         self.settings = incoming.clone();
 

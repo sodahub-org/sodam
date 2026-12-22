@@ -39,23 +39,31 @@ pub enum BackendChoice {
 }
 
 /// 按环境变量优先级和字段容错规则归一配置，并把结果写入开流侧全局状态。
-/// 调用方不要拿返回值回写 settings；实际生效值通过 `backend()` / `sample_rate()` 读取。
+/// 实际生效值通过 `backend()` / `sample_rate()` 读取。
 pub fn configure(backend: &str, sample_rate: u32) {
+    let (backend, rate) = normalize(backend, sample_rate);
     // `SODAM_AUDIO_BACKEND` 只在 Linux 参与开流；其它平台保留配置文件原值，
     // 避免环境变量把隐藏字段改写到 config.json。
     let backend = if cfg!(target_os = "linux") {
         env_backend_override()
-            .unwrap_or_else(|| parse_backend(Some(backend)))
-            .as_key()
-            .to_string()
+            .map(|choice| choice.as_key().to_string())
+            .unwrap_or(backend)
     } else {
-        parse_backend(Some(backend)).as_key().to_string()
+        backend
     };
-    let rate = env_rate_override().unwrap_or_else(|| normalize_rate(sample_rate));
+    let rate = env_rate_override().unwrap_or(rate);
     if let Ok(mut slot) = BACKEND.write() {
         *slot = backend;
     }
     SAMPLE_RATE.store(rate, Ordering::SeqCst);
+}
+
+/// 归一用户配置字段（不读环境变量），供启动、热重载和设置页回写共用。
+pub fn normalize(backend: &str, sample_rate: u32) -> (String, u32) {
+    (
+        parse_backend(Some(backend)).as_key().to_string(),
+        normalize_rate(sample_rate),
+    )
 }
 
 /// 当前构建没有 PipeWire 特性时，Linux 上设置任何后端都等同于 ALSA。
@@ -72,7 +80,7 @@ pub fn backend() -> BackendChoice {
                 );
             });
         }
-        return BackendChoice::Alsa;
+        BackendChoice::Alsa
     }
     #[cfg(not(all(target_os = "linux", not(feature = "pipewire"))))]
     stored_backend()
