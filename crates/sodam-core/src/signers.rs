@@ -271,21 +271,21 @@ pub fn measure_signer_latency(url: &str) -> Result<u128, String> {
         Err(ureq::Error::Status(_, _)) => Ok(elapsed.as_millis()),
         Err(err) => {
             let detail = err.to_string();
-            if is_timeout_error(&err) {
-                log_event(
-                    LogLevel::Warn,
-                    LogTopic::App,
-                    "signer_measure_timed_out",
-                    &[("detail", detail.as_str())],
-                );
+            let timed_out = is_timeout_error(&err);
+            let event = if timed_out {
+                "signer_measure_timed_out"
+            } else {
+                "signer_measure_failed"
+            };
+            log_event(
+                LogLevel::Warn,
+                LogTopic::App,
+                event,
+                &[("detail", detail.as_str())],
+            );
+            if timed_out {
                 Err(MEASURE_TIMEOUT_TEXT.to_string())
             } else {
-                log_event(
-                    LogLevel::Warn,
-                    LogTopic::App,
-                    "signer_measure_failed",
-                    &[("detail", detail.as_str())],
-                );
                 Err(detail)
             }
         }
