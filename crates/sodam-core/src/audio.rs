@@ -1653,7 +1653,11 @@ fn follow_default_output(
     *stream_error = candidate_errors;
     let Some(resume) = resume else {
         // 没在播（已停止 / 已播完）：换好输出即可，下一次装载直接用新设备。
-        *current_path = None;
+        // 但同拍排着 pending Seek 时要留住路径，否则下一条 Seek 找不到缓存重建。
+        let seek_pending = state.lock().map(|snap| snap.seek_pending).unwrap_or(false);
+        if !seek_pending {
+            *current_path = None;
+        }
         *output = Some(new_output);
         return true;
     };
@@ -1842,6 +1846,66 @@ mod tests {
         );
     }
 
+    /// ReconfigureAudio 与 pending Seek 同拍、player 已空时：必须留住当前曲目路径，
+    /// 否则下一条 Seek 因找不到缓存而报「当前曲目没有可重新打开的缓存」。
+    #[test]
+    fn output_switch_keeps_current_path_when_seek_pending() {
+        let mut stream_error: OutputErrors = Arc::new(Mutex::new(None));
+        let mut open = move |_errors: OutputErrors| Ok(fake_output_with_id(Some("new")));
+        let mut output = Some(fake_output_with_id(Some("old")));
+        let mut player = None;
+        let mut current_path = Some(PathBuf::from("song.m4a"));
+        let mut watchdog = OutputWatchdog::new(std::time::Instant::now());
+        let state = Arc::new(Mutex::new(PlaybackSnapshot {
+            seek_pending: true,
+            ..Default::default()
+        }));
+
+        assert!(follow_default_output(
+            &mut output,
+            &mut player,
+            &mut current_path,
+            &mut watchdog,
+            &state,
+            &mut stream_error,
+            &mut open,
+        ));
+        assert_eq!(
+            output
+                .as_ref()
+                .and_then(|output| output.selected_device_id()),
+            Some("new")
+        );
+        assert_eq!(
+            current_path,
+            Some(PathBuf::from("song.m4a")),
+            "pending Seek 时不能清掉当前曲目路径"
+        );
+    }
+
+    /// 没有 pending Seek 时，空播放器的输出切换仍按原语义清掉路径。
+    #[test]
+    fn output_switch_clears_current_path_without_pending_seek() {
+        let mut stream_error: OutputErrors = Arc::new(Mutex::new(None));
+        let mut open = move |_errors: OutputErrors| Ok(fake_output_with_id(Some("new")));
+        let mut output = Some(fake_output_with_id(Some("old")));
+        let mut player = None;
+        let mut current_path = Some(PathBuf::from("song.m4a"));
+        let mut watchdog = OutputWatchdog::new(std::time::Instant::now());
+        let state = Arc::new(Mutex::new(PlaybackSnapshot::default()));
+
+        assert!(follow_default_output(
+            &mut output,
+            &mut player,
+            &mut current_path,
+            &mut watchdog,
+            &state,
+            &mut stream_error,
+            &mut open,
+        ));
+        assert_eq!(current_path, None, "无 pending Seek 时按原语义清空路径");
+    }
+
     #[test]
     fn reconfigure_reports_completion_for_empty_player() {
         let (player, _source) = rodio::Player::new();
@@ -1909,6 +1973,7 @@ mod tests {
         }
         assert_eq!(opens.load(Ordering::SeqCst), 2, "设置变化必须重开输出");
         let snap = wait_for(&engine, |snap| snap.position_seconds > 0.0);
+        assert!(snap.position_seconds > 0.0, "重开输出后进度没有前进");
         assert!(snap.playing && snap.error.is_empty());
     }
 
