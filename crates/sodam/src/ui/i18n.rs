@@ -1231,7 +1231,10 @@ mod tests {
         use crate::views::settings::AUDIO_BACKEND_LABEL_KEYS;
         use crate::views::settings::AUDIO_RATE_LABEL_KEYS;
 
+        #[cfg(target_os = "linux")]
         let mut keys: Vec<&'static str> = AUDIO_RATE_LABEL_KEYS.to_vec();
+        #[cfg(not(target_os = "linux"))]
+        let keys: Vec<&'static str> = AUDIO_RATE_LABEL_KEYS.to_vec();
         #[cfg(target_os = "linux")]
         keys.extend(AUDIO_BACKEND_LABEL_KEYS);
 
