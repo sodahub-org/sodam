@@ -38,24 +38,37 @@ pub enum BackendChoice {
     Alsa,
 }
 
-/// 按环境变量优先级和字段容错规则归一配置，并把结果写入开流侧全局状态。
-/// 实际生效值通过 `backend()` / `sample_rate()` 读取。
-pub fn configure(backend: &str, sample_rate: u32) {
-    let (backend, rate) = normalize(backend, sample_rate);
+/// 应用环境变量覆盖并写入开流侧全局状态；不碰配置文件字段。
+fn store(backend: &str, sample_rate: u32) {
     // `SODAM_AUDIO_BACKEND` 只在 Linux 参与开流；其它平台保留配置文件原值，
     // 避免环境变量把隐藏字段改写到 config.json。
     let backend = if cfg!(target_os = "linux") {
         env_backend_override()
             .map(|choice| choice.as_key().to_string())
-            .unwrap_or(backend)
+            .unwrap_or_else(|| backend.to_string())
     } else {
-        backend
+        backend.to_string()
     };
-    let rate = env_rate_override().unwrap_or(rate);
+    let rate = env_rate_override().unwrap_or(sample_rate);
     if let Ok(mut slot) = BACKEND.write() {
         *slot = backend;
     }
     SAMPLE_RATE.store(rate, Ordering::SeqCst);
+}
+
+/// 按环境变量优先级和字段容错规则归一配置，并把结果写入开流侧全局状态。
+/// 实际生效值通过 `backend()` / `sample_rate()` 读取。
+pub fn configure(backend: &str, sample_rate: u32) {
+    let (backend, rate) = normalize(backend, sample_rate);
+    store(&backend, rate);
+}
+
+/// 归一用户配置字段并应用开流侧配置；启动、热重载、设置页回写共用。
+pub fn apply(backend: &mut String, sample_rate: &mut u32) {
+    let (normalized_backend, normalized_rate) = normalize(backend, *sample_rate);
+    *backend = normalized_backend;
+    *sample_rate = normalized_rate;
+    store(backend, *sample_rate);
 }
 
 /// 归一用户配置字段（不读环境变量），供启动、热重载和设置页回写共用。
@@ -191,6 +204,15 @@ mod tests {
         assert_eq!(parse_supported_rate("192000"), Some(192_000));
         assert_eq!(parse_supported_rate("99999"), None);
         assert_eq!(parse_supported_rate("auto"), None);
+    }
+
+    #[test]
+    fn normalize_config_fields() {
+        assert_eq!(
+            normalize("  PipeWire ", 12_345),
+            ("pipewire".to_string(), DEFAULT_SAMPLE_RATE)
+        );
+        assert_eq!(normalize("bogus", 44_100), ("auto".to_string(), 44_100));
     }
 
     #[test]
