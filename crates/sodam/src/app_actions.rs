@@ -1025,14 +1025,13 @@ impl Root {
                         }
                         // 引擎把错误清掉了（例如重配成功）：只收掉自己写到播放栏的那条，
                         // 别误伤同一位置上的播放失败/落闸提示。
-                        if engine_error_cleared {
-                            let shown_engine_error = root.engine_error_shown.take();
-                            if shown_engine_error.is_some()
-                                && shown_engine_error.as_deref() == root.playback_error.as_deref()
-                            {
-                                root.playback_error = None;
-                                cx.notify();
-                            }
+                        if engine_error_cleared
+                            && clear_shown_engine_error(
+                                &mut root.engine_error_shown,
+                                &mut root.playback_error,
+                            )
+                        {
+                            cx.notify();
                         }
                         if snap.playing || root.pending_track.is_some() {
                             cx.notify();
@@ -1275,10 +1274,13 @@ impl Root {
     /// 设置页「音频输出方式」：立即写配置并重建输出，从原位置续播，不重建会话。
     #[cfg(target_os = "linux")]
     pub fn set_audio_backend(&mut self, backend: &str, cx: &mut Context<Self>) {
-        let (backend, rate) =
-            sodam_core::audio_config::configure(backend, self.settings.audio_sample_rate);
-        self.settings.audio_backend = backend;
-        self.settings.audio_sample_rate = rate;
+        self.settings.audio_backend = sodam_core::audio_config::parse_backend(Some(backend))
+            .as_key()
+            .to_string();
+        let _ = sodam_core::audio_config::configure(
+            &self.settings.audio_backend,
+            self.settings.audio_sample_rate,
+        );
         self.engine.reconfigure_audio();
         self.save_settings();
         let label =
@@ -1297,10 +1299,14 @@ impl Root {
 
     /// 设置页「输出采样率」：立即写配置并重建输出，从原位置续播，不重建会话。
     pub fn set_audio_sample_rate(&mut self, rate: u32, cx: &mut Context<Self>) {
-        let (backend, rate) =
-            sodam_core::audio_config::configure(&self.settings.audio_backend, rate);
-        self.settings.audio_backend = backend;
+        if !sodam_core::audio_config::SUPPORTED_RATES.contains(&rate) {
+            return;
+        }
         self.settings.audio_sample_rate = rate;
+        let _ = sodam_core::audio_config::configure(
+            &self.settings.audio_backend,
+            self.settings.audio_sample_rate,
+        );
         self.engine.reconfigure_audio();
         self.save_settings();
         let label = if rate % 1000 == 0 {
@@ -6300,13 +6306,18 @@ impl Root {
         // 签名服务在热重载里被换（PR #348 三轮审查，diff 外 Major）：在途装载
         // 失败回来时按「请求发起时的签名身份」比对（四审 L4460），换过就只能
         // 当过期结论丢掉——这里不需要额外的纪元计数。
-        // 音频输出与启动共用归一规则：env 覆盖、非法值回退，界面显示即为实际生效值。
-        let (audio_backend, audio_rate) = sodam_core::audio_config::configure(
+        // 音频输出与启动共用归一规则：非法值回退；env 覆盖只在开流时生效，不写回配置。
+        incoming.audio_backend =
+            sodam_core::audio_config::parse_backend(Some(&incoming.audio_backend))
+                .as_key()
+                .to_string();
+        if !sodam_core::audio_config::SUPPORTED_RATES.contains(&incoming.audio_sample_rate) {
+            incoming.audio_sample_rate = sodam_core::audio_config::DEFAULT_SAMPLE_RATE;
+        }
+        let _ = sodam_core::audio_config::configure(
             &incoming.audio_backend,
             incoming.audio_sample_rate,
         );
-        incoming.audio_backend = audio_backend;
-        incoming.audio_sample_rate = audio_rate;
         self.settings = incoming.clone();
 
         // 主题：与 `set_ui_theme*` 同一套应用逻辑（认不得的值回到跟随系统），不落盘。
@@ -6768,6 +6779,23 @@ fn finished_event_is_current(
         *last_finished_seq = finished_seq;
     }
     current
+}
+
+/// 引擎清掉错误时，只有播放栏仍然显示着同一条引擎提示才清空；
+/// 期间被播放失败/落闸提示覆盖过就不动它。
+fn clear_shown_engine_error(
+    engine_error_shown: &mut Option<String>,
+    playback_error: &mut Option<String>,
+) -> bool {
+    let Some(shown) = engine_error_shown.take() else {
+        return false;
+    };
+    if playback_error.as_deref() == Some(shown.as_str()) {
+        *playback_error = None;
+        true
+    } else {
+        false
+    }
 }
 
 /// 这次扫盘的结果还能不能落回状态：档位没变，而且它是最新发起的那次。
@@ -8127,14 +8155,35 @@ fn cubic_bezier_ease_out(x: f32) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::{
-        cache_upgrade_log_parts, current_cover_url, line_undergoing_reveal, lyrics_idle_wait,
-        lyrics_near_next_line, lyrics_resumed, lyrics_scroll_ease, lyrics_tick_plan,
-        retry_current_original_cover, settle_original_cover, LYRICS_TICK_IDLE,
+        cache_upgrade_log_parts, clear_shown_engine_error, current_cover_url,
+        line_undergoing_reveal, lyrics_idle_wait, lyrics_near_next_line, lyrics_resumed,
+        lyrics_scroll_ease, lyrics_tick_plan, retry_current_original_cover, settle_original_cover,
+        LYRICS_TICK_IDLE,
     };
     use sodam_core::cover::CoverOutcome;
     use sodam_core::models::{LyricLine, LyricWord, TrackItem};
     use sodam_core::upgrade::NotImprovedReason;
     use std::path::PathBuf;
+
+    #[test]
+    fn clears_only_the_engine_error_that_is_still_shown() {
+        let mut shown = Some("音频输出重配失败，已保留当前输出。".to_string());
+        let mut playback = Some("音频输出重配失败，已保留当前输出。".to_string());
+        assert!(clear_shown_engine_error(&mut shown, &mut playback));
+        assert!(playback.is_none());
+        assert!(shown.is_none());
+
+        let mut shown = Some("音频输出重配失败，已保留当前输出。".to_string());
+        let mut playback = Some("这一轮没有能播的歌了".to_string());
+        assert!(!clear_shown_engine_error(&mut shown, &mut playback));
+        assert_eq!(playback.as_deref(), Some("这一轮没有能播的歌了"));
+        assert!(shown.is_none());
+
+        let mut shown = None;
+        let mut playback = Some("保留".to_string());
+        assert!(!clear_shown_engine_error(&mut shown, &mut playback));
+        assert_eq!(playback.as_deref(), Some("保留"));
+    }
 
     #[test]
     fn press_keeps_only_the_slider_under_the_pointer() {

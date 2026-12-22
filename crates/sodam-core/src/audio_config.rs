@@ -15,6 +15,10 @@ pub const DEFAULT_BACKEND: &str = "auto";
 pub const DEFAULT_SAMPLE_RATE: u32 = 48_000;
 pub const SUPPORTED_RATES: [u32; 4] = [44_100, 48_000, 96_000, 192_000];
 
+pub fn default_backend() -> String {
+    DEFAULT_BACKEND.to_string()
+}
+
 pub fn default_sample_rate() -> u32 {
     DEFAULT_SAMPLE_RATE
 }
@@ -114,10 +118,12 @@ pub fn parse_backend(value: Option<&str>) -> BackendChoice {
 }
 
 pub fn is_known_backend(value: &str) -> bool {
-    matches!(
-        value.trim().to_ascii_lowercase().as_str(),
-        "auto" | "pipewire" | "alsa"
-    )
+    let trimmed = value.trim();
+    trimmed.eq_ignore_ascii_case(DEFAULT_BACKEND)
+        || matches!(
+            parse_backend(Some(trimmed)),
+            BackendChoice::PipeWire | BackendChoice::Alsa
+        )
 }
 
 impl BackendChoice {
@@ -182,5 +188,25 @@ mod tests {
         let (backend, rate) = configure("pipewire", 96_000);
         assert_eq!(backend, "pipewire");
         assert_eq!(rate, 96_000);
+    }
+
+    #[test]
+    fn configure_env_overrides_valid_values() {
+        let _lock = crate::env_test_lock();
+        let _backend = crate::EnvGuard::set("SODAM_AUDIO_BACKEND", std::ffi::OsStr::new("alsa"));
+        let _rate = crate::EnvGuard::set("SODAM_AUDIO_RATE", std::ffi::OsStr::new("96000"));
+        let (backend, rate) = configure("pipewire", 44_100);
+        assert_eq!(backend, "alsa");
+        assert_eq!(rate, 96_000);
+    }
+
+    #[test]
+    fn configure_ignores_invalid_env() {
+        let _lock = crate::env_test_lock();
+        let _backend = crate::EnvGuard::set("SODAM_AUDIO_BACKEND", std::ffi::OsStr::new("bogus"));
+        let _rate = crate::EnvGuard::set("SODAM_AUDIO_RATE", std::ffi::OsStr::new("99999"));
+        let (backend, rate) = configure("pipewire", 44_100);
+        assert_eq!(backend, "pipewire");
+        assert_eq!(rate, 44_100);
     }
 }

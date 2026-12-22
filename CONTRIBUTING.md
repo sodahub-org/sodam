@@ -35,6 +35,7 @@ scripts/run.sh     # 启动 GUI（带 MemoryMax 护栏）
 - 一律用上面三个脚本，不要裸跑 `cargo build` 做全量 release；
 - 编译时不跑 GUI，跑 GUI 时不编译；
 - 卡顿时先看 `journalctl -k | grep -iE "drm|flip_done|oom"`。
+- Linux 原生 PipeWire 真机用例：`cargo test -p sodam-core --features pipewire pipewire_ -- --ignored`（`sodam-core` 默认不启用 `pipewire` feature，不带 `--features pipewire` 时这两个 `#[ignore]` 用例会被整个 cfg 掉）。
 
 ## 代码结构
 

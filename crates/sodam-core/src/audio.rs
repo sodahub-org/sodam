@@ -66,8 +66,8 @@ pub struct PlaybackSnapshot {
     pub preview: bool,
     /// 最近一次错误（设备不可用、解码失败…），UI 直接展示
     pub error: String,
-    /// 这条错误是否只是非致命提示（重配失败但旧输出还在播）。
-    pub error_keep_playing: bool,
+    /// 这条错误只是暂时性输出问题（重配失败/暂时没有设备），输出恢复后可清掉。
+    pub(crate) error_keep_playing: bool,
     /// 错误序号：每次写入或清除错误 +1，暂停时也能让心跳发现新错误。
     /// 只给心跳比新旧；别拿整份快照做相等判断。
     pub error_seq: u64,
@@ -130,7 +130,6 @@ pub(crate) enum StreamFailure {
 pub(crate) type OutputErrors = Arc<Mutex<Option<StreamFailure>>>;
 
 /// 实际出声的输出实现；`Rodio` 是 rodio/cpal sink，`PipeWire` 是 Linux 原生流。
-#[allow(dead_code)]
 enum OutputSink {
     Rodio(rodio::MixerDeviceSink),
     #[cfg(all(target_os = "linux", feature = "pipewire"))]
@@ -448,7 +447,7 @@ fn clear_error(snap: &mut PlaybackSnapshot) {
     }
 }
 
-/// 输出重配成功后只收掉“非致命提示”，别把解码失败/装载失败一并抹了。
+/// 输出重配成功后只收掉输出类提示，别把解码失败/装载失败一并抹了。
 fn clear_nonfatal_error(state: &Arc<Mutex<PlaybackSnapshot>>) {
     if let Ok(mut snap) = state.lock() {
         if snap.error_keep_playing {
@@ -463,8 +462,8 @@ fn set_error(state: &Arc<Mutex<PlaybackSnapshot>>, message: String) {
     }
 }
 
-/// 非致命提示：只写错误行，不改播放/完成状态。
-/// 用于“设置已保存，但切换失败、旧输出仍在播”的路径。
+/// 输出类错误：只写错误行，不改播放/完成状态。
+/// 用于“设置已保存但切换失败、旧输出仍在播”或“暂时没有可用输出”的路径。
 fn set_error_keep_playing(state: &Arc<Mutex<PlaybackSnapshot>>, message: String) {
     if let Ok(mut snap) = state.lock() {
         snap.error = message;
@@ -789,7 +788,7 @@ impl OutputWatchdog {
 }
 
 /// 探测系统默认输出设备的稳定 ID（`None` = 现在拿不到默认设备）。
-pub(crate) fn probe_default_output_id() -> Option<String> {
+fn probe_default_output_id() -> Option<String> {
     use rodio::cpal::traits::DeviceTrait;
 
     default_output_device()?.id().ok().map(|id| id.to_string())
@@ -1170,7 +1169,7 @@ fn audio_thread(
         }
         Err(err) => {
             log_engine_failure("音频设备不可用", &err);
-            set_error(&state, "找不到可用的音频设备。".to_string());
+            set_error_keep_playing(&state, "找不到可用的音频设备。".to_string());
             None
         }
     };
@@ -1600,13 +1599,11 @@ fn audio_thread(
                         Ok(device) => {
                             device_watcher.align_after_open(device.selected_device_id(), baseline);
                             output = Some(device);
-                            if let Ok(mut snap) = state.lock() {
-                                clear_error(&mut snap);
-                            }
+                            clear_nonfatal_error(&state);
                         }
                         Err(err) => {
                             log_engine_failure("重配音频输出失败", &err);
-                            set_error(&state, "找不到可用的音频设备。".to_string());
+                            set_error_keep_playing(&state, "找不到可用的音频设备。".to_string());
                         }
                     }
                 } else {
@@ -2027,7 +2024,7 @@ mod tests {
             snap.error, "找不到可用的音频设备。",
             "没有旧输出时不能谎称已保留当前输出"
         );
-        assert!(!snap.error_keep_playing);
+        assert!(snap.error_keep_playing);
     }
 
     #[test]
@@ -2894,6 +2891,72 @@ mod tests {
             resume.position,
             std::time::Duration::from_secs_f64(0.03),
             "第一帧之前要按快照里的小 seek 目标续播"
+        );
+    }
+
+    fn drain_mixer(source: &mut rodio::mixer::MixerSource, frames: usize) {
+        for _ in 0..frames * 2 {
+            let _ = source.next();
+        }
+    }
+
+    #[test]
+    fn sync_progress_subtracts_nonzero_latency() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.wav");
+        std::fs::write(&path, test_wav(30)).unwrap();
+
+        let channels = rodio::ChannelCount::new(2).expect("2 channels");
+        let rate = rodio::SampleRate::new(8_000).expect("8kHz");
+        let (mixer, mut source) = rodio::mixer::mixer(channels, rate);
+        let player = rebuild_player_at(&mixer, &path, std::time::Duration::ZERO, 1.0, false)
+            .expect("重建应该成功");
+        // 拉 0.5 秒（8kHz 立体声 = 4000 帧）进输出缓冲。
+        drain_mixer(&mut source, 4_000);
+        let position = player.get_pos().as_secs_f64();
+        assert!(
+            (position - 0.5).abs() < 0.05,
+            "拉取后 get_pos 应接近 0.5 秒：{position}"
+        );
+
+        let state = Arc::new(Mutex::new(PlaybackSnapshot::default()));
+        sync_progress(&state, &player, std::time::Duration::from_millis(200));
+        let snap = state.lock().unwrap();
+        assert!(
+            (snap.position_seconds - 0.3).abs() < 0.05,
+            "进度没有扣掉 200ms 延迟：{}",
+            snap.position_seconds
+        );
+    }
+
+    #[test]
+    fn sync_progress_and_resume_point_never_go_negative() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.wav");
+        std::fs::write(&path, test_wav(30)).unwrap();
+
+        let channels = rodio::ChannelCount::new(2).expect("2 channels");
+        let rate = rodio::SampleRate::new(8_000).expect("8kHz");
+        let (mixer, mut source) = rodio::mixer::mixer(channels, rate);
+        let player = rebuild_player_at(&mixer, &path, std::time::Duration::ZERO, 1.0, false)
+            .expect("重建应该成功");
+        drain_mixer(&mut source, 4_000);
+
+        let state = Arc::new(Mutex::new(PlaybackSnapshot::default()));
+        sync_progress(&state, &player, std::time::Duration::from_secs(1));
+        let snap = state.lock().unwrap();
+        assert_eq!(snap.position_seconds, 0.0, "大延迟不能把进度条写成负数");
+
+        let state = Arc::new(Mutex::new(PlaybackSnapshot {
+            position_seconds: 0.03,
+            ..Default::default()
+        }));
+        let resume = resume_point(&Some(player), &state, std::time::Duration::from_secs(1))
+            .expect("有播放器就该有续播点");
+        assert_eq!(
+            resume.position,
+            std::time::Duration::from_secs_f64(0.03),
+            "延迟盖过 get_pos 时要退回快照里的目标位置"
         );
     }
 

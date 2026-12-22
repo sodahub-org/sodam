@@ -57,6 +57,16 @@ jobs:
       - name: Test
         run: cargo test --locked --workspace
 
+      # 工作区命令会把 sodam 的 pipewire feature 合并进 sodam-core；
+      # 单独守住「库默认不启用 PipeWire」与「启用 PipeWire」两种组合。
+      - name: Check sodam-core without pipewire feature
+        if: matrix.arch == 'x86_64'
+        run: cargo check -p sodam-core --locked
+
+      - name: Test sodam-core with pipewire feature
+        if: matrix.arch == 'x86_64'
+        run: cargo test -p sodam-core --features pipewire --locked
+
   test-macos:
     name: macOS arm64
     runs-on: macos-15

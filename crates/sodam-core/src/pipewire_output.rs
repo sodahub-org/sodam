@@ -14,12 +14,12 @@ use std::{
     time::{Duration, Instant},
 };
 
-use libspa_sys as spa_sys;
 use pipewire as pw;
 use pw::{properties::properties, spa};
 use spa::{
     param::audio::{AudioFormat, AudioInfoRaw},
     pod::{serialize::PodSerializer, Pod, Property, Value as PodValue},
+    sys as spa_sys,
     utils::Direction,
 };
 
@@ -33,6 +33,20 @@ const CHANNELS: u32 = 2;
 const SAMPLE_BYTES: usize = std::mem::size_of::<f32>();
 const STRIDE: usize = SAMPLE_BYTES * CHANNELS as usize;
 const INIT_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// PipeWire 的 `delay` 单位是 ticks，rate = num/denom（通常 1/sample_rate）。
+fn latency_ns_from_ticks(delay_ticks: i64, rate_num: u32, rate_denom: u32) -> i64 {
+    if rate_denom == 0 {
+        return 0;
+    }
+    let seconds = delay_ticks as f64 * rate_num as f64 / rate_denom as f64;
+    (seconds * 1_000_000_000.0).max(0.0) as i64
+}
+
+/// 按采样率算 20ms 的 buffer 字节数。
+fn buffer_bytes_for_rate(rate: u32) -> i32 {
+    ((rate as usize / 50) * STRIDE) as i32
+}
 
 static PW_INIT: Once = Once::new();
 static UNAVAILABLE: AtomicBool = AtomicBool::new(false);
@@ -221,6 +235,8 @@ fn open_output_inner(errors: OutputErrors) -> Result<AudioOutput, pw::Error> {
     // Mixer 没有输入源时会把自己从 Player 里摘掉；塞一个无声源保活。
     mixer.add(rodio::source::Zero::new(channels, sample_rate));
 
+    // SAFETY: `ThreadLoopRc::new` 拉起独立 loop 线程；线程归 `LoopRc` 所有，
+    // 成功时由 `PipeWireSink::drop` / 失败路径先 stop 再停线程，不会在 loop 运行时释放对象。
     let loop_ = unsafe { pw::thread_loop::ThreadLoopRc::new(Some("sodam-pipewire"), None)? };
     let data = Arc::new(StreamData {
         source: Arc::new(Mutex::new(source)),
@@ -251,9 +267,7 @@ fn open_output_inner(errors: OutputErrors) -> Result<AudioOutput, pw::Error> {
                 if let Ok(time) = stream.time() {
                     let rate = time.rate();
                     if rate.denom > 0 {
-                        // delay 的单位是 ticks，rate = num/denom 通常表示 1/sample_rate。
-                        let seconds = time.delay() as f64 * rate.num as f64 / rate.denom as f64;
-                        let ns = (seconds * 1_000_000_000.0).max(0.0) as i64;
+                        let ns = latency_ns_from_ticks(time.delay(), rate.num, rate.denom);
                         data.latency_ns.store(ns, Ordering::SeqCst);
                     }
                 }
@@ -313,7 +327,7 @@ fn open_output_inner(errors: OutputErrors) -> Result<AudioOutput, pw::Error> {
         .into_inner();
 
         // 显式协商 20ms buffer，避免默认 buffer 过大导致启动预填充把歌词位置抢前。
-        let buffer_bytes = ((rate as usize / 50) * STRIDE) as i32;
+        let buffer_bytes = buffer_bytes_for_rate(rate);
         let buffer_values = PodSerializer::serialize(
             Cursor::new(Vec::new()),
             &PodValue::Object(spa::pod::Object {
@@ -380,10 +394,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn constants_describe_f32le_stereo() {
-        assert_eq!(SAMPLE_BYTES, 4);
-        assert_eq!(STRIDE, 8);
-        assert_eq!(CHANNELS, 2);
+    fn latency_and_buffer_math() {
+        assert_eq!(latency_ns_from_ticks(48_000, 1, 48_000), 1_000_000_000);
+        assert_eq!(latency_ns_from_ticks(24_000, 1, 48_000), 500_000_000);
+        assert_eq!(latency_ns_from_ticks(-10, 1, 48_000), 0);
+        assert_eq!(latency_ns_from_ticks(100, 1, 0), 0);
+        assert_eq!(buffer_bytes_for_rate(44_100), 7_056);
+        assert_eq!(buffer_bytes_for_rate(48_000), 7_680);
+        assert_eq!(buffer_bytes_for_rate(192_000), 30_720);
     }
 
     fn test_stream_data() -> StreamData {

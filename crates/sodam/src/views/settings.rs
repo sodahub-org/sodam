@@ -452,7 +452,7 @@ fn audio_output_section(root: &Root, cx: &mut Context<Root>) -> Vec<AnyElement> 
     {
         use sodam_core::audio_config::BackendChoice;
 
-        let backend = sodam_core::audio_config::parse_backend(Some(&root.settings.audio_backend));
+        let backend = sodam_core::audio_config::backend();
         let backend_rows = [
             (
                 BackendChoice::Auto,
@@ -502,7 +502,7 @@ fn audio_output_section(root: &Root, cx: &mut Context<Root>) -> Vec<AnyElement> 
                 format!("audio-rate-{value}"),
                 root.tr(title),
                 root.tr(hint),
-                value == root.settings.audio_sample_rate,
+                value == sodam_core::audio_config::sample_rate(),
                 !rate_env,
                 cx.listener(move |root, _event: &ClickEvent, _window, cx| {
                     root.set_audio_sample_rate(value, cx);
@@ -1956,7 +1956,7 @@ mod tests {
             .iter()
             .map(|(rate, _, _)| *rate)
             .collect();
-        assert_eq!(shown, sodam_core::audio_config::SUPPORTED_RATES);
+        assert_eq!(shown, vec![44_100, 48_000, 96_000, 192_000]);
     }
 
     fn usage(bytes: u64, files: usize, songs: usize, incomplete: bool) -> CacheUsage {

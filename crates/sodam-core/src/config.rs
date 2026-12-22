@@ -188,7 +188,7 @@ pub struct Settings {
     pub quality_source: crate::quality::QualitySource,
     /// Linux 音频输出方式：`auto`（默认，优先 PipeWire 失败回退 ALSA）/ `pipewire` / `alsa`。
     /// 非 Linux 平台保留字段但不生效。
-    #[serde(default)]
+    #[serde(default = "crate::audio_config::default_backend")]
     pub audio_backend: String,
     /// 输出采样率：`44100` / `48000` / `96000` / `192000`。
     /// 默认 48000；开流时应用，改动会重建输出并从原位置续播。
@@ -636,7 +636,10 @@ fn sanitize_config_value(value: &mut serde_json::Value) -> Vec<String> {
     // 放过去会让整份配置解析失败（#185）。
     let is_f32 = |value: &serde_json::Value| serde_json::from_value::<f32>(value.clone()).is_ok();
     let is_u64 = |value: &serde_json::Value| serde_json::from_value::<u64>(value.clone()).is_ok();
-    let is_u32 = |value: &serde_json::Value| serde_json::from_value::<u32>(value.clone()).is_ok();
+    let is_supported_rate = |value: &serde_json::Value| {
+        serde_json::from_value::<u32>(value.clone())
+            .is_ok_and(|rate| crate::audio_config::SUPPORTED_RATES.contains(&rate))
+    };
     let is_known_backend = |value: &serde_json::Value| {
         value
             .as_str()
@@ -688,7 +691,7 @@ fn sanitize_config_value(value: &mut serde_json::Value) -> Vec<String> {
     }
     drop_unless("audio_cache_limit_mb", &is_u64);
     drop_unless("audio_backend", &is_known_backend);
-    drop_unless("audio_sample_rate", &is_u32);
+    drop_unless("audio_sample_rate", &is_supported_rate);
     drop_unless("active_signer", &is_usize);
     drop_unless("signers", &is_signer_list);
     // 布尔字段（PR #348 四审）：`signer_env_selected` 从 config.json 读，
@@ -2787,6 +2790,29 @@ mod tests {
         assert_eq!(settings.signers.len(), 1);
         assert_eq!(settings.signers[0].url, "https://a.example.com/sign");
         assert_eq!(settings.active_signer, 0);
+    }
+
+    #[test]
+    fn sanitizer_drops_unsupported_audio_values() {
+        let mut value: serde_json::Value = serde_json::from_str(
+            r#"{"cookie":"sessionid_ss=x","audio_backend":"bogus","audio_sample_rate":12345}"#,
+        )
+        .unwrap();
+        let dropped = sanitize_config_value(&mut value);
+        assert!(dropped.contains(&"audio_backend".to_string()));
+        assert!(dropped.contains(&"audio_sample_rate".to_string()));
+        let settings: Settings = serde_json::from_value(value).unwrap();
+        assert_eq!(settings.cookie, "sessionid_ss=x");
+        assert_eq!(settings.audio_backend, "auto");
+        assert_eq!(settings.audio_sample_rate, 48_000);
+
+        let mut ok: serde_json::Value =
+            serde_json::from_str(r#"{"audio_backend":"pipewire","audio_sample_rate":96000}"#)
+                .unwrap();
+        assert!(sanitize_config_value(&mut ok).is_empty());
+        let settings: Settings = serde_json::from_value(ok).unwrap();
+        assert_eq!(settings.audio_backend, "pipewire");
+        assert_eq!(settings.audio_sample_rate, 96_000);
     }
 
     /// 环境变量里的签名地址也要过校验：非法地址不进镜像，也就不会被
