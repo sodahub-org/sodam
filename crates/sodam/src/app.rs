@@ -50,6 +50,8 @@ pub(crate) const RETRY_TEXT: &str = "出现了一点问题，请重试。";
 
 /// 测速超时的文案（i18n key）：词典里要有英文条目，别让英文界面只显示「失败」。
 pub(crate) const SIGNER_MEASURE_TIMEOUT_TEXT: &str = "测速超时：DNS 解析或网络长时间无响应";
+/// 测速专用线程起不来或探测时 panic 的文案（i18n key）：词典里要有英文条目。
+pub(crate) const SIGNER_MEASURE_THREAD_TEXT: &str = "测速没能跑完，请重试";
 
 const COVER_MAILBOX_CAPACITY: usize = MAX_QUEUE;
 
@@ -829,8 +831,9 @@ pub struct Root {
     pub contributors: ContributorsState<Arc<Image>>,
     /// 签名服务面板展开态（#321）：行默认收起，点「签名服务」行展开。
     pub(crate) settings_signers_open: bool,
-    /// 「全部测速」进行中（#321）：期间面板按钮禁用；逐个测完一拍一拍回写，
-    /// 单行测速靠 `signer_latency` 的在测去重自然互斥。
+    /// 「全部测速」进行中（#321）：期间「全部测速」按钮换成「测速中…」，
+    /// 不可重复触发；分波限并发、错峰发起，测完一条回写一条，单行测速靠
+    /// `signer_latency` 的在测去重自然互斥。
     pub(crate) signer_bulk_testing: bool,
     /// 测延时结果的会话内缓存（#321）：URL → None=在测 / Some(Ok(毫秒)) / Some(Err(原因))。
     /// 只活在本会话，不落盘；账号/服务列表变化时不清（结果是即时测出的，本来就短命）。
@@ -1558,8 +1561,8 @@ impl Root {
                 // 固定锚点：截图核对菜单样式时不必真的点中徽章。
                 "quality" => root.quality_menu = Some(gpui::point(px(320.0), px(420.0))),
                 // 设置页签名服务面板（#321）：展开即可截图核对列表与表单。
-                // `signers-test` 额外触发一次「全部测速」（顺序逐个、带间隔，
-                // 开发自查用），仅在显式设置环境变量时生效。
+                // `signers-test` 额外触发一次「全部测速」（分波限并发、错峰
+                // 发起，开发自查用），仅在显式设置环境变量时生效。
                 "signers" => root.settings_signers_open = true,
                 "signers-test" => {
                     root.settings_signers_open = true;
