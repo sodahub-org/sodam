@@ -44,8 +44,7 @@ use std::time::SystemTime;
 use super::{
     apply_verify_window_result, status_label, verify_window_step, BatchUpgradeProgress, LoginState,
     Nav, QueueOrigin, Root, SceneModesOrigin, SceneModesState, VerifyWindowState, VerifyWindowStep,
-    QUEUE_STOPPED_TEXT, REMOTE_TEXT, RETRY_TEXT, ROW_BATCH, SAVE_TEXT, SIGNER_MEASURE_THREAD_TEXT,
-    SIGNER_MEASURE_TIMEOUT_TEXT, STARTUP_SAVE_TEXT,
+    QUEUE_STOPPED_TEXT, REMOTE_TEXT, RETRY_TEXT, ROW_BATCH, SAVE_TEXT, STARTUP_SAVE_TEXT,
 };
 
 use sodam_core::queue::{PlayMode, Queue};
@@ -231,79 +230,20 @@ struct RecommendationLoadTicket {
     switch_seq: u64,
 }
 
-/// 签名服务测速线程的名字：抓栈 / 排查卡顿时能认出是谁。
-const SIGNER_PROBE_THREAD_NAME: &str = "sodam-signer-probe";
-
-/// 测速与后台计时器赛跑：ureq 的超时管不住 DNS 解析（解析发生在超时生效
-/// 之前），慢解析会拖住「测速中…」的行。
-///
-/// 探测放专用线程，不放 background executor：阻塞探测会占死 worker，而
-/// `BackgroundExecutor::timer` 的到期任务也要 worker 才能跑，超时兜底就
-/// 派发不出去。线程起不来或探测 panic 都按普通失败收尾；卡住的线程直到
-/// 解析返回才结束，结果弃掉（阻塞解析本身要自定义 resolver，另算）。
-async fn measure_with_ui_timeout<F>(cx: &mut gpui::AsyncApp, probe: F) -> Result<u128, String>
-where
-    F: FnOnce() -> Result<u128, String> + Send + 'static,
-{
-    let (tx, mut rx) = futures_channel::oneshot::channel();
-    // thread::spawn 建线程失败会 panic；Builder 能把失败报上来。和
-    // contributors / audio / settings_writer 同款写法。
-    let spawned = std::thread::Builder::new()
-        .name(SIGNER_PROBE_THREAD_NAME.to_string())
-        .spawn(move || {
-            // 发送端落空说明接收方已经按超时走了，结果本来就要弃掉。
-            let _ = tx.send(probe());
-        });
-    if let Err(err) = spawned {
-        let detail = err.to_string();
-        log_event(
-            LogLevel::Error,
-            LogTopic::App,
-            "thread_spawn_failed",
-            &[
-                ("thread", SIGNER_PROBE_THREAD_NAME),
-                ("detail", detail.as_str()),
-            ],
-        );
-        return Err(SIGNER_MEASURE_THREAD_TEXT.to_string());
-    }
-    // 计时器先到记超时；接收端出错说明探测线程 panic 了，也按失败收尾。
-    match first_of(
-        &mut rx,
-        cx.background_executor()
-            .timer(sodam_core::signers::MEASURE_TIMEOUT),
-    )
-    .await
-    {
-        Some(Ok(result)) => result,
-        // 接收端拿不到结果：探测线程 panic 了。日志里留一笔，别让两种
-        // 失败在排查时看起来一模一样。
-        Some(Err(_)) => {
-            log_event(
-                LogLevel::Warn,
-                LogTopic::App,
-                "thread_panicked",
-                &[("thread", SIGNER_PROBE_THREAD_NAME)],
-            );
-            Err(SIGNER_MEASURE_THREAD_TEXT.to_string())
-        }
-        // 超时只是不再等：探测线程不回收，会一直挂到解析自己返回，服务列表
-        // 很长时线程数就等于条目数。真要给 DNS 兜死限，得给 ureq 挂 resolver。
-        None => Err(SIGNER_MEASURE_TIMEOUT_TEXT.to_string()),
-    }
-}
-
-/// 一条签名服务的探测：跑时延、与 UI 超时赛跑、把结果写回 `signer_latency`。
+/// 一条签名服务的探测：后台跑时延，把结果写回 `signer_latency`。
 ///
 /// 「全部测速」和单行「测速」都走这一条路径——发起时机不同，探测与回写
 /// 必须一模一样，别养出两个版本。
+///
+/// 阻塞调用放 `background_spawn`，不占 UI 线程；DNS 卡住时由 core 的
+/// resolver 在 `DNS_TIMEOUT` 内收手（建连由 `MEASURE_TIMEOUT` 兜底），
+/// 不需要 UI 侧再和计时器赛跑。
 async fn run_signer_probe(this: gpui::WeakEntity<Root>, cx: &mut gpui::AsyncApp, url: String) {
     let probe_url = url.clone();
-    let result = measure_with_ui_timeout(cx, move || {
-        sodam_core::signers::measure_signer_latency(&probe_url)
-    })
-    .await;
-    let result = result.map(|ms| ms as u64);
+    let result = cx
+        .background_spawn(async move { sodam_core::signers::measure_signer_latency(&probe_url) })
+        .await
+        .map(|ms| ms as u64);
     let _ = this.update(cx, |root, cx| {
         root.signer_latency.insert(url, Some(result));
         cx.notify();
@@ -662,11 +602,11 @@ impl Root {
     /// `signer_latency` 的在测去重（在测中不重复发起），失败的行标「失败」
     /// 但不中断其余服务；全部结束后解除进行中，期间再次点击直接忽略。
     ///
-    /// 分波而不是一条一条等：前面几条慢或没反应时，后面的行不用干等满
-    /// N × MEASURE_TIMEOUT；最坏等待压到「波数 × 超时」。波宽与错峰的取法
-    /// 见两个常量的注释。
+    /// 分波而不是一条一条等：前面几条慢或没反应时，后面的行不用干等满整轮。
+    /// 波宽与错峰的取法见两个常量的注释。
     ///
-    /// 每条测速仍与 `MEASURE_TIMEOUT` 赛跑，机制见 `measure_with_ui_timeout`。
+    /// DNS 卡住在 `DNS_TIMEOUT` 内失败，建连由 `MEASURE_TIMEOUT` 兜底；
+    /// 不再靠 UI 侧计时器竞速。
     pub fn measure_all_signers(&mut self, cx: &mut Context<Self>) {
         if self.signer_bulk_testing {
             return;
@@ -728,7 +668,7 @@ impl Root {
 
     /// 测一条签名服务的延时（#321）：手动触发，同一地址在测中不重复发起，
     /// 不自动轮询、不并发轰炸。结果缓存在会话内（`signer_latency`），不落盘。
-    /// UI 等待与后台计时器赛跑（见 `measure_with_ui_timeout`）。
+    /// 探测在后台线程跑，阻塞不占 UI；DNS 解析由 core 的 resolver 限时。
     pub fn measure_signer_latency(&mut self, url: String, cx: &mut Context<Self>) {
         let url = url.trim().to_string();
         if url.is_empty() || matches!(self.signer_latency.get(&url), Some(None)) {

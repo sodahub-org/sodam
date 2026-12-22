@@ -10,6 +10,7 @@ pub mod config;
 pub mod config_watch;
 pub mod contributors;
 pub mod cover;
+pub mod deadline;
 pub mod decode;
 pub mod drag_session;
 pub mod failure;

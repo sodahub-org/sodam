@@ -95,9 +95,8 @@ impl Language {
             "已过期" => "Expired",
             "失败" => "Failed",
             "测速超时：DNS 解析或网络长时间无响应" => {
-                "Measure timeout: DNS resolution or no response"
+                "Speed test timed out: DNS lookup failed or the network isn't responding"
             }
-            "测速没能跑完，请重试" => "Signer speed test didn't finish. Try again.",
             "正在保存…" => "Saving…",
             "已配置登录与签名服务，可以去「搜索」或「推荐」了" => "Signed in and signer ready. Try Discover or Search.",
             "还没配好：请在「设置」里填 Cookie 与签名服务地址（或设 SODA_COOKIE / QISHUI_SIGNER_URL）" => "Not ready: set Cookie and signer URL in Settings (or use SODA_COOKIE / QISHUI_SIGNER_URL).",
@@ -1169,17 +1168,16 @@ mod tests {
     #[test]
     fn failure_text_constants_have_english_entries() {
         use crate::app::{
-            QUEUE_STOPPED_TEXT, REMOTE_TEXT, RETRY_TEXT, SAVE_TEXT, SIGNER_MEASURE_THREAD_TEXT,
-            SIGNER_MEASURE_TIMEOUT_TEXT, STARTUP_SAVE_TEXT,
+            QUEUE_STOPPED_TEXT, REMOTE_TEXT, RETRY_TEXT, SAVE_TEXT, STARTUP_SAVE_TEXT,
         };
+        use sodam_core::signers::MEASURE_TIMEOUT_TEXT;
         for key in [
             REMOTE_TEXT,
             RETRY_TEXT,
             SAVE_TEXT,
             STARTUP_SAVE_TEXT,
             QUEUE_STOPPED_TEXT,
-            SIGNER_MEASURE_TIMEOUT_TEXT,
-            SIGNER_MEASURE_THREAD_TEXT,
+            MEASURE_TIMEOUT_TEXT,
         ] {
             assert_ne!(Language::English.text(key), key, "英文词典缺少这条：{key}");
         }

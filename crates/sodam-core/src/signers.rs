@@ -4,10 +4,16 @@
 //! 内置公共服务常量在 [`crate::config`]（`BUILTIN_COMMUNITY_SIGNER_*`）。
 
 use crate::config::SignerService;
+use crate::deadline::DeadlineResolver;
+use crate::log_outlet::{log_event, LogLevel, LogTopic};
 use std::time::{Duration, Instant};
 
 /// 测延时的超时上限：超过就算失败，不再等。
 pub const MEASURE_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// 测速超时的用户文案（也是 i18n key）：DNS 解析、建连或读写超时都归到这里，
+/// 和普通网络失败分开显示。
+pub const MEASURE_TIMEOUT_TEXT: &str = "测速超时：DNS 解析或网络长时间无响应";
 
 /// 解析不出主机时显示这个占位（也是 i18n key）。
 ///
@@ -236,6 +242,9 @@ pub enum UpsertOutcome {
 /// 先过和表单同一条校验：测速是不经表单、点一下就出网的入口，内网地址、明文
 /// 远程 http、带 userinfo 的地址都在发请求之前返回校验错误（不是超时），
 /// 不会真的去连那台机器。
+///
+/// DNS 解析、建连与读写都各自限时，超时统一返回 [`MEASURE_TIMEOUT_TEXT`]；
+/// 不再依赖 UI 侧计时器竞速。
 pub fn measure_signer_latency(url: &str) -> Result<u128, String> {
     let url = url.trim();
     validate_signer_url(url).map_err(str::to_string)?;
@@ -248,6 +257,11 @@ pub fn measure_signer_latency(url: &str) -> Result<u128, String> {
     let agent = ureq::AgentBuilder::new()
         // 302 也算「配置的端点应答了」，不要追着重定向目标打。
         .redirects(0)
+        // ureq 的整体超时盖不住 DNS 解析，解析另套一层时限。
+        .resolver(DeadlineResolver)
+        // `.timeout()` 盖不住建连（默认 timeout_connect 30 秒且优先于整体 timeout），
+        // 建连也压回 `MEASURE_TIMEOUT` 内。
+        .timeout_connect(MEASURE_TIMEOUT)
         .build();
     let result = agent.get(url).timeout(MEASURE_TIMEOUT).call();
     let elapsed = start.elapsed();
@@ -255,8 +269,47 @@ pub fn measure_signer_latency(url: &str) -> Result<u128, String> {
         Ok(_) => Ok(elapsed.as_millis()),
         // 服务器的 3xx/4xx/5xx 应答也算「应答了」：时延有效。
         Err(ureq::Error::Status(_, _)) => Ok(elapsed.as_millis()),
-        Err(err) => Err(err.to_string()),
+        Err(err) => {
+            let detail = err.to_string();
+            let timed_out = is_timeout_error(&err);
+            let event = if timed_out {
+                "signer_measure_timed_out"
+            } else {
+                "signer_measure_failed"
+            };
+            log_event(
+                LogLevel::Warn,
+                LogTopic::App,
+                event,
+                &[("detail", detail.as_str())],
+            );
+            if timed_out {
+                Err(MEASURE_TIMEOUT_TEXT.to_string())
+            } else {
+                Err(detail)
+            }
+        }
     }
+}
+
+/// 沿错误链找超时：Unix 的 socket 超时可能是 `WouldBlock`，一并按超时算。
+fn is_timeout_error(err: &(dyn std::error::Error + 'static)) -> bool {
+    let mut source = Some(err);
+    while let Some(error) = source {
+        if error
+            .downcast_ref::<std::io::Error>()
+            .is_some_and(|io_error| {
+                matches!(
+                    io_error.kind(),
+                    std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+                )
+            })
+        {
+            return true;
+        }
+        source = std::error::Error::source(error);
+    }
+    false
 }
 
 /// 测速用的端点：剥掉 query 与 fragment（可能带凭据的两段，PR #348 三轮审查）。
@@ -403,6 +456,42 @@ mod tests {
         assert_eq!(mask_token("05f8089b8c5f"), "••••8c5f");
         // 长度按字符数算，不按字节：中文 token 也不会被切成半个字符。
         assert_eq!(mask_token("令牌一二三四五"), "••••二三四五");
+    }
+
+    #[test]
+    fn timeout_error_chain_recognizes_timed_out_and_would_block() {
+        #[derive(Debug)]
+        struct Wrapper(Box<dyn std::error::Error + 'static>);
+
+        impl std::fmt::Display for Wrapper {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("wrapper")
+            }
+        }
+
+        impl std::error::Error for Wrapper {
+            fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+                Some(self.0.as_ref())
+            }
+        }
+
+        let timed_out = Wrapper(Box::new(Wrapper(Box::new(std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            "timed out",
+        )))));
+        assert!(is_timeout_error(&timed_out));
+
+        let would_block = Wrapper(Box::new(std::io::Error::new(
+            std::io::ErrorKind::WouldBlock,
+            "would block",
+        )));
+        assert!(is_timeout_error(&would_block));
+
+        let refused = Wrapper(Box::new(std::io::Error::new(
+            std::io::ErrorKind::ConnectionRefused,
+            "refused",
+        )));
+        assert!(!is_timeout_error(&refused));
     }
 
     #[test]
