@@ -66,7 +66,9 @@ pub struct PlaybackSnapshot {
     pub preview: bool,
     /// 最近一次错误（设备不可用、解码失败…），UI 直接展示
     pub error: String,
-    /// 错误序号：每次写入错误 +1，暂停时也能让心跳发现新错误。
+    /// 这条错误是否只是非致命提示（重配失败但旧输出还在播）。
+    pub error_keep_playing: bool,
+    /// 错误序号：每次写入或清除错误 +1，暂停时也能让心跳发现新错误。
     /// 只给心跳比新旧；别拿整份快照做相等判断。
     pub error_seq: u64,
     /// 当前曲目是否已播完（UI 据此自动切下一首）
@@ -431,6 +433,7 @@ impl PlaybackEngine {
 
 fn record_error(snap: &mut PlaybackSnapshot, message: String) {
     snap.error = message;
+    snap.error_keep_playing = false;
     snap.error_seq = snap.error_seq.wrapping_add(1);
     snap.playing = false;
     snap.finished = false;
@@ -438,7 +441,20 @@ fn record_error(snap: &mut PlaybackSnapshot, message: String) {
 }
 
 fn clear_error(snap: &mut PlaybackSnapshot) {
-    snap.error.clear();
+    snap.error_keep_playing = false;
+    if !snap.error.is_empty() {
+        snap.error.clear();
+        snap.error_seq = snap.error_seq.wrapping_add(1);
+    }
+}
+
+/// 输出重配成功后只收掉“非致命提示”，别把解码失败/装载失败一并抹了。
+fn clear_nonfatal_error(state: &Arc<Mutex<PlaybackSnapshot>>) {
+    if let Ok(mut snap) = state.lock() {
+        if snap.error_keep_playing {
+            clear_error(&mut snap);
+        }
+    }
 }
 
 fn set_error(state: &Arc<Mutex<PlaybackSnapshot>>, message: String) {
@@ -452,6 +468,7 @@ fn set_error(state: &Arc<Mutex<PlaybackSnapshot>>, message: String) {
 fn set_error_keep_playing(state: &Arc<Mutex<PlaybackSnapshot>>, message: String) {
     if let Ok(mut snap) = state.lock() {
         snap.error = message;
+        snap.error_keep_playing = true;
         snap.error_seq = snap.error_seq.wrapping_add(1);
     }
 }
@@ -501,7 +518,7 @@ fn stop_playback_state(snap: &mut PlaybackSnapshot) {
 fn clear_playback_state(snap: &mut PlaybackSnapshot) {
     stop_playback_state(snap);
     forget_current_track(snap);
-    snap.error.clear();
+    clear_error(snap);
 }
 
 fn load_failed(
@@ -829,6 +846,14 @@ impl DeviceWatcher {
         self.ticks = 0;
     }
 
+    /// 打开输出后确认轮询基线：优先用实际选中的设备；拿不到就用开流前探到的值。
+    fn align_after_open(&mut self, selected: Option<&str>, baseline: Option<String>) {
+        match selected.map(str::to_owned).or(baseline) {
+            Some(current) => self.reset(current),
+            None => self.reset_unknown(),
+        }
+    }
+
     /// 丢掉基线：下一次探测只采纳当前设备，不算切换。
     fn reset_unknown(&mut self) {
         self.last = None;
@@ -1133,9 +1158,16 @@ fn audio_thread(
     mut probe: impl FnMut() -> Option<String>,
 ) {
     let mut stream_error = Arc::new(Mutex::new(None));
+    // 启动打开输出前先记一次默认设备：开流期间设备若又变了，
+    // 后面的轮询才看得见这次变化。
+    let startup_probe = probe();
+    let mut startup_selected = None;
     // 失效的输出会在下一次装载时重新打开，不把启动时/休眠后的失败永久锁死。
     let mut output = match open_output(stream_error.clone()) {
-        Ok(device) => Some(device),
+        Ok(device) => {
+            startup_selected = device.selected_device_id().map(str::to_owned);
+            Some(device)
+        }
         Err(err) => {
             log_engine_failure("音频设备不可用", &err);
             set_error(&state, "找不到可用的音频设备。".to_string());
@@ -1146,7 +1178,7 @@ fn audio_thread(
     let mut player: Option<rodio::Player> = None;
     // 重建输出时要从原位置续播，必须记住当前曲目的文件路径。
     let mut current_path: Option<PathBuf> = None;
-    let mut device_watcher = DeviceWatcher::new(probe());
+    let mut device_watcher = DeviceWatcher::new(startup_selected.or(startup_probe));
     let mut current_lease = None;
     let mut watchdog = OutputWatchdog::new(std::time::Instant::now());
     // 当前曲目是否已经上报过「播完」；换曲时重置
@@ -1260,10 +1292,7 @@ fn audio_thread(
                     // 如果默认设备之后又换到别的设备，轮询仍能看见。
                     // 选中 id 拿不到（测试的 detached 输出）就退回开流前的探测结果；
                     // 两边都没有才置空，下一次探测只采纳。
-                    match selected_device_id.or(baseline) {
-                        Some(current) => device_watcher.reset(current),
-                        None => device_watcher.reset_unknown(),
-                    }
+                    device_watcher.align_after_open(selected_device_id.as_deref(), baseline);
                 }
                 ReconnectStep::Unavailable => {
                     if budget.attempt_failed() {
@@ -1564,38 +1593,42 @@ fn audio_thread(
                     continue;
                 }
                 if output.is_none() {
+                    // 基线要在打开输出前取：开流期间默认设备若又变了，
+                    // 开完再探会把基线记成新设备，之后 poll 就看不见这次切换。
+                    let baseline = probe();
                     match open_output(stream_error.clone()) {
                         Ok(device) => {
+                            device_watcher.align_after_open(device.selected_device_id(), baseline);
                             output = Some(device);
-                            if let Some(current) = probe() {
-                                device_watcher.reset(current);
+                            if let Ok(mut snap) = state.lock() {
+                                clear_error(&mut snap);
                             }
                         }
                         Err(err) => {
                             log_engine_failure("重配音频输出失败", &err);
-                            set_error_keep_playing(
-                                &state,
-                                "音频输出重配失败，已保留当前输出。".to_string(),
-                            );
+                            set_error(&state, "找不到可用的音频设备。".to_string());
                         }
                     }
-                } else if follow_default_output(
-                    &mut output,
-                    &mut player,
-                    &mut current_path,
-                    &mut watchdog,
-                    &state,
-                    &mut stream_error,
-                    &mut open_output,
-                ) {
-                    if let Some(current) = probe() {
-                        device_watcher.reset(current);
-                    }
                 } else {
-                    set_error_keep_playing(
+                    let baseline = probe();
+                    if follow_default_output(
+                        &mut output,
+                        &mut player,
+                        &mut current_path,
+                        &mut watchdog,
                         &state,
-                        "音频输出重配失败，已保留当前输出。".to_string(),
-                    );
+                        &mut stream_error,
+                        &mut open_output,
+                    ) {
+                        if let Some(device) = output.as_ref() {
+                            device_watcher.align_after_open(device.selected_device_id(), baseline);
+                        }
+                    } else {
+                        set_error_keep_playing(
+                            &state,
+                            "音频输出重配失败，已保留当前输出。".to_string(),
+                        );
+                    }
                 }
             }
         }
@@ -1659,6 +1692,7 @@ fn follow_default_output(
             *current_path = None;
         }
         *output = Some(new_output);
+        clear_nonfatal_error(state);
         return true;
     };
     let Some(path) = current_path.take() else {
@@ -1937,7 +1971,109 @@ mod tests {
         assert!(!snap.finished);
         assert!(snap.recovering);
         assert!(!snap.error.is_empty());
+        assert!(snap.error_keep_playing);
         assert_eq!(snap.error_seq, 1);
+    }
+
+    #[test]
+    fn clear_nonfatal_error_keeps_fatal_errors() {
+        let state = Arc::new(Mutex::new(PlaybackSnapshot::default()));
+        set_error_keep_playing(&state, "音频输出重配失败，已保留当前输出。".to_string());
+        clear_nonfatal_error(&state);
+        let snap = state.lock().unwrap();
+        assert!(snap.error.is_empty());
+        assert!(!snap.error_keep_playing);
+        assert_eq!(snap.error_seq, 2);
+        drop(snap);
+
+        set_error(&state, "解码失败".to_string());
+        clear_nonfatal_error(&state);
+        let snap = state.lock().unwrap();
+        assert_eq!(snap.error, "解码失败");
+        assert!(!snap.error_keep_playing);
+    }
+
+    #[test]
+    fn clear_error_advances_sequence_for_ui() {
+        let mut snap = PlaybackSnapshot {
+            error: "音频输出重配失败，已保留当前输出。".to_string(),
+            error_seq: 7,
+            ..Default::default()
+        };
+        clear_error(&mut snap);
+        assert!(snap.error.is_empty());
+        assert_eq!(snap.error_seq, 8, "清掉错误也要让 UI 心跳发现变化");
+        clear_error(&mut snap);
+        assert_eq!(snap.error_seq, 8, "已经干净时不要空涨序号");
+    }
+
+    #[test]
+    fn reconfigure_without_output_reports_missing_device() {
+        let engine =
+            PlaybackEngine::with_output(0.0, |_| Err(rodio::DeviceSinkError::NoDevice), || None);
+        let initial = wait_for(&engine, |snap| !snap.error.is_empty());
+        assert!(!initial.error.is_empty(), "初始无设备应写入错误");
+
+        let current = engine.snapshot().volume;
+        let mut ack = 0.42;
+        while (ack - current).abs() < 0.001 {
+            ack += 0.01;
+        }
+        engine.reconfigure_audio();
+        engine.set_volume(ack);
+        let snap = wait_for(&engine, |snap| (snap.volume - ack).abs() < 0.001);
+        assert!((snap.volume - ack).abs() < 0.001, "重配命令没有处理完");
+        assert_eq!(
+            snap.error, "找不到可用的音频设备。",
+            "没有旧输出时不能谎称已保留当前输出"
+        );
+        assert!(!snap.error_keep_playing);
+    }
+
+    #[test]
+    fn reconfigure_poll_uses_pre_open_device_baseline() {
+        let probe = Arc::new(Mutex::new(Some("old".to_string())));
+        let probe_for_open = probe.clone();
+        let opens = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let worker_opens = opens.clone();
+        let engine = PlaybackEngine::with_output(
+            0.0,
+            move |_| {
+                let attempt = worker_opens.fetch_add(1, Ordering::SeqCst);
+                if attempt == 0 {
+                    return Err(rodio::DeviceSinkError::NoDevice);
+                }
+                // 开流过程中默认设备变化：基线必须保留开流前的 old，
+                // 下一个轮询周期才能发现 new 并重建。
+                *probe_for_open.lock().unwrap() = Some("new".to_string());
+                // 选中设备 ID 为空（原生 PipeWire 就是这样）：验证退回开流前基线。
+                Ok(fake_output_with_id(None))
+            },
+            move || probe.lock().unwrap().clone(),
+        );
+        let snap = wait_for(&engine, |snap| !snap.error.is_empty());
+        assert!(!snap.error.is_empty(), "初始无设备应写入错误");
+
+        engine.reconfigure_audio();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        while opens.load(Ordering::SeqCst) < 2 && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert_eq!(
+            opens.load(Ordering::SeqCst),
+            2,
+            "重配后累计应打开两次（启动失败一次 + 重配成功一次）"
+        );
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(4);
+        while opens.load(Ordering::SeqCst) < 3 && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert_eq!(
+            opens.load(Ordering::SeqCst),
+            3,
+            "打开期间默认设备变化后，poll 应仍能发现并重建"
+        );
     }
 
     #[test]

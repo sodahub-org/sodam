@@ -13,7 +13,7 @@ SodaM 是**汽水音乐的第三方桌面客户端**（与官方无关），基�
 | --- | --- |
 | Rust | 1.85+（workspace `rust-version`） |
 | Linux 依赖 | `alsa-lib` `pipewire` `dbus` `fontconfig` `freetype2` `hicolor-icon-theme` `libxkbcommon` `libxcb` |
-| Linux 可选运行依赖 | `pipewire-session-manager`（原生 PipeWire 路由；ALSA-only 可不装） |
+| Linux 可选运行依赖 | `wireplumber` / `pipewire-media-session`（提供 `pipewire-session-manager`；原生 PipeWire 路由，ALSA-only 可不装） |
 | Linux 构建依赖 | `clang` `pkg-config` `libpipewire-0.3-dev`（应用显式启用 `sodam-core/pipewire` 后端，bindgen 生成绑定；库 crate 默认不启用） |
 | macOS | Apple Silicon，完整版 Xcode（Metal shader 编译需要，仅 CLT 不够） |
 | Windows | x64，MSVC 工具链 |

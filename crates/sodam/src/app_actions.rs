@@ -1002,6 +1002,7 @@ impl Root {
                     let engine_error_unshown = !snap.error.is_empty()
                         && !snap.track_id.is_empty()
                         && root.playback_error.as_deref() != Some(snap.error.as_str());
+                    let engine_error_cleared = new_error && snap.error.is_empty();
                     let hot = snap.playing
                         || root.playing
                         || loading
@@ -1017,9 +1018,21 @@ impl Root {
                         if root.pending_track.is_none() && engine_error_unshown {
                             root.playing = false;
                             root.playback_error = Some(snap.error.clone());
+                            root.engine_error_shown = Some(snap.error.clone());
                             let message = root.language.engine_error(&snap.error);
                             root.notify_error_once("playback-engine-failed", message);
                             cx.notify();
+                        }
+                        // 引擎把错误清掉了（例如重配成功）：只收掉自己写到播放栏的那条，
+                        // 别误伤同一位置上的播放失败/落闸提示。
+                        if engine_error_cleared {
+                            let shown_engine_error = root.engine_error_shown.take();
+                            if shown_engine_error.is_some()
+                                && shown_engine_error.as_deref() == root.playback_error.as_deref()
+                            {
+                                root.playback_error = None;
+                                cx.notify();
+                            }
                         }
                         if snap.playing || root.pending_track.is_some() {
                             cx.notify();

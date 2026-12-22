@@ -77,7 +77,7 @@ Architecture: ${deb_arch}
 Maintainer: sodahub-org <sodahub-org@users.noreply.github.com>
 Installed-Size: ${installed_size}
 Depends: libasound2, libpipewire-0.3-0, libdbus-1-3, libfontconfig1, libfreetype6, hicolor-icon-theme, libxkbcommon0, libxcb1
-Recommends: pipewire-session-manager
+Recommends: wireplumber | pipewire-media-session
 Section: sound
 Priority: optional
 Homepage: https://github.com/sodahub-org/sodam

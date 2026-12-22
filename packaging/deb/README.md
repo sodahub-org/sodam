@@ -36,7 +36,7 @@ desktop 入口与图标和 pacman 包共用 `packaging/arch/sodam.desktop` 与
 | --- | --- |
 | `alsa-lib` | `libasound2` |
 | `pipewire` | `libpipewire-0.3-0` |
-| `pipewire-session-manager`（可选） | `pipewire-session-manager`（Recommends） |
+| `pipewire-session-manager`（可选） | `wireplumber \| pipewire-media-session`（Recommends） |
 | `dbus` | `libdbus-1-3` |
 | `fontconfig` | `libfontconfig1` |
 | `freetype2` | `libfreetype6` |
@@ -44,7 +44,8 @@ desktop 入口与图标和 pacman 包共用 `packaging/arch/sodam.desktop` 与
 | `libxkbcommon` | `libxkbcommon0` |
 | `libxcb` | `libxcb1` |
 
-`pipewire-session-manager` 只是 Recommends：没装它时二进制仍默认先尝试 PipeWire，
+`wireplumber` 或 `pipewire-media-session` 只是 Recommends（替代 Arch 侧的 `pipewire-session-manager` 虚拟包名）：
+没装 session manager 时二进制仍默认先尝试 PipeWire，
 连接失败或 5 秒就绪超时后自动回退到 cpal 默认设备；设置 `SODAM_AUDIO_BACKEND=alsa`
 可跳过尝试直接走 ALSA。
 

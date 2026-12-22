@@ -720,6 +720,9 @@ pub struct Root {
     pub(crate) play_seq: u64,
     /// 播放错误（显示在播放栏：常驻状态条已移除，错误必须有地方可见）。
     pub playback_error: Option<String>,
+    /// 播放栏里当前显示的引擎错误原文；只用于清掉自己写的旧引擎提示，
+    /// 不误伤同一位置上的播放失败/落闸提示。
+    pub(crate) engine_error_shown: Option<String>,
     /// 连续装载失败次数（>=3 就停下，避免无限跳歌）。
     ///
     /// 清零判据是「最近一次成功装载真的播出去若干秒」，不是「此刻有声」：
@@ -1051,6 +1054,7 @@ impl Root {
             track_menu: None,
             play_seq: 0,
             playback_error: None,
+            engine_error_shown: None,
             consecutive_failures: 0,
             unplayable: UnplayableTracks::default(),
             round_exhausted: None,

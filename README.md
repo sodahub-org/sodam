@@ -313,7 +313,7 @@ sudo apt install ./sodam_${version}_${arch}.deb
 
 `apt` 会自动处理 `libasound2`、`libpipewire-0.3-0`、`libdbus-1-3`、
 `libfontconfig1`、`libfreetype6`、`libxkbcommon0`、`libxcb1`、`hicolor-icon-theme` 等依赖；
-`pipewire-session-manager` 是推荐依赖，ALSA-only 环境可不装；但二进制默认仍会先尝试
+`wireplumber` / `pipewire-media-session` 是推荐依赖，ALSA-only 环境可不装；但二进制默认仍会先尝试
 PipeWire，连接失败或 5 秒就绪超时后自动回退到 cpal 默认设备，设置
 `SODAM_AUDIO_BACKEND=alsa` 可跳过尝试。包未做 GPG 签名、也没有
 apt 源，所以用 `apt install ./包路径` 直接装本地文件，不要先 `apt update` 再按包名安装。
@@ -381,7 +381,8 @@ sudo pacman -U ./sodam-${version}-1-${arch}.pkg.tar.zst
 ```
 
 `pacman` 会自动处理 `alsa-lib`、`pipewire`、`dbus`、`fontconfig`、
-`freetype2`、`libxkbcommon` 等依赖；`pipewire-session-manager` 为可选依赖，ALSA-only 环境可不装。
+`freetype2`、`libxkbcommon` 等依赖；`wireplumber` / `pipewire-media-session`（提供 `pipewire-session-manager`）
+为可选依赖，ALSA-only 环境可不装。
 二进制默认仍会先尝试 PipeWire，失败后自动回退 ALSA；要跳过尝试可设置 `SODAM_AUDIO_BACKEND=alsa`。
 
 ### 4. 启动

@@ -341,18 +341,23 @@ fn open_output_inner(errors: OutputErrors) -> Result<AudioOutput, pw::Error> {
         ];
         // 不请求 RT_PROCESS：process 回调会从 rodio decoder 拉取样本，
         // 同步解码/读包不属于 RT-safe 工作，交给 PipeWire 普通数据线程更合适。
-        stream.connect(
+        if let Err(err) = stream.connect(
             Direction::Output,
             None,
             pw::stream::StreamFlags::AUTOCONNECT | pw::stream::StreamFlags::MAP_BUFFERS,
             &mut params,
-        )?;
+        ) {
+            let _ = stream.disconnect();
+            return Err(err);
+        }
 
         (context, stream, listener)
     };
 
     loop_.start();
     if let Err(err) = wait_for_ready(&data) {
+        // 失败路径先主动断开流，避免把清理责任留给 loop stop 后的析构顺序。
+        let _ = stream.disconnect();
         loop_.stop();
         return Err(err);
     }
