@@ -65,7 +65,7 @@ pub fn apply(backend: &mut String, sample_rate: &mut u32) {
 }
 
 /// 归一用户配置字段（不读环境变量）；`apply` 使用。
-pub fn normalize(backend: &str, sample_rate: u32) -> (String, u32) {
+fn normalize(backend: &str, sample_rate: u32) -> (String, u32) {
     (
         parse_backend(Some(backend)).as_key().to_string(),
         normalize_rate(sample_rate),
@@ -235,19 +235,18 @@ mod tests {
         assert_eq!(sample_rate(), 96_000);
     }
 
-    #[cfg(all(target_os = "linux", feature = "pipewire"))]
     #[test]
-    fn apply_env_overrides_backend_on_linux() {
-        let _lock = crate::env_test_lock();
-        let _backend = crate::EnvGuard::set("SODAM_AUDIO_BACKEND", std::ffi::OsStr::new("alsa"));
-        let _rate = crate::EnvGuard::set("SODAM_AUDIO_RATE", std::ffi::OsStr::new("auto"));
-        apply_fields("pipewire", 44_100);
-        assert_eq!(backend(), BackendChoice::Alsa);
+    fn apply_writes_normalized_fields() {
+        assert_eq!(
+            apply_fields("  PipeWire ", 12_345),
+            ("pipewire".to_string(), 48_000)
+        );
+        assert_eq!(apply_fields("bogus", 44_100), ("auto".to_string(), 44_100));
     }
 
     #[cfg(all(target_os = "linux", feature = "pipewire"))]
     #[test]
-    fn apply_keeps_env_override_out_of_settings() {
+    fn apply_env_overrides_backend_on_linux() {
         let _lock = crate::env_test_lock();
         let _backend = crate::EnvGuard::set("SODAM_AUDIO_BACKEND", std::ffi::OsStr::new("alsa"));
         let _rate = crate::EnvGuard::set("SODAM_AUDIO_RATE", std::ffi::OsStr::new("auto"));
