@@ -269,17 +269,26 @@ pub fn measure_signer_latency(url: &str) -> Result<u128, String> {
         Ok(_) => Ok(elapsed.as_millis()),
         // 服务器的 3xx/4xx/5xx 应答也算「应答了」：时延有效。
         Err(ureq::Error::Status(_, _)) => Ok(elapsed.as_millis()),
-        Err(err) if is_timeout_error(&err) => {
+        Err(err) => {
             let detail = err.to_string();
-            log_event(
-                LogLevel::Warn,
-                LogTopic::App,
-                "signer_measure_timed_out",
-                &[("detail", detail.as_str())],
-            );
-            Err(MEASURE_TIMEOUT_TEXT.to_string())
+            if is_timeout_error(&err) {
+                log_event(
+                    LogLevel::Warn,
+                    LogTopic::App,
+                    "signer_measure_timed_out",
+                    &[("detail", detail.as_str())],
+                );
+                Err(MEASURE_TIMEOUT_TEXT.to_string())
+            } else {
+                log_event(
+                    LogLevel::Warn,
+                    LogTopic::App,
+                    "signer_measure_failed",
+                    &[("detail", detail.as_str())],
+                );
+                Err(detail)
+            }
         }
-        Err(err) => Err(err.to_string()),
     }
 }
 
