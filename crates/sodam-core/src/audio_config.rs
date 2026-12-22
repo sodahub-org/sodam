@@ -175,7 +175,7 @@ mod tests {
     }
 
     #[test]
-    fn effective_settings_keeps_config_backend_with_auto_env() {
+    fn configure_keeps_config_backend_with_auto_env() {
         let _lock = crate::env_test_lock();
         let _backend = crate::EnvGuard::set("SODAM_AUDIO_BACKEND", std::ffi::OsStr::new("auto"));
         let _rate = crate::EnvGuard::set("SODAM_AUDIO_RATE", std::ffi::OsStr::new("auto"));
