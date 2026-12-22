@@ -5,6 +5,7 @@
 
 use crate::config::SignerService;
 use crate::deadline::DeadlineResolver;
+use crate::log_outlet::{log_event, LogLevel, LogTopic};
 use std::time::{Duration, Instant};
 
 /// 测延时的超时上限：超过就算失败，不再等。
@@ -268,7 +269,16 @@ pub fn measure_signer_latency(url: &str) -> Result<u128, String> {
         Ok(_) => Ok(elapsed.as_millis()),
         // 服务器的 3xx/4xx/5xx 应答也算「应答了」：时延有效。
         Err(ureq::Error::Status(_, _)) => Ok(elapsed.as_millis()),
-        Err(err) if is_timeout_error(&err) => Err(MEASURE_TIMEOUT_TEXT.to_string()),
+        Err(err) if is_timeout_error(&err) => {
+            let detail = err.to_string();
+            log_event(
+                LogLevel::Warn,
+                LogTopic::App,
+                "signer_measure_timed_out",
+                &[("detail", detail.as_str())],
+            );
+            Err(MEASURE_TIMEOUT_TEXT.to_string())
+        }
         Err(err) => Err(err.to_string()),
     }
 }
