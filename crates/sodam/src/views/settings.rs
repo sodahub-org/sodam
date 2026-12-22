@@ -2023,7 +2023,7 @@ fn signers_panel(root: &mut Root, window: &Window, cx: &mut Context<Root>) -> An
         .px(px(theme::space::MD))
         .pb(px(theme::space::SM));
 
-    // 标题行：「全部测速」靠右；进行中不可点（换「测速中…」态），避免并发轰炸。
+    // 标题行：「全部测速」靠右；进行中不可点（换「测速中…」态），避免整轮重复触发。
     panel = panel.child(
         div()
             .flex()
