@@ -8878,7 +8878,7 @@ mod queue_switch_callback_tests {
         root
     }
 
-    /// 清空 Root 的歌词状态，避免 debug 构建读到临时目录里的样张文件。
+    /// 清掉构建时可能注入的样张模式歌词状态（环境变量或 debug 构建的临时文件），让用例从空歌词状态起跑。
     fn reset_lyrics_state(root: &mut Root) {
         root.lyrics = Arc::new(Vec::new());
         root.lyrics_kind = LyricsKind::Empty;
