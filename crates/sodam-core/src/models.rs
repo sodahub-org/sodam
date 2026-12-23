@@ -683,19 +683,9 @@ const INSTRUMENTAL_NOTICES: &[&str] = &[
     "此歌曲为无需添加歌词的音乐",
 ];
 
-/// 判断一行文本是不是服务端下发的「无需歌词」占位句：去掉空白和中英文标点后整句比对。
+/// 判断一行文本是不是服务端下发的「无需歌词」占位句：只保留文字和数字（空白、标点全去掉）后整句比对。
 fn is_instrumental_notice(text: &str) -> bool {
-    let normalized: String = text
-        .chars()
-        .filter(|ch| {
-            !ch.is_whitespace()
-                && !ch.is_ascii_punctuation()
-                && !matches!(
-                    ch,
-                    '，' | '。' | '！' | '？' | '、' | '；' | '：' | '…' | '～' | '·'
-                )
-        })
-        .collect();
+    let normalized: String = text.chars().filter(|ch| ch.is_alphanumeric()).collect();
     INSTRUMENTAL_NOTICES.contains(&normalized.as_str())
 }
 
@@ -1496,5 +1486,8 @@ mod tests {
         assert!(!is_instrumental_notice(""));
         assert!(is_instrumental_notice("此歌曲为无需添加歌词的音乐"));
         assert!(is_instrumental_notice("此歌曲为没有填词的纯音乐 请欣赏"));
+        assert!(is_instrumental_notice("此歌曲为没有填词的纯音乐？请欣赏"));
+        assert!(is_instrumental_notice("此歌曲为没有填词的纯音乐...请欣赏"));
+        assert!(is_instrumental_notice("「此歌曲为无需添加歌词的音乐」"));
     }
 }
