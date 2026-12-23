@@ -8544,18 +8544,33 @@ mod tests {
 
     #[test]
     fn lyrics_status_key_matches_kind() {
-        for (kind, expected) in [
+        let cases = [
             (LyricsKind::Instrumental, "「{}」是纯音乐，没有歌词"),
             (LyricsKind::Empty, "「{}」没有可用歌词"),
             (LyricsKind::Lines, "「{}」歌词已加载"),
-        ] {
+        ];
+        for (kind, expected) in cases {
             let key = lyrics_status_key(kind);
             assert_eq!(key, expected);
-            assert!(
-                crate::ui::i18n::Language::English.has_text(key),
-                "{key} 缺英文词典条目"
+            let english = crate::ui::i18n::Language::English.text(key);
+            assert_ne!(english, key, "{key} 缺英文词典条目");
+            assert_eq!(
+                english.matches("{}").count(),
+                key.matches("{}").count(),
+                "{key} 的英文占位符个数对不上"
             );
         }
+        let source = include_str!("app_actions.rs");
+        let start = source
+            .find("fn lyrics_status_key")
+            .expect("状态行文案函数应当存在");
+        let body = &source[start..];
+        let body = &body[..body.find("\n}").expect("状态行文案函数应当结束")];
+        assert_eq!(
+            body.matches("=>").count(),
+            cases.len(),
+            "新增 LyricsKind 分支要同步补测试和英文词典"
+        );
     }
 }
 
