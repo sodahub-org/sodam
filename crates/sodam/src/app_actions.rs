@@ -3617,9 +3617,7 @@ impl Root {
     }
 
     pub(crate) fn ensure_playback_assets(&mut self, track: TrackItem, cx: &mut Context<Self>) {
-        if !self.lyrics_ready_for(&track.id) {
-            self.load_lyrics(track.clone(), false, cx);
-        }
+        self.load_lyrics(track.clone(), false, cx);
         self.ensure_covers(std::slice::from_ref(&track.cover), cx);
         self.ensure_original_cover(&track.cover, cx);
     }
@@ -8546,12 +8544,18 @@ mod tests {
 
     #[test]
     fn lyrics_status_key_matches_kind() {
-        assert_eq!(
-            lyrics_status_key(LyricsKind::Instrumental),
-            "「{}」是纯音乐，没有歌词"
-        );
-        assert_eq!(lyrics_status_key(LyricsKind::Empty), "「{}」没有可用歌词");
-        assert_eq!(lyrics_status_key(LyricsKind::Lines), "「{}」歌词已加载");
+        for (kind, expected) in [
+            (LyricsKind::Instrumental, "「{}」是纯音乐，没有歌词"),
+            (LyricsKind::Empty, "「{}」没有可用歌词"),
+            (LyricsKind::Lines, "「{}」歌词已加载"),
+        ] {
+            let key = lyrics_status_key(kind);
+            assert_eq!(key, expected);
+            assert!(
+                crate::ui::i18n::Language::English.has_text(key),
+                "{key} 缺英文词典条目"
+            );
+        }
     }
 }
 
@@ -8867,22 +8871,11 @@ mod queue_switch_callback_tests {
         root
     }
 
-    /// 歌词加载状态机：在途、正常歌词、纯音乐终态都算就绪；空结果不算，就绪时不再发请求。 (#412)
+    /// 歌词加载状态机：在途、正常歌词、纯音乐终态都算就绪；空结果不算，就绪时不再发请求。
     #[gpui::test]
     async fn lyrics_ready_state_machine(cx: &mut TestAppContext) {
         let root = open_root(cx);
         cx.update_entity(&root, |root, cx| {
-            let track = |id: &str| TrackItem {
-                id: id.to_string(),
-                title: "歌".to_string(),
-                artist: "歌手".to_string(),
-                album: String::new(),
-                artist_id: String::new(),
-                album_id: String::new(),
-                cover: String::new(),
-                duration_seconds: 0,
-                vip: false,
-            };
             root.lyrics_track_id = "a".to_string();
             assert!(!root.lyrics_ready_for("a"), "空歌词不算就绪");
             assert!(!root.lyrics_ready_for("b"), "别的歌不算就绪");

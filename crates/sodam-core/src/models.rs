@@ -674,7 +674,7 @@ pub struct LyricsOutcome {
 
 /// 汽水 `Track.vocal` 的纯音乐取值（官方客户端用 `vocal == 2` 判纯音乐，普通歌为 1）。
 const VOCAL_INSTRUMENTAL: i64 = 2;
-/// 整首歌词都是占位句时最多认几行，避免误伤正常歌词里偶然出现的字样。
+/// 整首歌词都是占位句时最多认几行。
 const INSTRUMENTAL_NOTICE_MAX_LINES: usize = 3;
 
 /// 汽水实测的两种「无需歌词」占位句（去掉空白和标点后的整句）。
@@ -683,10 +683,7 @@ const INSTRUMENTAL_NOTICES: &[&str] = &[
     "此歌曲为无需添加歌词的音乐",
 ];
 
-/// 判断一行文本是不是服务端下发的「无需歌词」占位句。
-///
-/// 比较前先去掉空白和标点，避免全角/半角逗号、空格差异导致漏判；只认清单里的整句，
-/// 避免正常歌词里偶然出现几个字就被当成占位句。
+/// 判断一行文本是不是服务端下发的「无需歌词」占位句：去掉空白和标点后整句比对。
 fn is_instrumental_notice(text: &str) -> bool {
     let normalized: String = text
         .chars()
