@@ -35,6 +35,7 @@ jobs:
       BOT_BRANCH: chore/maintainers-bot
     steps:
       # 固定检出 main，并且要完整历史：手动触发就算选了别的分支也不带偏，merge-base 判旧分支有没有合进 main 也要历史。
+      # fetch-depth: 0 还会把远端所有分支抓成 refs/remotes/origin/*，下面「有变化就开 PR」步骤靠这个判断 bot 分支在不在，别改成浅克隆。
       - uses: actions/checkout@v4
         with:
           ref: main
