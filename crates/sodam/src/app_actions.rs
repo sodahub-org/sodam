@@ -2620,11 +2620,14 @@ impl Root {
         }
     }
 
-    pub(crate) fn load_lyrics(&mut self, track: TrackItem, force: bool, cx: &mut Context<Self>) {
-        if !force
-            && self.lyrics_track_id == track.id
+    /// 这首歌的歌词是否已经拿到（正常歌词或纯音乐终态）；空歌词/失败不算。
+    fn lyrics_loaded_for(&self, track_id: &str) -> bool {
+        self.lyrics_track_id == track_id
             && (self.lyrics_kind == LyricsKind::Instrumental || !self.lyrics.is_empty())
-        {
+    }
+
+    pub(crate) fn load_lyrics(&mut self, track: TrackItem, force: bool, cx: &mut Context<Self>) {
+        if !force && self.lyrics_loaded_for(&track.id) {
             return;
         }
         // 样张模式：歌词由样张提供，不让真实歌词覆盖（仅用于逐字高亮的视觉验证）。
@@ -2670,29 +2673,19 @@ impl Root {
                         // 布局还没就绪时由 pending 标记在下一帧补做。
                         let position = root.engine.snapshot().position_seconds;
                         root.align_lyrics_to_position(position);
-                        match kind {
-                            LyricsKind::Instrumental => {
-                                let message = root.localized(
-                                    "「{}」是纯音乐，没有歌词",
-                                    std::slice::from_ref(&track.title),
-                                );
-                                root.set_status_text(message);
-                            }
-                            LyricsKind::Empty => {
-                                let message = root.localized(
-                                    "「{}」没有可用歌词",
-                                    std::slice::from_ref(&track.title),
-                                );
-                                root.set_status_text(message);
-                            }
-                            LyricsKind::Lines => {
-                                let message = root.localized(
-                                    "「{}」歌词已加载",
-                                    std::slice::from_ref(&track.title),
-                                );
-                                root.set_status_text(message);
-                            }
-                        }
+                        let message = match kind {
+                            LyricsKind::Instrumental => root.localized(
+                                "「{}」是纯音乐，没有歌词",
+                                std::slice::from_ref(&track.title),
+                            ),
+                            LyricsKind::Empty => root.localized(
+                                "「{}」没有可用歌词",
+                                std::slice::from_ref(&track.title),
+                            ),
+                            LyricsKind::Lines => root
+                                .localized("「{}」歌词已加载", std::slice::from_ref(&track.title)),
+                        };
+                        root.set_status_text(message);
                     }
                     Err(err) => {
                         root.lyrics = Arc::new(Vec::new());
@@ -3626,10 +3619,7 @@ impl Root {
     }
 
     pub(crate) fn ensure_playback_assets(&mut self, track: TrackItem, cx: &mut Context<Self>) {
-        if self.lyrics_track_id != track.id
-            || (self.lyrics.is_empty() && self.lyrics_kind != LyricsKind::Instrumental)
-            || self.lyrics_error.is_some()
-        {
+        if !self.lyrics_loaded_for(&track.id) || self.lyrics_error.is_some() {
             self.load_lyrics(track.clone(), false, cx);
         }
         self.ensure_covers(std::slice::from_ref(&track.cover), cx);

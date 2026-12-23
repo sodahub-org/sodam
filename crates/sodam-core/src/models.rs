@@ -672,6 +672,11 @@ pub struct LyricsOutcome {
     pub kind: LyricsKind,
 }
 
+/// 汽水 `Track.vocal` 的纯音乐取值（官方客户端用 `vocal == 2` 判纯音乐，普通歌为 1）。
+const VOCAL_INSTRUMENTAL: i64 = 2;
+/// 整首歌词都是占位句时最多认几行，避免误伤正常歌词里偶然出现的字样。
+const INSTRUMENTAL_NOTICE_MAX_LINES: usize = 3;
+
 /// 判断一行文本是不是服务端下发的「无需歌词」占位句。
 ///
 /// 汽水实测有两种：`此歌曲为无需添加歌词的音乐`、`此歌曲为没有填词的纯音乐 请欣赏`；
@@ -700,13 +705,15 @@ fn is_instrumental_notice(text: &str) -> bool {
 /// 2. 整首歌词都是占位句（最多 3 行，避免误伤正常歌词里偶然出现的字样）。
 pub fn classify_lyrics(lines: &[LyricLine], vocal: i64) -> LyricsKind {
     if lines.is_empty() {
-        return if vocal == 2 {
+        return if vocal == VOCAL_INSTRUMENTAL {
             LyricsKind::Instrumental
         } else {
             LyricsKind::Empty
         };
     }
-    if lines.len() <= 3 && lines.iter().all(|line| is_instrumental_notice(line.text())) {
+    if lines.len() <= INSTRUMENTAL_NOTICE_MAX_LINES
+        && lines.iter().all(|line| is_instrumental_notice(line.text()))
+    {
         return LyricsKind::Instrumental;
     }
     LyricsKind::Lines
