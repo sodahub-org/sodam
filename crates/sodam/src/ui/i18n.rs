@@ -354,7 +354,6 @@ impl Language {
             "当前跟随系统语言；手动选择后会固定语言" => {
                 "Following system; choose a language to pin it"
             }
-            "当前档位由手动选择" => "Current tier was manually selected",
             "扫码登录" => "QR Login",
             // 档位回退说明合并为一条（#93 §5.2）：六条「优先 X；没有可用档位时由服务端回退」
             // 是同一句复制，改为一处出现的通用说明。
@@ -422,6 +421,48 @@ impl Language {
             "跟随系统" => "System",
             "音质偏好" => "Audio Quality",
             "音质已设为 {}，从下一首生效" => "Quality set to {}; applies from the next track",
+            "音频输出" => "Audio Output",
+            "自动（推荐）" => "Auto (recommended)",
+            "优先原生 PipeWire，失败后回退 ALSA" => {
+                "Prefer native PipeWire, fall back to ALSA on failure"
+            }
+            "PipeWire" => "PipeWire",
+            "强制尝试原生 PipeWire；失败后仍回退 ALSA" => {
+                "Always try native PipeWire; still falls back to ALSA on failure"
+            }
+            "ALSA" => "ALSA",
+            "跳过 PipeWire，直接使用系统默认 ALSA 设备" => {
+                "Skip PipeWire and use the system default ALSA device"
+            }
+            "输出采样率" => "Output Sample Rate",
+            "默认 48 kHz；更高采样率需要音频设备支持" => {
+                "48 kHz by default; higher rates require device support"
+            }
+            "44.1 kHz" => "44.1 kHz",
+            "CD 音源；需要音频设备支持" => "CD audio; requires device support",
+            "48 kHz（默认）" => "48 kHz (default)",
+            "兼容性与稳定性最好" => "Best compatibility and stability",
+            "96 kHz" => "96 kHz",
+            "适合 24/96 无损；需要设备支持" => {
+                "For 24/96 lossless; requires device support"
+            }
+            "192 kHz" => "192 kHz",
+            "成本更高，需音频设备也支持" => "Higher cost; the device must support it too",
+            "音频输出设置已保存：{}；失败时保留当前输出并提示" => {
+                "Audio output setting saved: {}; the current output is kept if switching fails"
+            }
+            "输出采样率设置已保存：{}；失败时保留当前输出并提示" => {
+                "Output sample rate setting saved: {}; the current output is kept if switching fails"
+            }
+            "选择播放输出方式；切换后会从原位置续播" => {
+                "Choose the playback output; playback resumes from the current position"
+            }
+            "使用系统默认输出设备；切换后会从原位置续播" => {
+                "Uses the system default output device; playback resumes from the current position"
+            }
+            "环境变量已设置，对应音频选择置灰且不生效" => {
+                "Environment variables are set; the corresponding audio choices are disabled"
+            }
             "音质：从下一首生效" => "Quality: applies from the next track",
             "已降档：所选 {}，实际 {}" => "Lower tier than selected: chose {}, got {}",
             "高于所选：所选 {}，实际 {}" => "Higher tier than selected: chose {}, got {}",
@@ -747,8 +788,6 @@ impl Language {
             "清除诊断日志失败，文件可能被其他程序占用" => {
                 "Couldn't clear diagnostic logs. Another program may be using the files."
             }
-            "音频输出长时间无响应，请重试播放" => "Audio output stopped responding. Try playing again.",
-            "音频线程已退出，请重启应用" => "The audio worker stopped. Please restart the app.",
             "签名服务：{}" => "Signing service: {}",
             "配置：{}" => "Config: {}",
             "创建二维码失败，可点「重新获取二维码」重试" => {
@@ -808,10 +847,9 @@ impl Language {
 
     /// 引擎错误文案的查表入口。
     ///
-    /// 单独一张表是因为形状不同：`PlaybackSnapshot::error` 是运行时 `String`，而
-    /// [`Self::text`] 的键是编译期 `&'static str`；放宽 `text` 的签名会连带
-    /// `status_label` 等一批函数的返回类型，属于别人家的代码，不在本改动里。
-    /// 表里的键必须与 `sodam-core/src/audio.rs` 写进快照的说法逐字一致。
+    /// 单独一张表是因为形状不同：`PlaybackSnapshot::error` 是运行时 `String`，
+    /// 而 [`Self::text`] 的键是编译期 `&'static str`。表里的键必须与
+    /// `sodam-core/src/audio.rs` 写进快照的说法逐字一致。
     pub fn engine_error(self, message: &str) -> String {
         if self.resolved().is_zh() {
             return message.to_string();
@@ -833,6 +871,9 @@ impl Language {
             }
             "切换音频设备后没能继续播放。" => {
                 "Playback didn't resume after switching the audio device."
+            }
+            "音频输出重配失败，已保留当前输出。" => {
+                "Audio output reconfiguration failed; the current output was kept."
             }
             "这首歌的文件读不出来，请重新播放。" => {
                 "This song's file can't be read. Press play to try again."
@@ -1180,6 +1221,26 @@ mod tests {
             MEASURE_TIMEOUT_TEXT,
         ] {
             assert_ne!(Language::English.text(key), key, "英文词典缺少这条：{key}");
+        }
+    }
+
+    /// 音频设置页的标题/说明经 `root.tr(title)` 动态查表，字面量扫描器看不到。
+    #[test]
+    fn audio_output_labels_have_english_entries() {
+        #[cfg(target_os = "linux")]
+        use crate::views::settings::AUDIO_BACKEND_LABEL_KEYS;
+        use crate::views::settings::AUDIO_RATE_LABEL_KEYS;
+
+        #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
+        let mut keys: Vec<&'static str> = AUDIO_RATE_LABEL_KEYS.to_vec();
+        #[cfg(target_os = "linux")]
+        keys.extend(AUDIO_BACKEND_LABEL_KEYS);
+
+        for key in keys {
+            assert!(
+                Language::english_text(key).is_some(),
+                "英文词典缺少音频输出选项的翻译：{key}"
+            );
         }
     }
 

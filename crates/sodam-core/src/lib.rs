@@ -3,6 +3,7 @@
 //! 这里**不依赖 GPUI**，方便单独测试与复用（未来做 CLI/TUI 或守护进程都能直接用）。
 
 pub mod audio;
+pub mod audio_config;
 pub mod cache;
 pub mod cache_check;
 pub mod color;
@@ -19,6 +20,8 @@ pub mod log_outlet;
 pub mod login;
 pub mod mem;
 pub mod models;
+#[cfg(all(target_os = "linux", feature = "pipewire"))]
+pub(crate) mod pipewire_output;
 pub mod play_failure;
 pub mod play_report;
 pub mod playback_trace;

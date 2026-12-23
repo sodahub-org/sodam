@@ -32,5 +32,5 @@ run() {
 }
 
 echo "== cargo build（jobs=${JOBS}, mem<=${MEM_MAX}, cpu<=${CPU_QUOTA}）=="
-run cargo build --offline --workspace "$@"
+run cargo build --offline --locked --workspace "$@"
 echo "构建完成：target/${profile}/sodam"

@@ -33,10 +33,10 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            build-essential pkg-config git \
+            build-essential pkg-config git clang \
             libasound2-dev libdbus-1-dev libfontconfig1-dev \
             libfreetype-dev libxkbcommon-dev libxkbcommon-x11-dev \
-            libxcb1-dev
+            libxcb1-dev libpipewire-0.3-dev
 
       - uses: dtolnay/rust-toolchain@stable
         with:
@@ -56,6 +56,10 @@ jobs:
 
       - name: Test
         run: cargo test --locked --workspace
+
+      # 工作区测试会把 sodam-core 一起按 pipewire 特性编译；这一条单独守默认不启用时的编译/lint。
+      - name: Clippy sodam-core without pipewire feature
+        run: cargo clippy -p sodam-core --locked --all-targets -- -D warnings
 
   test-macos:
     name: macOS arm64

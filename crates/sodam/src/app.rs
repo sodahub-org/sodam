@@ -717,6 +717,9 @@ pub struct Root {
     pub(crate) play_seq: u64,
     /// 播放错误（显示在播放栏：常驻状态条已移除，错误必须有地方可见）。
     pub playback_error: Option<String>,
+    /// 播放栏里当前显示的引擎错误原文；只用于清掉自己写的旧引擎提示，
+    /// 不误伤同一位置上的播放失败/落闸提示。
+    pub(crate) engine_error_shown: Option<String>,
     /// 连续装载失败次数（>=3 就停下，避免无限跳歌）。
     ///
     /// 清零判据是「最近一次成功装载真的播出去若干秒」，不是「此刻有声」：
@@ -928,6 +931,11 @@ impl Root {
             mut write_back,
         } = sodam_core::config::load_for_startup(&config_path);
         let mut settings = settings.merged_with_env();
+        // 归一结果写回 settings；环境变量覆盖只进开流侧全局状态，不写回 config.json。
+        sodam_core::audio_config::apply(
+            &mut settings.audio_backend,
+            &mut settings.audio_sample_rate,
+        );
         // 设置页的「详细日志」要覆盖启动就生效：日志出口在 `main` 里已建好，
         // 这里补上开关状态（环境变量那一路已在出口初始化时读过，两者取并集）。
         log_outlet::set_global_detailed(settings.detailed_logs);
@@ -1042,6 +1050,7 @@ impl Root {
             track_menu: None,
             play_seq: 0,
             playback_error: None,
+            engine_error_shown: None,
             consecutive_failures: 0,
             unplayable: UnplayableTracks::default(),
             round_exhausted: None,

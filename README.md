@@ -159,6 +159,7 @@ UI 规范见 [`docs/UI-SPEC.md`](docs/UI-SPEC.md)。
 
 - Rust stable，最低 `1.85`
 - Linux：Wayland 或 X11 运行时
+- Linux 源码构建：`clang`、`pkg-config`、`libpipewire-0.3-dev`（PipeWire 默认后端需要；发布包不需要）
 - Linux x86_64：CPU 只要 x86-64 baseline（2013 年以前的机器，比如 Ivy Bridge，也能跑）；
   发布包按这个基线构建，不依赖 AVX2 / BMI2
 - macOS：Apple Silicon（M 系列），macOS 12+；构建需完整版 Xcode（Metal shader 编译，
@@ -205,14 +206,25 @@ scripts/run.sh
 | `QISHUI_SIGNER_TOKEN` | 签名服务 Bearer Token |
 | `SODA_DEVICE_ID` / `SODA_IID` / `SODA_FP` | 设备身份；覆盖时必须与签名器一致 |
 | `SODAM_QUALITY` | 音质意图：`auto` / `best` / `hires` / `lossless` / `dolby` / `highest` / `medium` / `low` |
+| `SODAM_AUDIO_BACKEND` | 仅 Linux：`alsa` 强制 ALSA；`pipewire` 强制重试原生 PipeWire；默认先试 PipeWire，初始化失败后本次进程内回退 ALSA |
+| `SODAM_AUDIO_RATE` | `auto`/`48000`（默认）、`44100`、`96000`、`192000`；Linux PipeWire 与 Windows/macOS 系统输出均生效，启动时固定，不随曲目切换 |
 | `SODAM_PLAYER_LOG` / `SODAM_PREFETCH_LOG` / `SODAM_REPORT_LOG` | 把对应日志话题（`player` / `prefetch` / `report`）提到 `DEBUG` |
 | `SODAM_SCENE_LOG` / `SODAM_THEME_LOG` / `SODAM_COVER_LOG` / `SODAM_FRAME_LOG` | 同上，这四个都归 `app` 话题 |
+
+设置页「音频输出」提供输出采样率（44.1 / 48 / 96 / 192 kHz）选择，默认 48 kHz；
+Linux 额外提供输出方式（自动 / PipeWire / ALSA），macOS / Windows 使用系统默认输出设备。
+改动立即保存并重建音频输出；新流打开成功后才停旧流，并从原位置续播，避免爆音。
+上面两个环境变量只有在合法明确时才会覆盖设置页并置灰对应选择。
+采样率在开流时固定，不按曲目切换；24/96 FLAC 等可选 96 kHz，192 kHz 需要设备也支持，
+否则驱动/PipeWire 会重采样或回退到设备支持的实际采样率。
 
 音质偏好只表达**意图**：「自动」= 不设上限，由服务端按账号权益与单曲可用档位收敛，
 实际拿到哪一档由播放条徽章如实显示。选具体档位时从**下一首**开始生效，当前曲目不重载。
 
 日志默认按 `INFO` 记录在本机。设置页「诊断 → 详细日志」可把六个话题全部提到 `DEBUG`，
 即时生效、重启保持；环境变量与这个开关是并集——两边都只能记更多，不存在谁覆盖谁。
+PipeWire 回退与输出设备日志属于 `audio` 话题；目前没有对应的 `SODAM_AUDIO_LOG` 环境变量，
+需要用设置页的详细日志开关提升。
 
 SodaM 默认内置一个公共签名服务，未部署 `libmssdk` 的用户也可以直接使用。
 可以在设置页或环境变量中替换为自己的签名服务。
@@ -299,8 +311,11 @@ sodam_${version}_amd64.deb: OK
 sudo apt install ./sodam_${version}_${arch}.deb
 ```
 
-`apt` 会自动处理 `libasound2`、`libdbus-1-3`、`libfontconfig1`、`libfreetype6`、
-`libxkbcommon0`、`libxcb1`、`hicolor-icon-theme` 等依赖。包未做 GPG 签名、也没有
+`apt` 会自动处理 `libasound2`、`libpipewire-0.3-0`、`libdbus-1-3`、
+`libfontconfig1`、`libfreetype6`、`libxkbcommon0`、`libxcb1`、`hicolor-icon-theme` 等依赖；
+`wireplumber` / `pipewire-media-session` 是推荐依赖，ALSA-only 环境可不装；但二进制默认仍会先尝试
+PipeWire，连接失败或 5 秒就绪超时后自动回退到 cpal 默认设备，设置
+`SODAM_AUDIO_BACKEND=alsa` 可跳过尝试。包未做 GPG 签名、也没有
 apt 源，所以用 `apt install ./包路径` 直接装本地文件，不要先 `apt update` 再按包名安装。
 
 > Debian 12/13 与 Ubuntu 24.04+ 的 `t64` 包都带传统包名的 `Provides:`，上面这些依赖名都能满足。
@@ -365,7 +380,10 @@ sodam-0.4.3-1-x86_64.pkg.tar.zst: OK
 sudo pacman -U ./sodam-${version}-1-${arch}.pkg.tar.zst
 ```
 
-`pacman` 会自动处理 `alsa-lib`、`dbus`、`fontconfig`、`freetype2`、`libxkbcommon` 等依赖。
+`pacman` 会自动处理 `alsa-lib`、`pipewire`、`dbus`、`fontconfig`、
+`freetype2`、`libxkbcommon` 等依赖；`wireplumber` / `pipewire-media-session`（提供 `pipewire-session-manager`）
+为可选依赖，ALSA-only 环境可不装。
+二进制默认仍会先尝试 PipeWire，失败后自动回退 ALSA；要跳过尝试可设置 `SODAM_AUDIO_BACKEND=alsa`。
 
 ### 4. 启动
 
@@ -545,9 +563,12 @@ winget uninstall --id sodahub-org.SodaM -e
 
 ```bash
 cd packaging/arch
-PKGEXT='.pkg.tar.zst' makepkg -f
+PKGEXT='.pkg.tar.zst' makepkg -sf
 sudo pacman -U ./sodam-<version>-<arch>.pkg.tar.zst
 ```
+
+`scripts/build.sh` 使用 `--offline --locked`；首次构建前先在仓库根目录运行
+`cargo fetch --locked` 预热依赖缓存，并用 `makepkg -s` 安装 `makedepends`。
 
 ### Debian / Ubuntu（deb）
 

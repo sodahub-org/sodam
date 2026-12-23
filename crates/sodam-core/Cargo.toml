@@ -7,6 +7,12 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 
+[features]
+# Linux 原生 PipeWire 输出；运行时连接失败会回退到 rodio/cpal。
+# 库 crate 默认不启用系统依赖，由应用侧显式开启；见 CONTRIBUTING.md。
+default = []
+pipewire = ["dep:pipewire"]
+
 [lints]
 # 继承工作区的检查规则（网上的图片不许直接解码，名单在 clippy.toml）。
 # 少了这行，规则对这个子项目不生效。
@@ -26,6 +32,9 @@ futures-channel.workspace = true
 # 直接塞原始大图会让长列表首帧卡住。
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp", "gif"] }
 rodio.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+pipewire = { version = "0.10.1", optional = true }
 
 [dev-dependencies]
 # 测试要一段合法音频才能把「装载成功」跑到：运行期现造 WAV，
