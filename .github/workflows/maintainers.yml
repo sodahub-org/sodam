@@ -189,11 +189,12 @@ jobs:
           REMOVED: ${{ steps.sync.outputs.removed }}
           CURRENT: ${{ steps.sync.outputs.current }}
         run: |
-          remote_branch_exists=false
-          if git ls-remote --exit-code --heads origin "$BOT_BRANCH" >/dev/null 2>&1; then
-            # checkout 只抓了 main，这里显式把 bot 分支抓成远端跟踪引用，--force-with-lease 才有东西可比。
-            git fetch --quiet origin "+refs/heads/$BOT_BRANCH:refs/remotes/origin/$BOT_BRANCH"
+          # checkout 只抓了 main，这里显式把 bot 分支抓成远端跟踪引用；抓到才算存在，后面 --force-with-lease 才有东西可比。
+          remote_ref="refs/remotes/origin/$BOT_BRANCH"
+          if git fetch --quiet origin "+refs/heads/$BOT_BRANCH:$remote_ref" 2>/dev/null && git rev-parse --verify --quiet "$remote_ref" >/dev/null; then
             remote_branch_exists=true
+          else
+            remote_branch_exists=false
           fi
 
           git config user.name "github-actions[bot]"
@@ -203,11 +204,12 @@ jobs:
           git commit -m "chore(readme): 同步维护者名单 [skip ci]" -m "新增：${ADDED}；移除：${REMOVED}"
 
           # 整棵树和远端 bot 分支一样时不重复推送，只更新 PR；避免每天刷一个新提交。
-          if [ "$remote_branch_exists" = "true" ] && [ "$(git rev-parse 'HEAD^{tree}')" = "$(git rev-parse "refs/remotes/origin/$BOT_BRANCH^{tree}")" ]; then
-            sha=$(git rev-parse --short "refs/remotes/origin/$BOT_BRANCH")
+          if [ "$remote_branch_exists" = "true" ] && [ "$(git rev-parse 'HEAD^{tree}')" = "$(git rev-parse "$remote_ref^{tree}")" ]; then
+            echo "远端 bot 分支的树和新提交一致，跳过推送"
+            sha=$(git rev-parse --short "$remote_ref")
           else
             if [ "$remote_branch_exists" = "true" ]; then
-              expected=$(git rev-parse "refs/remotes/origin/$BOT_BRANCH")
+              expected=$(git rev-parse "$remote_ref")
               git push --force-with-lease="refs/heads/$BOT_BRANCH:${expected}" origin "HEAD:refs/heads/$BOT_BRANCH"
             else
               git push origin "HEAD:refs/heads/$BOT_BRANCH"
