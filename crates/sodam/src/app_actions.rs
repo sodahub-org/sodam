@@ -3390,6 +3390,9 @@ impl Root {
         if matches!(self.queue_origin, QueueOrigin::Feed) {
             self.set_nav(Nav::Lyrics, cx);
             self.lyrics_return_nav = Some(Nav::Home);
+            if let Some(track) = self.current_track() {
+                self.ensure_playback_assets(track, cx);
+            }
             cx.notify();
             return;
         }
@@ -8885,6 +8888,12 @@ mod queue_switch_callback_tests {
     async fn lyrics_ready_state_machine(cx: &mut TestAppContext) {
         let root = open_root(cx);
         cx.update_entity(&root, |root, cx| {
+            root.lyrics = Arc::new(Vec::new());
+            root.lyrics_kind = LyricsKind::Empty;
+            root.lyrics_active = None;
+            root.lyrics_error = None;
+            root.loading_lyrics = false;
+            root.lyrics_demo_position = None;
             root.lyrics_track_id = "a".to_string();
             assert!(!root.lyrics_ready_for("a"), "空歌词不算就绪");
             assert!(!root.lyrics_ready_for("b"), "别的歌不算就绪");
