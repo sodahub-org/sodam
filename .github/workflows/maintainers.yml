@@ -189,9 +189,12 @@ jobs:
           REMOVED: ${{ steps.sync.outputs.removed }}
           CURRENT: ${{ steps.sync.outputs.current }}
         run: |
-          # checkout 只抓了 main，这里显式把 bot 分支抓成远端跟踪引用；抓到才算存在，后面 --force-with-lease 才有东西可比。
+          # checkout 只抓了 main：先问远端有没有 bot 分支，ls-remote 自己失败（网络/权限）就直接红，不猜成没分支；
+          # 有的话显式抓成远端跟踪引用，后面 --force-with-lease 才有东西可比。
           remote_ref="refs/remotes/origin/$BOT_BRANCH"
-          if git fetch --quiet origin "+refs/heads/$BOT_BRANCH:$remote_ref" 2>/dev/null && git rev-parse --verify --quiet "$remote_ref" >/dev/null; then
+          remote_heads=$(git ls-remote --heads origin "$BOT_BRANCH")
+          if [ -n "$remote_heads" ]; then
+            git fetch --quiet origin "+refs/heads/$BOT_BRANCH:$remote_ref"
             remote_branch_exists=true
           else
             remote_branch_exists=false
