@@ -1598,14 +1598,15 @@ impl Session {
         *self = Self::new(inputs);
     }
 
-    /// 获取歌词，并保留原始增强 LRC 中的逐字时间轴。
+    /// 获取歌词，并保留原始增强 LRC 中的逐字时间轴；同时按 `vocal` 与占位句
+    /// 把结果分成正常歌词 / 纯音乐 / 空（见 [`crate::models::classify_lyrics`]）。
     ///
     /// 裁断在 [`crate::models::parse_lrc`] 里做（收到就裁，不等渲染）。这里只补
     /// 一条 Warn：原文本身超规模时留个痕，翻日志能看出「为什么歌词少了」。
     pub fn lyrics(
         &self,
         track: &crate::models::TrackItem,
-    ) -> anyhow::Result<Vec<crate::models::LyricLine>> {
+    ) -> anyhow::Result<crate::models::LyricsOutcome> {
         let track_id = if track.id.trim().is_empty() {
             anyhow::bail!("缺少歌曲 id")
         } else {
@@ -1613,6 +1614,7 @@ impl Session {
         };
         let response = libresoda::soda::track::fetch_web_track_v2(&self.pumpkin, track_id)
             .map_err(|err| anyhow::anyhow!("获取歌词失败: {err}"))?;
+        let vocal = response.primary_track().vocal;
         let raw = &response.lyric.content;
         let lines = crate::models::parse_lrc(raw);
         // 记的是**原文**的规模：行数里可能混着解析不了的行，所以不保证一定被裁过；
@@ -1636,7 +1638,8 @@ impl Session {
                 ],
             );
         }
-        Ok(lines)
+        let kind = crate::models::classify_lyrics(&lines, vocal);
+        Ok(crate::models::LyricsOutcome { lines, kind })
     }
 
     pub fn soda(&self) -> &Soda {

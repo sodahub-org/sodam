@@ -21,7 +21,9 @@ use sodam_core::failure::{
 use sodam_core::library::RecommendationSource;
 use sodam_core::log_outlet::{self, log_event, LogLevel, LogTopic};
 use sodam_core::login::LoginStatus;
-use sodam_core::models::{has_server_modes, LyricLine, PlaylistItem, SceneItem, TrackItem};
+use sodam_core::models::{
+    has_server_modes, LyricLine, LyricsKind, PlaylistItem, SceneItem, TrackItem,
+};
 use sodam_core::play_failure::{
     counts_consecutive_failure, decide_play_failure, Advance, FailureRecord, Halt, NoticeChannel,
     NoticeSlot, PlayFailureDecision, PlayFailureInput, PlayIntent,
@@ -2619,7 +2621,10 @@ impl Root {
     }
 
     pub(crate) fn load_lyrics(&mut self, track: TrackItem, force: bool, cx: &mut Context<Self>) {
-        if !force && self.lyrics_track_id == track.id && !self.lyrics.is_empty() {
+        if !force
+            && self.lyrics_track_id == track.id
+            && (self.lyrics_kind == LyricsKind::Instrumental || !self.lyrics.is_empty())
+        {
             return;
         }
         // 样张模式：歌词由样张提供，不让真实歌词覆盖（仅用于逐字高亮的视觉验证）。
@@ -2653,27 +2658,45 @@ impl Root {
                 }
                 root.loading_lyrics = false;
                 match result {
-                    Ok(raw) => {
-                        root.lyrics = Arc::new(raw);
+                    Ok(outcome) => {
+                        let kind = outcome.kind;
+                        root.lyrics_kind = kind;
+                        root.lyrics = Arc::new(match kind {
+                            LyricsKind::Lines => outcome.lines,
+                            LyricsKind::Instrumental | LyricsKind::Empty => Vec::new(),
+                        });
                         root.lyrics_active = None;
                         // 新歌词到位后立刻对齐到当前播放位置，不等下一帧进度回调；
                         // 布局还没就绪时由 pending 标记在下一帧补做。
                         let position = root.engine.snapshot().position_seconds;
                         root.align_lyrics_to_position(position);
-                        if root.lyrics.is_empty() {
-                            let message = root.localized(
-                                "「{}」没有可用歌词",
-                                std::slice::from_ref(&track.title),
-                            );
-                            root.set_status_text(message);
-                        } else {
-                            let message = root
-                                .localized("「{}」歌词已加载", std::slice::from_ref(&track.title));
-                            root.set_status_text(message);
+                        match kind {
+                            LyricsKind::Instrumental => {
+                                let message = root.localized(
+                                    "「{}」是纯音乐，没有歌词",
+                                    std::slice::from_ref(&track.title),
+                                );
+                                root.set_status_text(message);
+                            }
+                            LyricsKind::Empty => {
+                                let message = root.localized(
+                                    "「{}」没有可用歌词",
+                                    std::slice::from_ref(&track.title),
+                                );
+                                root.set_status_text(message);
+                            }
+                            LyricsKind::Lines => {
+                                let message = root.localized(
+                                    "「{}」歌词已加载",
+                                    std::slice::from_ref(&track.title),
+                                );
+                                root.set_status_text(message);
+                            }
                         }
                     }
                     Err(err) => {
                         root.lyrics = Arc::new(Vec::new());
+                        root.lyrics_kind = LyricsKind::Empty;
                         root.lyrics_active = None;
                         root.log_failure("读取歌词失败", &err);
                         root.lyrics_error = Some(root.tr(REMOTE_TEXT).to_string());
@@ -3423,6 +3446,7 @@ impl Root {
         self.pending_track = None;
         self.drop_progress_preview();
         self.lyrics = Arc::new(Vec::new());
+        self.lyrics_kind = LyricsKind::Empty;
         self.lyrics_active = None;
         self.lyrics_error = None;
         self.loading_lyrics = false;
@@ -3602,7 +3626,9 @@ impl Root {
     }
 
     pub(crate) fn ensure_playback_assets(&mut self, track: TrackItem, cx: &mut Context<Self>) {
-        if self.lyrics_track_id != track.id || self.lyrics.is_empty() || self.lyrics_error.is_some()
+        if self.lyrics_track_id != track.id
+            || (self.lyrics.is_empty() && self.lyrics_kind != LyricsKind::Instrumental)
+            || self.lyrics_error.is_some()
         {
             self.load_lyrics(track.clone(), false, cx);
         }
