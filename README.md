@@ -52,6 +52,10 @@ SodaM 是**汽水音乐的第三方桌面客户端**，面向 Linux / macOS / Wi
 
 ### 维护者与贡献者
 
+<!-- maintainers:start -->
+维护者：[@Xxx91n](https://github.com/Xxx91n)、[@zephyr-cheung](https://github.com/zephyr-cheung)
+<!-- maintainers:end -->
+
 想参与开发？先读 [CONTRIBUTING.md](CONTRIBUTING.md)（构建脚本、开发约定、提交与发布流程），
 提 issue 请用[模板](https://github.com/sodahub-org/sodam/issues/new/choose)。
 
