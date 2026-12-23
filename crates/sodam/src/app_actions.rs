@@ -3388,7 +3388,6 @@ impl Root {
             return;
         }
         if matches!(self.queue_origin, QueueOrigin::Feed) {
-            self.lyrics_return_nav = Some(Nav::Home);
             self.open_playback(cx);
             return;
         }
@@ -8879,17 +8878,23 @@ mod queue_switch_callback_tests {
         root
     }
 
+    /// 清空 Root 的歌词状态，避免 debug 构建读到临时目录里的样张文件。
+    fn reset_lyrics_state(root: &mut Root) {
+        root.lyrics = Arc::new(Vec::new());
+        root.lyrics_kind = LyricsKind::Empty;
+        root.lyrics_active = None;
+        root.lyrics_error = None;
+        root.loading_lyrics = false;
+        root.lyrics_demo_position = None;
+        root.lyrics_track_id.clear();
+    }
+
     /// 歌词加载状态机：在途、正常歌词、纯音乐终态都算就绪；空结果不算，就绪时不再发请求。
     #[gpui::test]
     async fn lyrics_ready_state_machine(cx: &mut TestAppContext) {
         let root = open_root(cx);
         cx.update_entity(&root, |root, cx| {
-            root.lyrics = Arc::new(Vec::new());
-            root.lyrics_kind = LyricsKind::Empty;
-            root.lyrics_active = None;
-            root.lyrics_error = None;
-            root.loading_lyrics = false;
-            root.lyrics_demo_position = None;
+            reset_lyrics_state(root);
             root.lyrics_track_id = "a".to_string();
             assert!(!root.lyrics_ready_for("a"), "空歌词不算就绪");
             assert!(!root.lyrics_ready_for("b"), "别的歌不算就绪");
@@ -8923,17 +8928,10 @@ mod queue_switch_callback_tests {
             root.queue.replace(vec![track("a")], 0);
             root.queue_origin = QueueOrigin::Feed;
             root.nav = Nav::Search;
-            root.lyrics = Arc::new(Vec::new());
-            root.lyrics_kind = LyricsKind::Empty;
-            root.lyrics_active = None;
-            root.lyrics_error = None;
-            root.loading_lyrics = false;
-            root.lyrics_demo_position = None;
-            root.lyrics_track_id.clear();
+            reset_lyrics_state(root);
             root.activate_recommendation(cx);
             assert_eq!(root.nav, Nav::Lyrics);
             assert_eq!(root.lyrics_track_id, "a");
-            assert_eq!(root.lyrics_return_nav, Some(Nav::Home));
             assert!(root.loading_lyrics, "当前曲目歌词已开始加载");
         });
     }
