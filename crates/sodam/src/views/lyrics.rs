@@ -2,6 +2,7 @@
 
 use super::scenes::retry_button;
 use super::*;
+use sodam_core::models::LyricsKind;
 
 /// 歌词排版沿用 SodaM 原本的样式：字号 `Text::Large`、行高 32、每句间距 32。
 /// 不采用官方客户端的 24px/34 字号行高——那套在 SodaM 里显得过大。
@@ -648,6 +649,15 @@ pub(crate) fn lyrics_view(root: &Root, window: &Window, cx: &mut Context<Root>) 
                                 .child(error.clone()),
                         )
                         .child(retry_button(root.language, cx))
+                        .into_any_element(),
+                )
+            } else if root.lyrics_kind == LyricsKind::Instrumental {
+                centered_state(
+                    div()
+                        .text_size(theme::Text::Large.size())
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .text_color(theme::text_faint())
+                        .child(root.tr("纯音乐，请欣赏"))
                         .into_any_element(),
                 )
             } else if root.lyrics.is_empty() {

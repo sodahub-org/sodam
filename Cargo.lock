@@ -3375,7 +3375,7 @@ dependencies = [
 [[package]]
 name = "libresoda"
 version = "0.1.0"
-source = "git+https://github.com/sodahub-org/libresoda.git?rev=b60422e#b60422e7f49b28ba9d9851e73aa92d79661d9c72"
+source = "git+https://github.com/sodahub-org/libresoda.git?rev=bf5834e#bf5834e754bc64fcec48e45abce53419b1936e02"
 dependencies = [
  "aes",
  "base64",

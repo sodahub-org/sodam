@@ -21,7 +21,9 @@ use sodam_core::failure::{
 use sodam_core::library::RecommendationSource;
 use sodam_core::log_outlet::{self, log_event, LogLevel, LogTopic};
 use sodam_core::login::LoginStatus;
-use sodam_core::models::{has_server_modes, LyricLine, PlaylistItem, SceneItem, TrackItem};
+use sodam_core::models::{
+    has_server_modes, LyricLine, LyricsKind, PlaylistItem, SceneItem, TrackItem,
+};
 use sodam_core::play_failure::{
     counts_consecutive_failure, decide_play_failure, Advance, FailureRecord, Halt, NoticeChannel,
     NoticeSlot, PlayFailureDecision, PlayFailureInput, PlayIntent,
@@ -2618,8 +2620,16 @@ impl Root {
         }
     }
 
+    /// 这首歌的歌词是否已就绪（拿到正常歌词/纯音乐终态，或请求还在路上）；空歌词/失败不算。
+    fn lyrics_ready_for(&self, track_id: &str) -> bool {
+        self.lyrics_track_id == track_id
+            && (self.loading_lyrics
+                || self.lyrics_kind == LyricsKind::Instrumental
+                || !self.lyrics.is_empty())
+    }
+
     pub(crate) fn load_lyrics(&mut self, track: TrackItem, force: bool, cx: &mut Context<Self>) {
-        if !force && self.lyrics_track_id == track.id && !self.lyrics.is_empty() {
+        if !force && self.lyrics_ready_for(&track.id) {
             return;
         }
         // 样张模式：歌词由样张提供，不让真实歌词覆盖（仅用于逐字高亮的视觉验证）。
@@ -2629,6 +2639,9 @@ impl Root {
         self.lyrics_request_seq = self.lyrics_request_seq.wrapping_add(1);
         let request_seq = self.lyrics_request_seq;
         self.loading_lyrics = true;
+        self.lyrics = Arc::new(Vec::new());
+        self.lyrics_kind = LyricsKind::Empty;
+        self.lyrics_active = None;
         self.lyrics_error = None;
         self.lyrics_title = track.title.clone();
         self.lyrics_artist = track.artist.clone();
@@ -2653,27 +2666,25 @@ impl Root {
                 }
                 root.loading_lyrics = false;
                 match result {
-                    Ok(raw) => {
-                        root.lyrics = Arc::new(raw);
+                    Ok(outcome) => {
+                        let kind = outcome.kind;
+                        root.lyrics_kind = kind;
+                        root.lyrics = Arc::new(match kind {
+                            LyricsKind::Lines => outcome.lines,
+                            LyricsKind::Instrumental | LyricsKind::Empty => Vec::new(),
+                        });
                         root.lyrics_active = None;
                         // 新歌词到位后立刻对齐到当前播放位置，不等下一帧进度回调；
                         // 布局还没就绪时由 pending 标记在下一帧补做。
                         let position = root.engine.snapshot().position_seconds;
                         root.align_lyrics_to_position(position);
-                        if root.lyrics.is_empty() {
-                            let message = root.localized(
-                                "「{}」没有可用歌词",
-                                std::slice::from_ref(&track.title),
-                            );
-                            root.set_status_text(message);
-                        } else {
-                            let message = root
-                                .localized("「{}」歌词已加载", std::slice::from_ref(&track.title));
-                            root.set_status_text(message);
-                        }
+                        let message = root
+                            .localized(lyrics_status_key(kind), std::slice::from_ref(&track.title));
+                        root.set_status_text(message);
                     }
                     Err(err) => {
                         root.lyrics = Arc::new(Vec::new());
+                        root.lyrics_kind = LyricsKind::Empty;
                         root.lyrics_active = None;
                         root.log_failure("读取歌词失败", &err);
                         root.lyrics_error = Some(root.tr(REMOTE_TEXT).to_string());
@@ -3264,6 +3275,9 @@ impl Root {
         let Some(track) = self.queue.current().cloned() else {
             return;
         };
+        if self.nav == Nav::Lyrics {
+            self.load_lyrics(track.clone(), false, cx);
+        }
         self.pending_track = Some(track.clone());
         self.pending_engine_load = None;
         self.progress_preview = Some(0.0);
@@ -3374,9 +3388,7 @@ impl Root {
             return;
         }
         if matches!(self.queue_origin, QueueOrigin::Feed) {
-            self.set_nav(Nav::Lyrics, cx);
-            self.lyrics_return_nav = Some(Nav::Home);
-            cx.notify();
+            self.open_playback(cx);
             return;
         }
         // 在途请求不能吞掉点击：用户至少要知道「正在加载」。（#55）
@@ -3423,6 +3435,7 @@ impl Root {
         self.pending_track = None;
         self.drop_progress_preview();
         self.lyrics = Arc::new(Vec::new());
+        self.lyrics_kind = LyricsKind::Empty;
         self.lyrics_active = None;
         self.lyrics_error = None;
         self.loading_lyrics = false;
@@ -3602,10 +3615,7 @@ impl Root {
     }
 
     pub(crate) fn ensure_playback_assets(&mut self, track: TrackItem, cx: &mut Context<Self>) {
-        if self.lyrics_track_id != track.id || self.lyrics.is_empty() || self.lyrics_error.is_some()
-        {
-            self.load_lyrics(track.clone(), false, cx);
-        }
+        self.load_lyrics(track.clone(), false, cx);
         self.ensure_covers(std::slice::from_ref(&track.cover), cx);
         self.ensure_original_cover(&track.cover, cx);
     }
@@ -6586,6 +6596,15 @@ fn load_failure_context(stage: Stage, language: Language) -> String {
     format!("播放装载失败（{}）", language.text(stage_label(stage)))
 }
 
+/// 歌词加载完成后的状态行文案（中文原文即稳定 i18n key）。
+fn lyrics_status_key(kind: LyricsKind) -> &'static str {
+    match kind {
+        LyricsKind::Instrumental => "「{}」是纯音乐，没有歌词",
+        LyricsKind::Empty => "「{}」没有可用歌词",
+        LyricsKind::Lines => "「{}」歌词已加载",
+    }
+}
+
 /// 一次播放尝试失败后给人看的那一句（中文原文即稳定 i18n key）。
 ///
 /// TLS 握手失败、超时、DNS 对用户是同一件事，合并成一条——多个可能原因不该甩给用户排查
@@ -8139,11 +8158,11 @@ mod tests {
     use super::{
         cache_upgrade_log_parts, clear_shown_engine_error, current_cover_url,
         line_undergoing_reveal, lyrics_idle_wait, lyrics_near_next_line, lyrics_resumed,
-        lyrics_scroll_ease, lyrics_tick_plan, retry_current_original_cover, settle_original_cover,
-        LYRICS_TICK_IDLE,
+        lyrics_scroll_ease, lyrics_status_key, lyrics_tick_plan, retry_current_original_cover,
+        settle_original_cover, LYRICS_TICK_IDLE,
     };
     use sodam_core::cover::CoverOutcome;
-    use sodam_core::models::{LyricLine, LyricWord, TrackItem};
+    use sodam_core::models::{LyricLine, LyricWord, LyricsKind, TrackItem};
     use sodam_core::upgrade::NotImprovedReason;
     use std::path::PathBuf;
 
@@ -8520,6 +8539,31 @@ mod tests {
         assert!((lyrics_scroll_ease(-0.5) - 0.0).abs() < 1e-6);
         assert!((lyrics_scroll_ease(2.0) - 1.0).abs() < 1e-6);
     }
+
+    #[test]
+    fn lyrics_status_key_matches_kind() {
+        for kind in [
+            LyricsKind::Instrumental,
+            LyricsKind::Empty,
+            LyricsKind::Lines,
+        ] {
+            // 穷尽 match：新增 LyricsKind 变体时这里会编译失败，提醒补进上面和英文词典。
+            let expected = match kind {
+                LyricsKind::Instrumental => "「{}」是纯音乐，没有歌词",
+                LyricsKind::Empty => "「{}」没有可用歌词",
+                LyricsKind::Lines => "「{}」歌词已加载",
+            };
+            let key = lyrics_status_key(kind);
+            assert_eq!(key, expected);
+            let english = crate::ui::i18n::Language::English.text(key);
+            assert_ne!(english, key, "{key} 缺英文词典条目");
+            assert_eq!(
+                english.matches("{}").count(),
+                key.matches("{}").count(),
+                "{key} 的英文占位符个数对不上"
+            );
+        }
+    }
 }
 
 #[cfg(test)]
@@ -8832,6 +8876,64 @@ mod queue_switch_callback_tests {
         // 撞上被改掉的全局。
         theme::set_theme(ThemeKind::Dark);
         root
+    }
+
+    /// 清掉构建时可能注入的样张模式歌词状态（环境变量或 debug 构建的临时文件），让用例从空歌词状态起跑。
+    fn reset_lyrics_state(root: &mut Root) {
+        root.lyrics = Arc::new(Vec::new());
+        root.lyrics_kind = LyricsKind::Empty;
+        root.lyrics_active = None;
+        root.lyrics_error = None;
+        root.loading_lyrics = false;
+        root.lyrics_demo_position = None;
+        root.lyrics_track_id.clear();
+    }
+
+    /// 歌词加载状态机：在途、正常歌词、纯音乐终态都算就绪；空结果不算，就绪时不再发请求。
+    #[gpui::test]
+    async fn lyrics_ready_state_machine(cx: &mut TestAppContext) {
+        let root = open_root(cx);
+        cx.update_entity(&root, |root, cx| {
+            reset_lyrics_state(root);
+            root.lyrics_track_id = "a".to_string();
+            assert!(!root.lyrics_ready_for("a"), "空歌词不算就绪");
+            assert!(!root.lyrics_ready_for("b"), "别的歌不算就绪");
+
+            root.loading_lyrics = true;
+            assert!(root.lyrics_ready_for("a"), "请求在途算就绪，不再重复请求");
+            let seq = root.lyrics_request_seq;
+            root.load_lyrics(track("a"), false, cx);
+            assert_eq!(root.lyrics_request_seq, seq);
+            assert!(root.loading_lyrics);
+            assert!(!root.lyrics_ready_for("b"));
+
+            root.loading_lyrics = false;
+            root.lyrics = Arc::new(sodam_core::models::parse_lrc("[00:01.00]真正的歌词"));
+            assert!(root.lyrics_ready_for("a"), "正常歌词算就绪");
+
+            root.lyrics = Arc::new(Vec::new());
+            root.lyrics_kind = LyricsKind::Instrumental;
+            assert!(root.lyrics_ready_for("a"), "纯音乐是已加载终态");
+            let seq = root.lyrics_request_seq;
+            root.load_lyrics(track("a"), false, cx);
+            assert_eq!(root.lyrics_request_seq, seq);
+        });
+    }
+
+    /// 已在推荐队列时点「推荐」：回到歌词页并给当前曲目补载歌词，不能沿用上一首的状态。
+    #[gpui::test]
+    async fn activating_feed_recommendation_loads_current_track_assets(cx: &mut TestAppContext) {
+        let root = open_root(cx);
+        cx.update_entity(&root, |root, cx| {
+            root.queue.replace(vec![track("a")], 0);
+            root.queue_origin = QueueOrigin::Feed;
+            root.nav = Nav::Search;
+            reset_lyrics_state(root);
+            root.activate_recommendation(cx);
+            assert_eq!(root.nav, Nav::Lyrics);
+            assert_eq!(root.lyrics_track_id, "a");
+            assert!(root.loading_lyrics, "当前曲目歌词已开始加载");
+        });
     }
 
     /// 服务端一条可用的模式都没给：列表和新鲜度都留着，也不记成网络失败（#394）。

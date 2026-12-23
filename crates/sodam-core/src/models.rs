@@ -654,6 +654,62 @@ pub fn parse_lrc(raw: &str) -> Vec<LyricLine> {
     lines
 }
 
+/// 歌词内容分类：正常歌词 / 纯音乐（无需歌词）/ 空（暂无歌词）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LyricsKind {
+    /// 正常歌词行。
+    Lines,
+    /// 纯音乐：`vocal == 2` 且歌词为空，或整首歌词都是服务端下发的占位句。
+    Instrumental,
+    /// 歌词为空，且不是纯音乐（保持现有「这首歌暂时没有歌词」空态）。
+    Empty,
+}
+
+/// 一次歌词读取的结果：解析后的行 + 分类。
+#[derive(Debug, Clone, PartialEq)]
+pub struct LyricsOutcome {
+    pub lines: Vec<LyricLine>,
+    pub kind: LyricsKind,
+}
+
+/// 汽水 `Track.vocal` 的纯音乐取值（官方客户端用 `vocal == 2` 判纯音乐，普通歌为 1）。
+const VOCAL_INSTRUMENTAL: i64 = 2;
+/// 整首歌词都是占位句时最多认几行。
+const INSTRUMENTAL_NOTICE_MAX_LINES: usize = 3;
+
+/// 汽水实测的两种「无需歌词」占位句（去掉空白和标点后的整句）。
+const INSTRUMENTAL_NOTICES: &[&str] = &[
+    "此歌曲为没有填词的纯音乐请欣赏",
+    "此歌曲为无需添加歌词的音乐",
+];
+
+/// 判断一行文本是不是服务端下发的「无需歌词」占位句：只保留文字和数字（空白、标点全去掉）后整句比对。
+fn is_instrumental_notice(text: &str) -> bool {
+    let normalized: String = text.chars().filter(|ch| ch.is_alphanumeric()).collect();
+    INSTRUMENTAL_NOTICES.contains(&normalized.as_str())
+}
+
+/// 把解析后的歌词分成三类：正常歌词 / 纯音乐 / 空。
+///
+/// 纯音乐有两种来源：
+/// 1. 歌词为空且 `vocal == 2`（汽水官方客户端的判断口径）；
+/// 2. 整首歌词都是占位句（最多 3 行，避免误伤正常歌词里偶然出现的字样）。
+pub fn classify_lyrics(lines: &[LyricLine], vocal: i64) -> LyricsKind {
+    if lines.is_empty() {
+        return if vocal == VOCAL_INSTRUMENTAL {
+            LyricsKind::Instrumental
+        } else {
+            LyricsKind::Empty
+        };
+    }
+    if lines.len() <= INSTRUMENTAL_NOTICE_MAX_LINES
+        && lines.iter().all(|line| is_instrumental_notice(line.text()))
+    {
+        return LyricsKind::Instrumental;
+    }
+    LyricsKind::Lines
+}
+
 /// 把原文裁到 [`LYRICS_MAX_BYTES`] 以内：先退到字符边界，再退到行尾。
 fn truncate_lyrics(raw: &str) -> &str {
     if raw.len() <= LYRICS_MAX_BYTES {
@@ -1369,5 +1425,69 @@ mod tests {
             Some(2),
             "最后一句唱完不回退"
         );
+    }
+
+    /// 空歌词时按汽水官方的 `vocal` 口径分：2 是纯音乐，其余是暂无歌词。
+    #[test]
+    fn classify_lyrics_uses_vocal_for_empty_lyrics() {
+        assert_eq!(classify_lyrics(&[], 2), LyricsKind::Instrumental);
+        assert_eq!(classify_lyrics(&[], 1), LyricsKind::Empty);
+        assert_eq!(classify_lyrics(&[], 0), LyricsKind::Empty);
+    }
+
+    /// 汽水实测的两种占位句：带逐字标签的增强 LRC 解析后也要认出来。
+    #[test]
+    fn classify_lyrics_recognizes_soda_notices() {
+        let classical = parse_lrc(
+            "[24910,127380]<0,130,0>此<130,60,0>歌<190,110,0>曲<4440,180,0>为<19720,180,0>无<37600,180,0>需<91680,170,0>添<91850,170,0>加<93280,180,0>歌<99120,180,0>词<122520,180,0>的<122960,180,0>音<125200,2180,0>乐",
+        );
+        assert_eq!(classical.len(), 1);
+        assert_eq!(classical[0].text(), "此歌曲为无需添加歌词的音乐");
+        assert_eq!(classify_lyrics(&classical, 1), LyricsKind::Instrumental);
+
+        let loyal = parse_lrc(
+            "[950,2790]<0,190,0>此<190,200,0>歌<390,200,0>曲<590,190,0>为<780,190,0>没<970,180,0>有<1150,180,0>填<1330,190,0>词<1520,180,0>的<1700,210,0>纯<1910,180,0>音<2090,170,0>乐 <2260,190,0>请<2450,180,0>欣<2630,160,0>赏",
+        );
+        assert_eq!(loyal[0].text(), "此歌曲为没有填词的纯音乐 请欣赏");
+        assert_eq!(classify_lyrics(&loyal, 2), LyricsKind::Instrumental);
+    }
+
+    /// 多行占位句都算纯音乐；超过 3 行不判，避免误伤。
+    #[test]
+    fn classify_lyrics_handles_multiple_notice_lines() {
+        let lines = parse_lrc(
+            "[00:00.00]此歌曲为没有填词的纯音乐 请欣赏\n[00:03.00]此歌曲为无需添加歌词的音乐",
+        );
+        assert_eq!(lines.len(), 2);
+        assert_eq!(classify_lyrics(&lines, 1), LyricsKind::Instrumental);
+
+        let too_many = parse_lrc(
+            "[00:00.00]此歌曲为没有填词的纯音乐 请欣赏\n[00:01.00]此歌曲为没有填词的纯音乐 请欣赏\n[00:02.00]此歌曲为没有填词的纯音乐 请欣赏\n[00:03.00]此歌曲为没有填词的纯音乐 请欣赏",
+        );
+        assert_eq!(too_many.len(), 4);
+        assert_eq!(classify_lyrics(&too_many, 1), LyricsKind::Lines);
+    }
+
+    /// 正常歌词、近似文本、正常歌词里混了占位句，都不能误判成纯音乐。
+    #[test]
+    fn classify_lyrics_keeps_normal_lyrics() {
+        let normal = parse_lrc("[00:01.00]我喜欢纯音乐\n[00:02.00]但这不是占位句");
+        assert_eq!(classify_lyrics(&normal, 2), LyricsKind::Lines);
+
+        let mixed = parse_lrc("[00:01.00]此歌曲为无需添加歌词的音乐\n[00:02.00]真正的歌词");
+        assert_eq!(classify_lyrics(&mixed, 2), LyricsKind::Lines);
+
+        assert!(!is_instrumental_notice("我喜欢纯音乐"));
+        assert!(!is_instrumental_notice("这首歌没有歌词"));
+        assert!(!is_instrumental_notice(
+            "此歌曲为没有填词的纯音乐，请欣赏吧"
+        ));
+        assert!(!is_instrumental_notice("这首歌无需添加歌词"));
+        assert!(!is_instrumental_notice(""));
+        assert!(is_instrumental_notice("此歌曲为无需添加歌词的音乐"));
+        assert!(is_instrumental_notice("此歌曲为没有填词的纯音乐 请欣赏"));
+        assert!(is_instrumental_notice("此歌曲为没有填词的纯音乐？请欣赏"));
+        assert!(is_instrumental_notice("此歌曲为没有填词的纯音乐...请欣赏"));
+        assert!(is_instrumental_notice("「此歌曲为无需添加歌词的音乐」"));
     }
 }

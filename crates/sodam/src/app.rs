@@ -21,7 +21,8 @@ use sodam_core::{
     log_outlet::{self, log_event, LogLevel, LogTopic},
     login::{LoginStatus, QrMatrix},
     models::{
-        AlbumDetail, ArtistDetail, LyricLine, PlaylistItem, SceneItem, SearchResults, TrackItem,
+        AlbumDetail, ArtistDetail, LyricLine, LyricsKind, PlaylistItem, SceneItem, SearchResults,
+        TrackItem,
     },
     prefetch::PrefetchGate,
     queue::Queue,
@@ -489,6 +490,8 @@ pub struct Root {
     pub(crate) recommendation_load_seq: u64,
     /// 搜索框内容与焦点。
     pub lyrics: Arc<Vec<LyricLine>>,
+    /// 当前歌词的分类：正常歌词 / 纯音乐（无需歌词）/ 空。
+    pub lyrics_kind: LyricsKind,
     pub lyrics_track_id: String,
     pub lyrics_title: String,
     pub lyrics_artist: String,
@@ -1070,6 +1073,7 @@ impl Root {
             next_message_id: 0,
             message_timers: HashSet::new(),
             lyrics: Arc::new(Vec::new()),
+            lyrics_kind: LyricsKind::Empty,
             lyrics_track_id: String::new(),
             lyrics_title: String::new(),
             lyrics_artist: String::new(),
@@ -1377,6 +1381,7 @@ impl Root {
             root.queue.replace(vec![demo_track], 0);
             root.queue_origin = QueueOrigin::None;
             root.lyrics = Arc::new(demo);
+            root.lyrics_kind = LyricsKind::Lines;
             root.lyrics_position_seconds = position;
             root.lyrics_demo_position = Some(position);
             root.lyrics_active = sodam_core::models::active_line_index(&root.lyrics, position);
