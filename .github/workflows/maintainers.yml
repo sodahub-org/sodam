@@ -31,6 +31,8 @@ jobs:
     name: 同步 README 维护者名单
     runs-on: ubuntu-latest
     timeout-minutes: 5
+    env:
+      BOT_BRANCH: chore/maintainers-bot
     steps:
       # 固定检出 main：手动触发时就算选了别的分支，也不把那个分支的提交带进 PR。
       - uses: actions/checkout@v4
@@ -54,7 +56,6 @@ jobs:
 
       - id: sync
         name: 重画 README 维护者名单
-        if: steps.app-token.outcome == 'success'
         env:
           MAINTAINERS_TOKEN: ${{ steps.app-token.outputs.token }}
           GITHUB_REPOSITORY: ${{ github.repository }}
@@ -167,37 +168,49 @@ jobs:
           )
           PY
 
-      - name: 有变化就开 PR
-        if: steps.sync.outcome == 'success' && steps.sync.outputs.changed == 'true'
+      # 只认同仓库、开向 main、head 是 bot 分支的 PR，别把同名 fork 分支的 PR 当成自己的。
+      - id: bot-pr
+        name: 查有没有开着的同仓库 bot PR
         env:
           GH_TOKEN: ${{ github.token }}
           GITHUB_REPOSITORY: ${{ github.repository }}
+        run: |
+          pr_number=$(gh pr list --repo "$GITHUB_REPOSITORY" --head "$BOT_BRANCH" --base main --state open \
+            --json number,isCrossRepository --jq 'map(select(.isCrossRepository == false)) | .[0].number // empty')
+          echo "number=${pr_number}" >> "$GITHUB_OUTPUT"
+
+      - name: 有变化就开 PR
+        if: steps.sync.outputs.changed == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          BOT_PR_NUMBER: ${{ steps.bot-pr.outputs.number }}
           ADDED: ${{ steps.sync.outputs.added }}
           REMOVED: ${{ steps.sync.outputs.removed }}
           CURRENT: ${{ steps.sync.outputs.current }}
         run: |
-          branch="chore/maintainers-bot"
           remote_branch_exists=false
-          if git ls-remote --exit-code --heads origin "$branch" >/dev/null 2>&1; then
+          if git ls-remote --exit-code --heads origin "$BOT_BRANCH" >/dev/null 2>&1; then
             # checkout 只抓了 main，这里显式把 bot 分支抓成远端跟踪引用，--force-with-lease 才有东西可比。
-            git fetch --quiet origin "+refs/heads/$branch:refs/remotes/origin/$branch"
+            git fetch --quiet origin "+refs/heads/$BOT_BRANCH:refs/remotes/origin/$BOT_BRANCH"
             remote_branch_exists=true
           fi
 
-          # bot 分支上已经是同一份 README 时不重复提交，只更新 PR；避免每天刷一个新提交。
-          if [ "$remote_branch_exists" = "true" ] && git show "refs/remotes/origin/$branch:README.md" | cmp -s - README.md; then
-            sha=$(git rev-parse --short "refs/remotes/origin/$branch")
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git checkout -B "$BOT_BRANCH"
+          git add README.md
+          git commit -m "chore(readme): 同步维护者名单 [skip ci]" -m "新增：${ADDED}；移除：${REMOVED}"
+
+          # 整棵树和远端 bot 分支一样时不重复推送，只更新 PR；避免每天刷一个新提交。
+          if [ "$remote_branch_exists" = "true" ] && [ "$(git rev-parse 'HEAD^{tree}')" = "$(git rev-parse "refs/remotes/origin/$BOT_BRANCH^{tree}")" ]; then
+            sha=$(git rev-parse --short "refs/remotes/origin/$BOT_BRANCH")
           else
-            git config user.name "github-actions[bot]"
-            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-            git checkout -B "$branch"
-            git add README.md
-            git commit -m "chore(readme): 同步维护者名单 [skip ci]" -m "新增：${ADDED}；移除：${REMOVED}"
             if [ "$remote_branch_exists" = "true" ]; then
-              expected=$(git rev-parse "refs/remotes/origin/$branch")
-              git push --force-with-lease="refs/heads/$branch:${expected}" origin "HEAD:refs/heads/$branch"
+              expected=$(git rev-parse "refs/remotes/origin/$BOT_BRANCH")
+              git push --force-with-lease="refs/heads/$BOT_BRANCH:${expected}" origin "HEAD:refs/heads/$BOT_BRANCH"
             else
-              git push origin "HEAD:refs/heads/$branch"
+              git push origin "HEAD:refs/heads/$BOT_BRANCH"
             fi
             sha=$(git rev-parse --short HEAD)
           fi
@@ -214,26 +227,21 @@ jobs:
           EOF
           )
 
-          # 只认同仓库、开向 main、head 是 bot 分支的 PR，别把同名 fork 分支的 PR 当成自己的。
-          pr_number=$(gh pr list --repo "$GITHUB_REPOSITORY" --head "$branch" --base main --state open \
-            --json number,isCrossRepository --jq 'map(select(.isCrossRepository == false)) | .[0].number // empty')
-          if [ -n "$pr_number" ]; then
-            gh pr edit "$pr_number" --repo "$GITHUB_REPOSITORY" --body "$body"
+          if [ -n "${BOT_PR_NUMBER}" ]; then
+            gh pr edit "${BOT_PR_NUMBER}" --repo "$GITHUB_REPOSITORY" --body "$body"
           else
-            gh pr create --repo "$GITHUB_REPOSITORY" --base main --head "$branch" \
+            gh pr create --repo "$GITHUB_REPOSITORY" --base main --head "$BOT_BRANCH" \
               --title "chore(readme): 同步维护者名单" --body "$body"
           fi
 
       - name: 没变化就关掉过期的 bot PR
-        if: steps.sync.outcome == 'success' && steps.sync.outputs.changed != 'true'
+        if: steps.sync.outputs.changed != 'true'
         env:
           GH_TOKEN: ${{ github.token }}
           GITHUB_REPOSITORY: ${{ github.repository }}
+          BOT_PR_NUMBER: ${{ steps.bot-pr.outputs.number }}
         run: |
-          branch="chore/maintainers-bot"
-          pr_number=$(gh pr list --repo "$GITHUB_REPOSITORY" --head "$branch" --base main --state open \
-            --json number,isCrossRepository --jq 'map(select(.isCrossRepository == false)) | .[0].number // empty')
-          if [ -n "$pr_number" ]; then
-            gh pr close "$pr_number" --repo "$GITHUB_REPOSITORY" \
+          if [ -n "${BOT_PR_NUMBER}" ]; then
+            gh pr close "${BOT_PR_NUMBER}" --repo "$GITHUB_REPOSITORY" \
               --comment "维护者名单已经和仓库权限一致，README 不用改，这个自动 PR 过期了，先关掉。"
           fi
