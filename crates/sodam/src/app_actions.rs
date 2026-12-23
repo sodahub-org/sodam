@@ -2637,6 +2637,9 @@ impl Root {
         self.lyrics_request_seq = self.lyrics_request_seq.wrapping_add(1);
         let request_seq = self.lyrics_request_seq;
         self.loading_lyrics = true;
+        self.lyrics = Arc::new(Vec::new());
+        self.lyrics_kind = LyricsKind::Empty;
+        self.lyrics_active = None;
         self.lyrics_error = None;
         self.lyrics_title = track.title.clone();
         self.lyrics_artist = track.artist.clone();
@@ -3280,6 +3283,9 @@ impl Root {
         let Some(track) = self.queue.current().cloned() else {
             return;
         };
+        if self.nav == Nav::Lyrics && self.lyrics_track_id != track.id {
+            self.load_lyrics(track.clone(), false, cx);
+        }
         self.pending_track = Some(track.clone());
         self.pending_engine_load = None;
         self.progress_preview = Some(0.0);
@@ -3619,7 +3625,7 @@ impl Root {
     }
 
     pub(crate) fn ensure_playback_assets(&mut self, track: TrackItem, cx: &mut Context<Self>) {
-        if !self.lyrics_loaded_for(&track.id) || self.lyrics_error.is_some() {
+        if !self.lyrics_loaded_for(&track.id) {
             self.load_lyrics(track.clone(), false, cx);
         }
         self.ensure_covers(std::slice::from_ref(&track.cover), cx);

@@ -677,11 +677,21 @@ const VOCAL_INSTRUMENTAL: i64 = 2;
 /// 整首歌词都是占位句时最多认几行，避免误伤正常歌词里偶然出现的字样。
 const INSTRUMENTAL_NOTICE_MAX_LINES: usize = 3;
 
-/// 判断一行文本是不是服务端下发的「无需歌词」占位句。
+/// 服务端下发的「无需歌词」占位句（去掉空白和标点后的整句）。
 ///
 /// 汽水实测有两种：`此歌曲为无需添加歌词的音乐`、`此歌曲为没有填词的纯音乐 请欣赏`；
-/// 另外兼容网易云/QQ 音乐常见的「纯音乐，请欣赏」系文案。比较前先去掉空白和标点，
-/// 避免全角/半角逗号、空格差异导致漏判。
+/// 另外兼容网易云/QQ 音乐常见的「纯音乐，请欣赏」系文案。只认整句，避免正常歌词里
+/// 偶然出现「纯音乐，请欣赏」几个字就被当成占位句。
+const INSTRUMENTAL_NOTICES: &[&str] = &[
+    "纯音乐请欣赏",
+    "此歌曲为没有填词的纯音乐请欣赏",
+    "此歌曲为没有填词的纯音乐请您欣赏",
+    "此歌曲为无需添加歌词的音乐",
+];
+
+/// 判断一行文本是不是服务端下发的「无需歌词」占位句。
+///
+/// 比较前先去掉空白和标点，避免全角/半角逗号、空格差异导致漏判。
 fn is_instrumental_notice(text: &str) -> bool {
     let normalized: String = text
         .chars()
@@ -693,9 +703,7 @@ fn is_instrumental_notice(text: &str) -> bool {
                 )
         })
         .collect();
-    normalized.contains("无需添加歌词")
-        || normalized.contains("没有填词的纯音乐")
-        || normalized.contains("纯音乐请欣赏")
+    INSTRUMENTAL_NOTICES.contains(&normalized.as_str())
 }
 
 /// 把解析后的歌词分成三类：正常歌词 / 纯音乐 / 空。
@@ -1487,6 +1495,8 @@ mod tests {
 
         assert!(!is_instrumental_notice("我喜欢纯音乐"));
         assert!(!is_instrumental_notice("这首歌没有歌词"));
+        assert!(!is_instrumental_notice("这不是纯音乐，请欣赏"));
+        assert!(!is_instrumental_notice("这首歌无需添加歌词"));
         assert!(!is_instrumental_notice(""));
         assert!(is_instrumental_notice("纯音乐，请欣赏"));
         assert!(is_instrumental_notice("此歌曲为无需添加歌词的音乐"));
