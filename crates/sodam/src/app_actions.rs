@@ -3388,12 +3388,8 @@ impl Root {
             return;
         }
         if matches!(self.queue_origin, QueueOrigin::Feed) {
-            self.set_nav(Nav::Lyrics, cx);
             self.lyrics_return_nav = Some(Nav::Home);
-            if let Some(track) = self.current_track() {
-                self.ensure_playback_assets(track, cx);
-            }
-            cx.notify();
+            self.open_playback(cx);
             return;
         }
         // 在途请求不能吞掉点击：用户至少要知道「正在加载」。（#55）
@@ -8916,6 +8912,29 @@ mod queue_switch_callback_tests {
             let seq = root.lyrics_request_seq;
             root.load_lyrics(track("a"), false, cx);
             assert_eq!(root.lyrics_request_seq, seq);
+        });
+    }
+
+    /// 已在推荐队列时点「推荐」：回到歌词页并给当前曲目补载歌词，不能沿用上一首的状态。
+    #[gpui::test]
+    async fn activating_feed_recommendation_loads_current_track_assets(cx: &mut TestAppContext) {
+        let root = open_root(cx);
+        cx.update_entity(&root, |root, cx| {
+            root.queue.replace(vec![track("a")], 0);
+            root.queue_origin = QueueOrigin::Feed;
+            root.nav = Nav::Search;
+            root.lyrics = Arc::new(Vec::new());
+            root.lyrics_kind = LyricsKind::Empty;
+            root.lyrics_active = None;
+            root.lyrics_error = None;
+            root.loading_lyrics = false;
+            root.lyrics_demo_position = None;
+            root.lyrics_track_id.clear();
+            root.activate_recommendation(cx);
+            assert_eq!(root.nav, Nav::Lyrics);
+            assert_eq!(root.lyrics_track_id, "a");
+            assert_eq!(root.lyrics_return_nav, Some(Nav::Home));
+            assert!(root.loading_lyrics, "当前曲目歌词已开始加载");
         });
     }
 
