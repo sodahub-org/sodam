@@ -190,11 +190,17 @@ jobs:
           REMOVED: ${{ steps.sync.outputs.removed }}
           CURRENT: ${{ steps.sync.outputs.current }}
         run: |
-          # checkout 用 fetch-depth: 0，已经把远端所有分支抓成 refs/remotes/origin/*，直接看本地远端跟踪引用就行。
+          # checkout 用 fetch-depth: 0，正常已经把远端所有分支抓成 refs/remotes/origin/*，直接看本地远端跟踪引用。
+          # 本地没有时再问一次远端：真没有才当新分支；远端有但本地没有说明 checkout 没抓全，直接报错别静默走无 lease 推送。
           remote_ref="refs/remotes/origin/$BOT_BRANCH"
           if git rev-parse --verify -q "$remote_ref" >/dev/null; then
             remote_branch_exists=true
           else
+            remote_heads=$(git ls-remote --heads origin "refs/heads/$BOT_BRANCH")
+            if [ -n "$remote_heads" ]; then
+              echo "远端存在 $BOT_BRANCH，但本地没有远端跟踪引用，检查 checkout 的 fetch-depth 是否为 0" >&2
+              exit 1
+            fi
             remote_branch_exists=false
           fi
 
@@ -206,23 +212,26 @@ jobs:
 
           # 整棵树和远端 bot 分支一样时不重复推送，只更新 PR；避免每天刷一个新提交。
           # 但远端分支已经被合进 main（比如 merge commit 且分支没删）时不能跳过，不然恢复提交推不上去。
-          remote_merged=false
-          if [ "$remote_branch_exists" = "true" ] && git merge-base --is-ancestor "$remote_ref" HEAD^; then
-            remote_merged=true
-          fi
-          if [ "$remote_branch_exists" = "true" ] && [ "$remote_merged" = "false" ] && [ "$(git rev-parse 'HEAD^{tree}')" = "$(git rev-parse "$remote_ref^{tree}")" ]; then
-            echo "远端 bot 分支的树和新提交一致，跳过推送"
-            sha=$(git rev-parse --short "$remote_ref")
-          else
-            if [ "$remote_merged" = "true" ]; then
-              echo "远端 bot 分支已经合进 main，这次照常推送新提交"
+          if [ "$remote_branch_exists" = "true" ]; then
+            merge_rc=0
+            git merge-base --is-ancestor "$remote_ref" HEAD^ || merge_rc=$?
+            if [ "$merge_rc" -gt 1 ]; then
+              echo "git merge-base 判断 $remote_ref 是否合进 main 失败（退出码 $merge_rc）" >&2
+              exit 1
             fi
-            if [ "$remote_branch_exists" = "true" ]; then
+            if [ "$merge_rc" -eq 1 ] && [ "$(git rev-parse 'HEAD^{tree}')" = "$(git rev-parse "$remote_ref^{tree}")" ]; then
+              echo "远端 bot 分支的树和新提交一致，跳过推送"
+              sha=$(git rev-parse --short "$remote_ref")
+            else
+              if [ "$merge_rc" -eq 0 ]; then
+                echo "远端 bot 分支已经合进 main，这次照常推送新提交"
+              fi
               expected=$(git rev-parse "$remote_ref")
               git push --force-with-lease="refs/heads/$BOT_BRANCH:${expected}" origin "HEAD:refs/heads/$BOT_BRANCH"
-            else
-              git push origin "HEAD:refs/heads/$BOT_BRANCH"
+              sha=$(git rev-parse --short HEAD)
             fi
+          else
+            git push origin "HEAD:refs/heads/$BOT_BRANCH"
             sha=$(git rev-parse --short HEAD)
           fi
 
