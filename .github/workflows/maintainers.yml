@@ -190,12 +190,9 @@ jobs:
           REMOVED: ${{ steps.sync.outputs.removed }}
           CURRENT: ${{ steps.sync.outputs.current }}
         run: |
-          # checkout 只抓了 main：先问远端有没有 bot 分支，ls-remote 自己失败（网络/权限）就直接红，不猜成没分支；
-          # 有的话显式抓成远端跟踪引用，后面 --force-with-lease 才有东西可比。
+          # checkout 用 fetch-depth: 0，已经把远端所有分支抓成 refs/remotes/origin/*，直接看本地远端跟踪引用就行。
           remote_ref="refs/remotes/origin/$BOT_BRANCH"
-          remote_heads=$(git ls-remote --heads origin "refs/heads/$BOT_BRANCH")
-          if [ -n "$remote_heads" ]; then
-            git fetch --quiet origin "+refs/heads/$BOT_BRANCH:$remote_ref"
+          if git rev-parse --verify -q "$remote_ref" >/dev/null; then
             remote_branch_exists=true
           else
             remote_branch_exists=false
@@ -209,11 +206,15 @@ jobs:
 
           # 整棵树和远端 bot 分支一样时不重复推送，只更新 PR；避免每天刷一个新提交。
           # 但远端分支已经被合进 main（比如 merge commit 且分支没删）时不能跳过，不然恢复提交推不上去。
-          if [ "$remote_branch_exists" = "true" ] && [ "$(git rev-parse 'HEAD^{tree}')" = "$(git rev-parse "$remote_ref^{tree}")" ] && ! git merge-base --is-ancestor "$remote_ref" HEAD^; then
+          remote_merged=false
+          if [ "$remote_branch_exists" = "true" ] && git merge-base --is-ancestor "$remote_ref" HEAD^; then
+            remote_merged=true
+          fi
+          if [ "$remote_branch_exists" = "true" ] && [ "$remote_merged" = "false" ] && [ "$(git rev-parse 'HEAD^{tree}')" = "$(git rev-parse "$remote_ref^{tree}")" ]; then
             echo "远端 bot 分支的树和新提交一致，跳过推送"
             sha=$(git rev-parse --short "$remote_ref")
           else
-            if [ "$remote_branch_exists" = "true" ] && git merge-base --is-ancestor "$remote_ref" HEAD^; then
+            if [ "$remote_merged" = "true" ]; then
               echo "远端 bot 分支已经合进 main，这次照常推送新提交"
             fi
             if [ "$remote_branch_exists" = "true" ]; then
