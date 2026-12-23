@@ -9,6 +9,9 @@ name: Maintainers
 # 为什么用 GITHUB_TOKEN 开 PR：提交信息带 [skip ci]，CI 不跟着跑，这条 workflow 跟现有 CI 互不依赖。
 # 为什么读名单要 GitHub App：GITHUB_TOKEN 没有组织权限，读不了组织仓库的协作者；
 # App 只读（Metadata: read + Members: read），写入仍然用当次 GITHUB_TOKEN。
+# 为什么单独成文件：名单同步要自己的触发（定时 + 手动）、自己的权限和自己的并发组，
+# 跟编译、审计、发布互不依赖；放在自己文件里，改它不会动现有 CI 的位置。
+# 开 PR 还要求仓库 Settings → Actions → General 打开「Allow GitHub Actions to create and approve pull requests」。
 
 on:
   schedule:
@@ -34,7 +37,10 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
+      # 固定检出 main：手动触发时就算选了别的分支，也不把那个分支的提交带进 PR。
       - uses: actions/checkout@v4
+        with:
+          ref: main
 
       - name: 检查 App 配置
         if: vars.MAINTAINERS_APP_CLIENT_ID == ''
@@ -46,9 +52,16 @@ jobs:
       # 走 workload federation（OIDC）换令牌：不传 private-key，只填 Client ID。
       # 要求 App 是组织自有的 private App，并配好信任本 workflow 的 federation policy。
       - id: app-token
+        continue-on-error: true
         uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
         with:
           client-id: ${{ vars.MAINTAINERS_APP_CLIENT_ID }}
+
+      - name: 检查 App 令牌
+        if: steps.app-token.outcome == 'failure'
+        run: |
+          echo "::error::没换到 GitHub App 令牌：检查仓库变量 MAINTAINERS_APP_CLIENT_ID，以及 App 上信任本 workflow 的 federation policy（仓库、workflow、分支、事件）" >&2
+          exit 1
 
       - id: sync
         name: 重画 README 维护者名单
@@ -64,8 +77,8 @@ jobs:
           import urllib.error
           import urllib.request
 
-          START = "<!-- maintainers:start -->"
-          END = "<!-- maintainers:end -->"
+          START_MARKER = "<!-- maintainers:start -->"
+          END_MARKER = "<!-- maintainers:end -->"
           README = "README.md"
           MAINTAINER_ROLES = {"admin", "maintain"}
 
@@ -133,13 +146,13 @@ jobs:
           with open(README, "r", encoding="utf-8", newline="") as handle:
               original = handle.read()
 
-          if original.count(START) != 1 or original.count(END) != 1:
-              fail(f"{README} 里的锚点必须恰好各出现一次：{START} / {END}；找不到就别猜位置，先补锚点")
+          if original.count(START_MARKER) != 1 or original.count(END_MARKER) != 1:
+              fail(f"{README} 里的锚点必须恰好各出现一次：{START_MARKER} / {END_MARKER}；找不到就别猜位置，先补锚点")
 
-          start = original.index(START) + len(START)
-          end = original.index(END)
+          start = original.index(START_MARKER) + len(START_MARKER)
+          end = original.index(END_MARKER)
           if end < start:
-              fail(f"{README} 里 {START} 必须在 {END} 前面")
+              fail(f"{README} 里 {START_MARKER} 必须在 {END_MARKER} 前面")
 
           updated = original[:start] + "\n" + rendered + "\n" + original[end:]
           if updated == original:
@@ -174,7 +187,7 @@ jobs:
         run: |
           branch="chore/maintainers-bot"
           body=$(cat <<EOF
-          这个 PR 是 .github/workflows/maintainers.yml 自动开的，只改 README「维护者与贡献者」锚点里的内容。
+          这个 PR 是 .github/workflows/maintainers.yml 自动开的，只改 README「维护者与贡献者」锚点里的内容，没动代码，不需要跑 scripts/check.sh。
 
           - 当前名单：${CURRENT}
           - 本次新增：${ADDED}
