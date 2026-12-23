@@ -1,17 +1,12 @@
 name: Maintainers
 
-# 维护者名单同步：单独一条 workflow，不塞进 ci.yml，也不改其它 workflow。
-# 维护者是谁以 GitHub 仓库权限为准（协作者里角色是 admin 或 maintain 的人），
-# README「维护者与贡献者」里的锚点区块只是它的投影：锚点里的内容由这里重画，
-# 名单有变化就开 PR 等人合并，不直推 main。
+# 维护者名单同步：维护者是谁以 GitHub 仓库权限为准（协作者里角色是 admin 或 maintain 的人），
+# README「维护者与贡献者」里的锚点区块只是它的投影；名单有变化就开 PR 等人合并。
 #
-# 为什么不直推：main 有分支保护，要求走 PR；GITHUB_TOKEN 只有 write 角色，推不上去。
-# 为什么用 GITHUB_TOKEN 开 PR：提交信息带 [skip ci]，CI 不跟着跑，这条 workflow 跟现有 CI 互不依赖。
-# 为什么读名单要 GitHub App：GITHUB_TOKEN 没有组织权限，读不了组织仓库的协作者；
-# App 只读（Metadata: read + Members: read），写入仍然用当次 GITHUB_TOKEN。
-# 为什么单独成文件：名单同步要自己的触发（定时 + 手动）、自己的权限和自己的并发组，
-# 跟编译、审计、发布互不依赖；放在自己文件里，改它不会动现有 CI 的位置。
-# 开 PR 还要求仓库 Settings → Actions → General 打开「Allow GitHub Actions to create and approve pull requests」。
+# 为什么单独成文件：名单同步要自己的触发（定时 + 手动）、权限和并发组，跟编译、审计、发布互不依赖。
+# 为什么不直推 main：main 有分支保护要求走 PR，GITHUB_TOKEN 只有 write 角色也推不上去。
+# 为什么读名单要 GitHub App：GITHUB_TOKEN 没有组织权限，读不了组织仓库的协作者；App 只读，写入仍用 GITHUB_TOKEN。
+# 为什么用 GITHUB_TOKEN 开 PR：提交带 [skip ci]，CI 不跟着跑；仓库要打开「Allow GitHub Actions to create and approve pull requests」。
 
 on:
   schedule:
@@ -20,7 +15,7 @@ on:
 
 # 只有这一个 job，权限按需给：
 #   contents: write       推 bot 分支、建提交
-#   pull-requests: write  查已有的 bot PR、开 PR
+#   pull-requests: write  查 / 开 / 改 / 关 bot PR
 #   id-token: write       用 OIDC 换 GitHub App 安装令牌（不存私钥 secret）
 permissions:
   contents: write
@@ -42,20 +37,14 @@ jobs:
         with:
           ref: main
 
-      - name: 检查 App 配置
-        if: vars.MAINTAINERS_APP_CLIENT_ID == ''
-        run: |
-          echo "::error::仓库变量 MAINTAINERS_APP_CLIENT_ID 还没配：先建 GitHub App、配 federation policy，再把 Client ID 填进来" >&2
-          exit 1
-
-      # App 只读：只能看组织成员和仓库元数据，不能写任何东西。
-      # 走 workload federation（OIDC）换令牌：不传 private-key，只填 Client ID。
-      # 要求 App 是组织自有的 private App，并配好信任本 workflow 的 federation policy。
+      # 只读令牌：只给 Members / Metadata 的 read，走 workload federation（OIDC）换，不传 private-key。
       - id: app-token
         continue-on-error: true
         uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
         with:
           client-id: ${{ vars.MAINTAINERS_APP_CLIENT_ID }}
+          permission-members: read
+          permission-metadata: read
 
       - name: 检查 App 令牌
         if: steps.app-token.outcome == 'failure'
@@ -65,6 +54,7 @@ jobs:
 
       - id: sync
         name: 重画 README 维护者名单
+        if: steps.app-token.outcome == 'success'
         env:
           MAINTAINERS_TOKEN: ${{ steps.app-token.outputs.token }}
           GITHUB_REPOSITORY: ${{ github.repository }}
@@ -100,7 +90,7 @@ jobs:
 
           token = os.environ.get("MAINTAINERS_TOKEN", "").strip()
           if not token:
-              fail("MAINTAINERS_TOKEN 是空的：App 令牌没换到，检查仓库变量 MAINTAINERS_APP_CLIENT_ID 和 federation policy")
+              fail("没拿到 App 令牌：检查仓库变量 MAINTAINERS_APP_CLIENT_ID 和 federation policy")
 
           api = os.environ.get("GITHUB_API_URL", "https://api.github.com").rstrip("/")
           repo = os.environ["GITHUB_REPOSITORY"]
@@ -160,9 +150,10 @@ jobs:
               write_output(changed="false")
               raise SystemExit(0)
 
-          old_names = set(re.findall(r"\[@([A-Za-z0-9-]+)\]", original[start:end]))
-          added = sorted(logins - old_names, key=str.casefold)
-          removed = sorted(old_names - logins, key=str.casefold)
+          old_by_key = {name.casefold(): name for name in re.findall(r"\[@([A-Za-z0-9-]+)\]", original[start:end])}
+          new_by_key = {name.casefold(): name for name in logins}
+          added = sorted((new_by_key[key] for key in new_by_key.keys() - old_by_key.keys()), key=str.casefold)
+          removed = sorted((old_by_key[key] for key in old_by_key.keys() - new_by_key.keys()), key=str.casefold)
 
           with open(README, "w", encoding="utf-8", newline="") as handle:
               handle.write(updated)
@@ -177,7 +168,7 @@ jobs:
           PY
 
       - name: 有变化就开 PR
-        if: steps.sync.outputs.changed == 'true'
+        if: steps.sync.outcome == 'success' && steps.sync.outputs.changed == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
           GITHUB_REPOSITORY: ${{ github.repository }}
@@ -186,34 +177,63 @@ jobs:
           CURRENT: ${{ steps.sync.outputs.current }}
         run: |
           branch="chore/maintainers-bot"
+          remote_branch_exists=false
+          if git ls-remote --exit-code --heads origin "$branch" >/dev/null 2>&1; then
+            # checkout 只抓了 main，这里显式把 bot 分支抓成远端跟踪引用，--force-with-lease 才有东西可比。
+            git fetch --quiet origin "+refs/heads/$branch:refs/remotes/origin/$branch"
+            remote_branch_exists=true
+          fi
+
+          # bot 分支上已经是同一份 README 时不重复提交，只更新 PR；避免每天刷一个新提交。
+          if [ "$remote_branch_exists" = "true" ] && git show "refs/remotes/origin/$branch:README.md" | cmp -s - README.md; then
+            sha=$(git rev-parse --short "refs/remotes/origin/$branch")
+          else
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git checkout -B "$branch"
+            git add README.md
+            git commit -m "chore(readme): 同步维护者名单 [skip ci]" -m "新增：${ADDED}；移除：${REMOVED}"
+            if [ "$remote_branch_exists" = "true" ]; then
+              expected=$(git rev-parse "refs/remotes/origin/$branch")
+              git push --force-with-lease="refs/heads/$branch:${expected}" origin "HEAD:refs/heads/$branch"
+            else
+              git push origin "HEAD:refs/heads/$branch"
+            fi
+            sha=$(git rev-parse --short HEAD)
+          fi
+
           body=$(cat <<EOF
           这个 PR 是 .github/workflows/maintainers.yml 自动开的，只改 README「维护者与贡献者」锚点里的内容，没动代码，不需要跑 scripts/check.sh。
 
           - 当前名单：${CURRENT}
           - 本次新增：${ADDED}
           - 本次移除：${REMOVED}
+          - 对应提交：${sha}
 
           合并这个 PR 就算确认这次名单变更。
           EOF
           )
 
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git checkout -B "$branch"
-          git add README.md
-          git commit -m "chore(readme): 同步维护者名单 [skip ci]" -m "新增：${ADDED}；移除：${REMOVED}"
-
-          if git ls-remote --exit-code --heads origin "$branch" >/dev/null 2>&1; then
-            git fetch --quiet origin "$branch"
-            git push --force-with-lease origin "HEAD:refs/heads/$branch"
-          else
-            git push origin "HEAD:refs/heads/$branch"
-          fi
-
-          pr_number=$(gh pr list --repo "$GITHUB_REPOSITORY" --head "$branch" --state open --json number --jq '.[0].number // empty')
+          # 只认同仓库、开向 main、head 是 bot 分支的 PR，别把同名 fork 分支的 PR 当成自己的。
+          pr_number=$(gh pr list --repo "$GITHUB_REPOSITORY" --head "$branch" --base main --state open \
+            --json number,isCrossRepository --jq 'map(select(.isCrossRepository == false)) | .[0].number // empty')
           if [ -n "$pr_number" ]; then
             gh pr edit "$pr_number" --repo "$GITHUB_REPOSITORY" --body "$body"
           else
             gh pr create --repo "$GITHUB_REPOSITORY" --base main --head "$branch" \
               --title "chore(readme): 同步维护者名单" --body "$body"
+          fi
+
+      - name: 没变化就关掉过期的 bot PR
+        if: steps.sync.outcome == 'success' && steps.sync.outputs.changed != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+        run: |
+          branch="chore/maintainers-bot"
+          pr_number=$(gh pr list --repo "$GITHUB_REPOSITORY" --head "$branch" --base main --state open \
+            --json number,isCrossRepository --jq 'map(select(.isCrossRepository == false)) | .[0].number // empty')
+          if [ -n "$pr_number" ]; then
+            gh pr close "$pr_number" --repo "$GITHUB_REPOSITORY" \
+              --comment "维护者名单已经和仓库权限一致，README 不用改，这个自动 PR 过期了，先关掉。"
           fi
