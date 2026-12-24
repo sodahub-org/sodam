@@ -661,6 +661,7 @@ impl EqControl {
         (enabled, gains)
     }
 
+    #[cfg(test)]
     fn load_params(&self) -> (bool, [f64; BAND_COUNT]) {
         Self::decode_params(self.load_packed())
     }
@@ -826,7 +827,6 @@ impl Limiter {
         for sample in samples.iter() {
             peak = peak.max(sample.abs());
         }
-        let mut attacked = false;
         if peak > self.ceiling {
             let required = self.ceiling / peak;
             if required < self.gain {
@@ -835,16 +835,12 @@ impl Limiter {
             // 只要输入仍高于 ceiling，就刷新 hold；否则持续过载时增益会在
             // hold 结束后开始释放，下一帧又被压回去，形成不必要的抖动。
             self.hold_remaining = self.hold_samples;
-            attacked = true;
-        }
-        if !attacked {
-            if self.hold_remaining > 0 {
-                self.hold_remaining -= 1;
-            } else if self.gain < 1.0 {
-                self.gain = 1.0 - (1.0 - self.gain) * self.release_coeff;
-                if 1.0 - self.gain < 1e-25 {
-                    self.gain = 1.0;
-                }
+        } else if self.hold_remaining > 0 {
+            self.hold_remaining -= 1;
+        } else if self.gain < 1.0 {
+            self.gain = 1.0 - (1.0 - self.gain) * self.release_coeff;
+            if 1.0 - self.gain < 1e-25 {
+                self.gain = 1.0;
             }
         }
         for sample in samples.iter_mut() {
@@ -2511,6 +2507,11 @@ mod tests {
             assert!(
                 (total - expected).abs() < 0.02,
                 "{id}: 1 kHz 合成响应应为 {expected} dB，实际 {total}"
+            );
+            let band_1k = f64::from(bands.0[5]);
+            assert!(
+                (total - band_1k).abs() > 0.01,
+                "{id}: 1 kHz 合成响应不应等于 1k 段增益 {band_1k} dB"
             );
         }
     }

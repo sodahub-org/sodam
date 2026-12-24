@@ -29,7 +29,9 @@ impl LoopSource {
         let frames = sample_rate as usize;
         let mut data = Vec::with_capacity(frames * 2);
         for frame in 0..frames {
-            let value = (0.5
+            // 幅度 10.0：自动前级 -19.4 dB 后仍高于限幅 ceiling，让 attack/hold/release
+            // 真正参与基准，而不是只跑一遍限幅器的峰值检测。
+            let value = (10.0
                 * (2.0 * std::f64::consts::PI * 440.0 * frame as f64 / f64::from(sample_rate))
                     .sin()) as f32;
             data.push(value);
