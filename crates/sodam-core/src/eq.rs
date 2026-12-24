@@ -897,6 +897,9 @@ pub struct EqSource<S> {
     generation: u64,
     channels: usize,
     sample_rate: u32,
+    frame_channels: usize,
+    frame_sample_rate: u32,
+    frame_span_len: Option<usize>,
     frame: Vec<f32>,
     work: Vec<f64>,
     frame_pos: usize,
@@ -947,6 +950,9 @@ where
             generation,
             channels: channels.max(1),
             sample_rate: sample_rate.max(1),
+            frame_channels: channels.max(1),
+            frame_sample_rate: sample_rate.max(1),
+            frame_span_len: None,
             frame: Vec::new(),
             work: Vec::new(),
             frame_pos: 0,
@@ -983,6 +989,7 @@ where
     fn clear_state(&mut self) {
         self.frame_pos = 0;
         self.frame_len = 0;
+        self.frame_span_len = None;
         self.eof = false;
         self.clear_dsp_state();
     }
@@ -998,6 +1005,9 @@ where
         let sample_rate = sample_rate.max(1);
         self.channels = channels;
         self.sample_rate = sample_rate;
+        self.frame_channels = channels;
+        self.frame_sample_rate = sample_rate;
+        self.frame_span_len = None;
         self.frame.resize(channels, 0.0);
         self.work.resize(channels, 0.0);
         self.filters.clear();
@@ -1017,15 +1027,11 @@ where
     }
 
     fn clear_dsp_state(&mut self) {
-        for value in &mut self.filters {
-            *value = 0.0;
-        }
+        self.filters.fill(0.0);
         for coeff in &mut self.coeffs {
             *coeff = BandCoeffs::default();
         }
-        for gain in &mut self.coeff_gains {
-            *gain = f64::NAN;
-        }
+        self.coeff_gains.fill(f64::NAN);
         for (index, ramp) in self.gain_ramps.iter_mut().enumerate() {
             ramp.snap(0.0);
             self.current_gains[index] = 0.0;
@@ -1320,6 +1326,9 @@ where
             self.update_control();
             self.frames_until_update = self.block_frames;
         }
+        self.frame_channels = self.channels;
+        self.frame_sample_rate = self.sample_rate;
+        self.frame_span_len = self.inner.current_span_len();
         let channels = self.channels;
         let mut count = 0usize;
         while count < channels {
@@ -1355,21 +1364,38 @@ where
 {
     fn current_span_len(&self) -> Option<usize> {
         let pending = self.frame_len.saturating_sub(self.frame_pos);
+        if pending > 0 {
+            let inner_len = self.inner.current_span_len();
+            if inner_len == Some(0) {
+                return Some(pending);
+            }
+            if let Some(frame_len) = self.frame_span_len {
+                if frame_len > 0 && inner_len != Some(frame_len) {
+                    return Some(frame_len);
+                }
+            }
+            return inner_len.or(Some(pending));
+        }
         if self.eof {
-            return Some(pending);
+            return Some(0);
         }
-        match self.inner.current_span_len() {
-            Some(0) if pending > 0 => Some(pending),
-            other => other,
-        }
+        self.inner.current_span_len()
     }
 
     fn channels(&self) -> ChannelCount {
-        self.inner.channels()
+        if self.frame_len > self.frame_pos {
+            ChannelCount::new(self.frame_channels as u16).unwrap_or_else(|| self.inner.channels())
+        } else {
+            self.inner.channels()
+        }
     }
 
     fn sample_rate(&self) -> SampleRate {
-        self.inner.sample_rate()
+        if self.frame_len > self.frame_pos {
+            SampleRate::new(self.frame_sample_rate).unwrap_or_else(|| self.inner.sample_rate())
+        } else {
+            self.inner.sample_rate()
+        }
     }
 
     fn total_duration(&self) -> Option<Duration> {
@@ -1377,16 +1403,25 @@ where
     }
 
     fn try_seek(&mut self, pos: Duration) -> Result<(), SeekError> {
-        self.clear_state();
-        let result = self.inner.try_seek(pos);
-        let inner_channels = self.inner.channels().get() as usize;
-        let inner_rate = self.inner.sample_rate().get();
-        if inner_channels != self.channels || inner_rate != self.sample_rate {
-            self.configure_span(inner_channels, inner_rate);
-        } else {
-            self.snap_to_target();
+        match self.inner.try_seek(pos) {
+            Ok(()) => {
+                self.clear_state();
+                let inner_channels = self.inner.channels().get() as usize;
+                let inner_rate = self.inner.sample_rate().get();
+                if inner_channels != self.channels || inner_rate != self.sample_rate {
+                    self.configure_span(inner_channels, inner_rate);
+                } else {
+                    self.snap_to_target();
+                }
+                Ok(())
+            }
+            Err(err) if err.source_intact() => Err(err),
+            Err(err) => {
+                self.clear_state();
+                self.snap_to_target();
+                Err(err)
+            }
         }
-        result
     }
 }
 
@@ -2459,6 +2494,40 @@ mod tests {
         }
     }
 
+    struct NoSeekSource(rodio::buffer::SamplesBuffer);
+
+    impl Iterator for NoSeekSource {
+        type Item = f32;
+
+        fn next(&mut self) -> Option<f32> {
+            self.0.next()
+        }
+    }
+
+    impl Source for NoSeekSource {
+        fn current_span_len(&self) -> Option<usize> {
+            self.0.current_span_len()
+        }
+
+        fn channels(&self) -> ChannelCount {
+            self.0.channels()
+        }
+
+        fn sample_rate(&self) -> SampleRate {
+            self.0.sample_rate()
+        }
+
+        fn total_duration(&self) -> Option<Duration> {
+            self.0.total_duration()
+        }
+
+        fn try_seek(&mut self, _pos: Duration) -> Result<(), SeekError> {
+            Err(SeekError::NotSupported {
+                underlying_source: "NoSeekSource",
+            })
+        }
+    }
+
     #[test]
     fn svf_time_domain_matches_closed_form() {
         let cases = [
@@ -2748,7 +2817,7 @@ mod tests {
         assert_eq!(soft_clip(-0.5), -0.5);
         assert_eq!(soft_clip(0.98), 0.98);
         assert_eq!(soft_clip(-0.98), -0.98);
-        let expected = 0.98 + 0.02 * ((0.99 - 0.98) / 0.02).tanh();
+        let expected = 0.98 + 0.02 * ((0.99_f64 - 0.98) / 0.02).tanh();
         assert!((soft_clip(0.99) - expected).abs() < 1e-12);
         assert!((soft_clip(-0.99) + expected).abs() < 1e-12);
         assert!(soft_clip(1.5) <= 1.0 && soft_clip(1.5) > 0.999);
@@ -3142,6 +3211,47 @@ mod tests {
     }
 
     #[test]
+    fn eq_source_buffered_frame_keeps_span_properties() {
+        let control = control_with(true, [0.0, 0.0, 0.0, 0.0, 0.0, 6.0, 0.0, 0.0, 0.0, 0.0]);
+        let span0 = vec![0.1f32, 0.2];
+        let span1 = vec![0.3f32; 800];
+        let source = SpanSource::new(vec![(2, 48_000, span0), (1, 8_000, span1)]);
+        let mut eq_source = EqSource::new(source, control);
+        assert_eq!(eq_source.channels().get(), 2);
+        assert_eq!(eq_source.sample_rate().get(), 48_000);
+        assert_eq!(eq_source.current_span_len(), Some(2));
+
+        let _ = eq_source.next();
+        assert_eq!(eq_source.channels().get(), 2, "pending 样本仍属于旧 span");
+        assert_eq!(eq_source.sample_rate().get(), 48_000);
+        assert_eq!(eq_source.current_span_len(), Some(2));
+
+        let _ = eq_source.next();
+        assert_eq!(eq_source.channels().get(), 1);
+        assert_eq!(eq_source.sample_rate().get(), 8_000);
+        assert_eq!(eq_source.current_span_len(), Some(800));
+    }
+
+    #[test]
+    fn eq_source_try_seek_preserves_pending_on_intact_error() {
+        let control = control_with(true, [0.0, 0.0, 0.0, 0.0, 0.0, 6.0, 0.0, 0.0, 0.0, 0.0]);
+        let input = vec![0.1f32, 0.2, 0.3, 0.4];
+        let mut source = EqSource::new(NoSeekSource(samples_source(input, 2, 48_000)), control);
+        let first = source.next().expect("第一帧左声道");
+        assert!(first.is_finite());
+        assert_eq!(source.frame_pos, 1);
+        assert_eq!(source.frame_len, 2);
+
+        let err = source.try_seek(Duration::ZERO).expect_err("seek 应失败");
+        assert!(err.source_intact());
+        assert_eq!(source.frame_pos, 1, "source_intact 错误应保留 pending 帧");
+        assert_eq!(source.frame_len, 2);
+        let second = source.next().expect("pending 右声道");
+        assert!(second.is_finite());
+        assert_eq!(source.frame_pos, 2);
+    }
+
+    #[test]
     fn eq_source_try_seek_reconfigures_span_and_readback() {
         let control = control_with(true, [0.0, 0.0, 0.0, 0.0, 0.0, 6.0, 0.0, 0.0, 0.0, 0.0]);
         let span0 = vec![0.1f32; 800];
@@ -3227,6 +3337,7 @@ mod tests {
         let control = Arc::new(EqControl::new());
         let high = BandGains([12.0; BAND_COUNT]);
         let low = BandGains([-12.0; BAND_COUNT]);
+        control.set_params(true, &high);
         let writer = control.clone();
         let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let done_writer = done.clone();

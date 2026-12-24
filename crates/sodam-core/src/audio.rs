@@ -675,8 +675,8 @@ fn rebuild_player_at(
     player.pause();
     if position > std::time::Duration::ZERO {
         // 队列里的 current 还是 Empty，直接 seek 会返回 NotSupported；
-        // 先拉一整帧把当前音源物化出来，这一帧会被下面的 seek 冲掉。
-        // 只拉一个样本会让立体声解码器停在奇声道偏移，seek 后左右声道互换。
+        // 先拉一帧把当前音源物化出来。播放器已暂停，这些样本是静音，
+        // 不会推进 decoder；seek 是绝对定位，帧对齐由 seek 本身保证。
         let channels = source.channels().get() as usize;
         for _ in 0..channels.max(1) {
             let _ = source.next();
@@ -3081,15 +3081,15 @@ mod tests {
         .expect("重建应该成功");
         let samples = drain_mixer_samples(&mut source, 64);
         assert!(samples.len() >= 2);
-        // 0.5 s 处 1 kHz 余弦为 +1：左声道 +0.5，右声道 -0.5；奇偏移会让左右互换。
+        // 验证 seek 后第一帧仍在帧边界：0.5 s 处 1 kHz 余弦为 +1，左 +0.5、右 -0.5。
         assert!(
             samples[0] > 0.1,
-            "左声道应为正，实际 {}（可能 seek 落在奇样本偏移）",
+            "左声道应为正，实际 {}（seek 后左右声道可能互换）",
             samples[0]
         );
         assert!(
             samples[1] < -0.1,
-            "右声道应为负，实际 {}（可能 seek 落在奇样本偏移）",
+            "右声道应为负，实际 {}（seek 后左右声道可能互换）",
             samples[1]
         );
     }
@@ -4706,6 +4706,26 @@ mod tests {
         assert!(guard.len() >= 2, "重配后应打开新输出");
         let mut second = guard.remove(1);
         drop(guard);
+        // 新 mixer 先发布、播放器后接上；用一条音量回执确认重配命令已处理完，
+        // 再恢复测量音量，避免在空 mixer 上量到静音。
+        let current_volume = engine.snapshot().volume;
+        let ack_volume = if (current_volume - 0.42).abs() < 0.001 {
+            0.43
+        } else {
+            0.42
+        };
+        engine.set_volume(ack_volume);
+        let snap = wait_for(&engine, |snap| (snap.volume - ack_volume).abs() < 0.001);
+        assert!(
+            (snap.volume - ack_volume).abs() < 0.001,
+            "重配后的音量回执没有回来"
+        );
+        engine.set_volume(current_volume);
+        let snap = wait_for(&engine, |snap| (snap.volume - current_volume).abs() < 0.001);
+        assert!(
+            (snap.volume - current_volume).abs() < 0.001,
+            "恢复音量回执没有回来"
+        );
         let _ = drain_mixer_samples(&mut second, 4_800);
         let after = rms(&drain_mixer_samples(&mut second, 4_800));
         assert!(

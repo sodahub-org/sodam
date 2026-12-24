@@ -6311,6 +6311,9 @@ impl Root {
             &mut incoming.audio_sample_rate,
         );
         self.settings = incoming.clone();
+        if old.eq != incoming.eq {
+            self.engine.set_eq(&incoming.eq);
+        }
 
         // 主题：与 `set_ui_theme*` 同一套应用逻辑（认不得的值回到跟随系统），不落盘。
         if old.theme != incoming.theme {
