@@ -1235,10 +1235,11 @@ where
             let dry = f64::from(self.frame[channel]);
             let processed = self.work[channel];
             let out = if wet <= 0.0 {
+                // wet=0 直接走干声：处理支路算出 NaN/Inf 时，0.0 * NaN 会把干声一块毁掉。
                 dry
             } else {
                 let mixed = dry * (1.0 - wet) + processed * wet;
-                // 削波量随 wet 缩放：淡出末端不会从削波值跳回干声；wet=0 由上面的短路保住旁路 bit-exact。
+                // 削波量随 wet 缩放，淡出末端不会从削波值跳回干声。
                 let clipped = soft_clip(mixed);
                 mixed + wet * (clipped - mixed)
             };
