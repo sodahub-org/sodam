@@ -2858,6 +2858,68 @@ mod tests {
         samples
     }
 
+    struct SpanSource {
+        spans: Vec<(u16, u32, Vec<f32>)>,
+        index: usize,
+        pos: usize,
+    }
+
+    impl SpanSource {
+        fn new(spans: Vec<(u16, u32, Vec<f32>)>) -> Self {
+            Self {
+                spans,
+                index: 0,
+                pos: 0,
+            }
+        }
+
+        fn current(&self) -> Option<&(u16, u32, Vec<f32>)> {
+            self.spans.get(self.index)
+        }
+    }
+
+    impl Iterator for SpanSource {
+        type Item = f32;
+
+        fn next(&mut self) -> Option<f32> {
+            let (_, _, samples) = self.spans.get(self.index)?;
+            if self.pos >= samples.len() {
+                return None;
+            }
+            let sample = samples[self.pos];
+            self.pos += 1;
+            if self.pos == samples.len() {
+                self.index += 1;
+                self.pos = 0;
+            }
+            Some(sample)
+        }
+    }
+
+    impl rodio::Source for SpanSource {
+        fn current_span_len(&self) -> Option<usize> {
+            self.current().map(|(_, _, samples)| samples.len())
+        }
+
+        fn channels(&self) -> rodio::ChannelCount {
+            self.current().map_or(
+                rodio::ChannelCount::new(1).expect("1 channel"),
+                |(channels, _, _)| rodio::ChannelCount::new(*channels).expect("channels"),
+            )
+        }
+
+        fn sample_rate(&self) -> rodio::SampleRate {
+            self.current().map_or(
+                rodio::SampleRate::new(48_000).expect("48k"),
+                |(_, rate, _)| rodio::SampleRate::new(*rate).expect("rate"),
+            )
+        }
+
+        fn total_duration(&self) -> Option<std::time::Duration> {
+            None
+        }
+    }
+
     fn rms(samples: &[f32]) -> f32 {
         if samples.is_empty() {
             return 0.0;
@@ -4427,6 +4489,23 @@ mod tests {
                 "第 {frame} 帧左右声道应反相：{left} / {right}"
             );
         }
+    }
+
+    #[test]
+    fn eq_source_span_change_recomputes_in_audio_path() {
+        let control = test_eq_control();
+        control.set_eq(&single_band_1k());
+        let span0 = vec![0.1f32; 800];
+        let span1 = vec![0.1f32; 4_800 * 2];
+        let source = SpanSource::new(vec![(1, 8_000, span0), (2, 48_000, span1)]);
+        let mut wrapped = wrap_decoder(source, &control);
+        assert_eq!(control.snapshot().decoder_sample_rate, 8_000);
+        assert!((control.snapshot().applied_preamp_db + 7.0).abs() < 1e-6);
+
+        let output: Vec<f32> = wrapped.by_ref().collect();
+        assert_eq!(output.len(), 800 + 4_800 * 2);
+        assert_eq!(control.snapshot().decoder_sample_rate, 48_000);
+        assert!((control.snapshot().applied_preamp_db + 7.0).abs() < 1e-6);
     }
 
     #[test]

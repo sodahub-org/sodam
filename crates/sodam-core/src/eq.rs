@@ -620,12 +620,6 @@ pub struct EqControl {
     generation: AtomicU64,
 }
 
-impl Default for EqControl {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
 impl EqControl {
     pub fn new() -> Self {
         Self {
@@ -640,7 +634,7 @@ impl EqControl {
         self.set_params(eq.enabled, &eq.bands);
     }
 
-    pub fn set_params(&self, enabled: bool, bands: &BandGains) {
+    fn set_params(&self, enabled: bool, bands: &BandGains) {
         self.control
             .store(pack_control(enabled, &bands.0), Ordering::Release);
     }
@@ -837,9 +831,11 @@ impl Limiter {
             let required = self.ceiling / peak;
             if required < self.gain {
                 self.gain = required;
-                self.hold_remaining = self.hold_samples;
-                attacked = true;
             }
+            // 只要输入仍高于 ceiling，就刷新 hold；否则持续过载时增益会在
+            // hold 结束后开始释放，下一帧又被压回去，形成不必要的抖动。
+            self.hold_remaining = self.hold_samples;
+            attacked = true;
         }
         if !attacked {
             if self.hold_remaining > 0 {
@@ -963,12 +959,16 @@ where
         source
     }
 
-    /// 清帧缓冲、滤波器、限幅器、平滑与交叉淡化状态，并吸附到当前目标。
-    pub fn reset_state(&mut self) {
+    fn clear_state(&mut self) {
         self.frame_pos = 0;
         self.frame_len = 0;
         self.eof = false;
         self.clear_dsp_state();
+    }
+
+    /// 清帧缓冲、滤波器、限幅器、平滑与交叉淡化状态，并吸附到当前目标。
+    pub fn reset_state(&mut self) {
+        self.clear_state();
         self.snap_to_target();
     }
 
@@ -1356,8 +1356,16 @@ where
     }
 
     fn try_seek(&mut self, pos: Duration) -> Result<(), SeekError> {
-        self.reset_state();
-        self.inner.try_seek(pos)
+        self.clear_state();
+        let result = self.inner.try_seek(pos);
+        let inner_channels = self.inner.channels().get() as usize;
+        let inner_rate = self.inner.sample_rate().get();
+        if inner_channels != self.channels || inner_rate != self.sample_rate {
+            self.configure_span(inner_channels, inner_rate);
+        } else {
+            self.snap_to_target();
+        }
+        result
     }
 }
 
@@ -2420,6 +2428,14 @@ mod tests {
         fn total_duration(&self) -> Option<Duration> {
             None
         }
+
+        fn try_seek(&mut self, _pos: Duration) -> Result<(), SeekError> {
+            if self.index + 1 < self.spans.len() {
+                self.index += 1;
+                self.pos = 0;
+            }
+            Ok(())
+        }
     }
 
     #[test]
@@ -2663,6 +2679,41 @@ mod tests {
         let mut loud = [3.0, -3.0];
         limiter.process(&mut loud);
         assert!(loud[0].abs() <= ceiling + 1e-12 && loud[1].abs() <= ceiling + 1e-12);
+    }
+
+    #[test]
+    fn limiter_hold_refreshes_while_signal_stays_above_ceiling() {
+        let rate = 48_000u32;
+        let ceiling = limiter_ceiling();
+        let mut limiter = Limiter::new(rate);
+        let mut frame = [2.0f64, 0.1];
+        limiter.process(&mut frame);
+        let gain_after_attack = limiter.gain;
+        let hold_frames = (0.015 * f64::from(rate)).round() as usize;
+
+        // 持续过载：即使当前增益已经够用，也要刷新 hold，不能开始释放。
+        for _ in 0..hold_frames * 2 {
+            let mut loud = [2.0, 0.1];
+            limiter.process(&mut loud);
+            assert!(
+                (limiter.gain - gain_after_attack).abs() < 1e-12,
+                "持续过载时 hold 不应释放"
+            );
+            assert!(loud[0].abs() <= ceiling + 1e-12);
+        }
+
+        // 输入回落后仍要完整 hold 15 ms，再开始释放。
+        for _ in 0..hold_frames {
+            let mut quiet = [0.01, 0.01];
+            limiter.process(&mut quiet);
+            assert!(
+                (limiter.gain - gain_after_attack).abs() < 1e-12,
+                "回落后的 hold 期间增益不应释放"
+            );
+        }
+        let mut quiet = [0.0, 0.0];
+        limiter.process(&mut quiet);
+        assert!(limiter.gain > gain_after_attack, "hold 结束后应开始释放");
     }
 
     #[test]
@@ -3051,6 +3102,24 @@ mod tests {
             "span 变化后应发布新的 decoder 采样率"
         );
         assert!((snap.applied_preamp_db + 7.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn eq_source_try_seek_reconfigures_span_and_readback() {
+        let control = control_with(true, [0.0, 0.0, 0.0, 0.0, 0.0, 6.0, 0.0, 0.0, 0.0, 0.0]);
+        let span0 = vec![0.1f32; 800];
+        let span1 = vec![0.1f32; 4_800 * 2];
+        let source = SpanSource::new(vec![(1, 8_000, span0), (2, 48_000, span1)]);
+        let mut eq_source = EqSource::new(source, control.clone());
+        assert_eq!(control.snapshot().decoder_sample_rate, 8_000);
+
+        eq_source.try_seek(Duration::ZERO).expect("seek");
+        assert_eq!(eq_source.channels().get(), 2);
+        assert_eq!(eq_source.sample_rate().get(), 48_000);
+        assert_eq!(control.snapshot().decoder_sample_rate, 48_000);
+        assert!((control.snapshot().applied_preamp_db + 7.0).abs() < 1e-6);
+        assert_eq!(eq_source.wet, 1.0);
+        assert!(eq_source.next().is_some());
     }
 
     #[test]
