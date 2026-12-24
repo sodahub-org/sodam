@@ -9207,6 +9207,7 @@ mod queue_switch_callback_tests {
     async fn eq_toggle_keeps_curve_and_preset(cx: &mut TestAppContext) {
         let root = open_root(cx);
         cx.update_entity(&root, |root, cx| {
+            root.language = Language::Chinese;
             let mut eq = rock_eq();
             eq.enabled = false;
             root.settings.eq = eq;
@@ -9240,6 +9241,7 @@ mod queue_switch_callback_tests {
     async fn eq_builtin_chips_auto_enable_including_flat(cx: &mut TestAppContext) {
         let root = open_root(cx);
         cx.update_entity(&root, |root, cx| {
+            root.language = Language::Chinese;
             root.settings.eq = sodam_core::eq::EqSettings::default();
             root.select_eq_builtin("flat", cx);
             assert!(root.settings.eq.enabled, "平直 chip 也要自动开启");
@@ -9293,6 +9295,7 @@ mod queue_switch_callback_tests {
     async fn eq_reset_flat_keeps_switch_and_custom_presets(cx: &mut TestAppContext) {
         let root = open_root(cx);
         cx.update_entity(&root, |root, cx| {
+            root.language = Language::Chinese;
             let custom = sodam_core::eq::CustomPreset {
                 id: 1,
                 name: None,
@@ -9376,6 +9379,7 @@ mod queue_switch_callback_tests {
         let root = cx.new(|cx| {
             Root::build_with_path(cx, path, sodam_core::audio::PlaybackEngine::with_no_device)
         });
+        theme::set_theme(ThemeKind::Dark);
         cx.update_entity(&root, |root, _cx| {
             let (enabled, gains) = root.engine.eq_control_params();
             assert!(enabled, "启动时要把 enabled 推给引擎");
