@@ -682,10 +682,8 @@ mod tests {
         let mut eq = eq_with("rock");
         eq.enabled = true;
         let rock_bands = eq.bands;
-        let snapshot = PlaybackSnapshot {
-            track_id: "track".to_string(),
-            ..Default::default()
-        };
+        let mut snapshot = PlaybackSnapshot::default();
+        snapshot.track_id = "track".to_string();
         let active = EqSnapshot {
             applied_preamp_db: -3.9,
             decoder_sample_rate: 48_000,
