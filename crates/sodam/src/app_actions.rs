@@ -1329,18 +1329,23 @@ impl Root {
         cx.notify();
     }
 
+    /// EQ 设置改动后的统一收尾：推给引擎、落盘、写状态行并重绘。
+    fn commit_eq_change(&mut self, message: impl Into<String>, cx: &mut Context<Self>) {
+        self.engine.set_eq(&self.settings.eq);
+        self.save_settings();
+        self.set_status_text(message);
+        cx.notify();
+    }
+
     /// 设置页「开启均衡器」开关：只改 `enabled`，保留曲线与预设。
     pub fn set_eq_enabled(&mut self, enabled: bool, cx: &mut Context<Self>) {
         self.settings.eq.set_enabled(enabled);
-        self.engine.set_eq(&self.settings.eq);
-        self.save_settings();
         let message = if enabled {
             self.tr("已开启均衡器")
         } else {
             self.tr("已关闭均衡器（曲线保留）")
         };
-        self.set_status_text(message);
-        cx.notify();
+        self.commit_eq_change(message, cx);
     }
 
     /// 设置页内置预设 chip：复制预设曲线、自动开启均衡器并落盘。
@@ -1351,8 +1356,6 @@ impl Root {
             return;
         }
         self.settings.eq.set_enabled(true);
-        self.engine.set_eq(&self.settings.eq);
-        self.save_settings();
         let label = sodam_core::eq::preset_label_key(id)
             .map(|key| self.tr(key).to_string())
             .unwrap_or_else(|| id.to_string());
@@ -1365,8 +1368,7 @@ impl Root {
                 &[label],
             ),
         };
-        self.set_status_text(message);
-        cx.notify();
+        self.commit_eq_change(message, cx);
     }
 
     /// 设置页「恢复平直」：只把当前 10 段归零、`preset = "flat"`，
@@ -1379,15 +1381,12 @@ impl Root {
         }
         let enabled = self.settings.eq.enabled;
         self.settings.eq.reset_flat();
-        self.engine.set_eq(&self.settings.eq);
-        self.save_settings();
         let message = if enabled {
             self.tr("已恢复平直")
         } else {
             self.tr("已恢复平直（均衡器仍关闭）")
         };
-        self.set_status_text(message);
-        cx.notify();
+        self.commit_eq_change(message, cx);
     }
 
     /// 按比例跳转播放位置（0.0~1.0）。

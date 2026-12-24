@@ -1333,13 +1333,43 @@ mod tests {
         }
     }
 
+    /// EQ 相关文案 key 清单：预设标签守卫与不夸大守卫共用，避免两处漂移。
+    const EQ_COPY_KEYS: &[&str] = &[
+        "音效",
+        "均衡器",
+        "调整播放时的声音风格，不改变音质档位",
+        "开启均衡器",
+        "关闭或平直时 EQ 不改变样本",
+        "恢复平直",
+        "只把当前 10 段归零，保留开关状态和自定义预设",
+        "均衡器已关闭；开启后可调节曲线",
+        "自定义（未保存）",
+        "当前曲目自动前级 {}",
+        "自动前级按当前曲线峰值预留 1 dB 余量，降低削波风险",
+        "曲线按 48 kHz 参考采样率示意",
+        "竖条是各段增益，曲线是合成频响；拖动竖条调节",
+        "当前采样率下 {} 段不生效",
+        "曲线超出 ±12 dB 显示范围",
+        "{} 段增益 {}",
+        "已开启均衡器",
+        "已关闭均衡器（曲线保留）",
+        "已切换到预设：{}",
+        "已开启均衡器并切换到预设：{}",
+        "已切换到预设：{}（未保存的修改已丢弃）",
+        "已开启均衡器并切换到预设：{}（未保存的修改已丢弃）",
+        "已恢复平直",
+        "已恢复平直（均衡器仍关闭）",
+        "当前已是平直",
+        sodam_core::eq::CUSTOM_PRESET_LABEL_KEY,
+    ];
+
     /// EQ 预设显示名来自 `sodam-core::eq` 的单一来源，必须都有英文翻译，
     /// 且模板占位符个数一致。
     #[test]
     fn eq_preset_labels_have_english_entries() {
         use std::collections::BTreeSet;
 
-        use sodam_core::eq::{preset_label_key, BUILTIN_PRESETS, CUSTOM_PRESET_LABEL_KEY};
+        use sodam_core::eq::{preset_label_key, BUILTIN_PRESETS};
 
         let mut ids = BTreeSet::new();
         let mut keys = BTreeSet::new();
@@ -1364,23 +1394,13 @@ mod tests {
                 preset.label_key
             );
         }
-        let key = CUSTOM_PRESET_LABEL_KEY;
-        let english = Language::english_text(key).expect("英文词典缺少自定义预设模板");
-        assert_ne!(english, key);
-        assert_eq!(key.matches("{}").count(), english.matches("{}").count());
-
-        for template in [
-            "当前曲目自动前级 {}",
-            "{} 段增益 {}",
-            "当前采样率下 {} 段不生效",
-            "已切换到预设：{}",
-            "已开启均衡器并切换到预设：{}",
-            "已切换到预设：{}（未保存的修改已丢弃）",
-            "已开启均衡器并切换到预设：{}（未保存的修改已丢弃）",
-        ] {
+        for template in EQ_COPY_KEYS.iter().filter(|key| key.contains("{}")) {
             let english = Language::english_text(template)
                 .unwrap_or_else(|| panic!("英文词典缺少 EQ 模板：{template}"));
-            assert_ne!(english, template, "英文翻译不能和中文 key 一样：{template}");
+            assert_ne!(
+                english, *template,
+                "英文翻译不能和中文 key 一样：{template}"
+            );
             assert_eq!(
                 template.matches("{}").count(),
                 english.matches("{}").count(),
@@ -1392,36 +1412,8 @@ mod tests {
     /// EQ 文案不夸大：只扫 EQ 相关 key，不扫全词典（现有「适合 24/96 无损」会误伤）。
     #[test]
     fn eq_copy_avoids_overclaiming() {
-        use sodam_core::eq::{BUILTIN_PRESETS, CUSTOM_PRESET_LABEL_KEY};
+        use sodam_core::eq::BUILTIN_PRESETS;
 
-        const EQ_KEYS: &[&str] = &[
-            "音效",
-            "均衡器",
-            "调整播放时的声音风格，不改变音质档位",
-            "开启均衡器",
-            "关闭或平直时 EQ 不改变样本",
-            "恢复平直",
-            "只把当前 10 段归零，保留开关状态和自定义预设",
-            "均衡器已关闭；开启后可调节曲线",
-            "自定义（未保存）",
-            "当前曲目自动前级 {}",
-            "自动前级按当前曲线峰值预留 1 dB 余量，降低削波风险",
-            "曲线按 48 kHz 参考采样率示意",
-            "竖条是各段增益，曲线是合成频响；拖动竖条调节",
-            "当前采样率下 {} 段不生效",
-            "曲线超出 ±12 dB 显示范围",
-            "{} 段增益 {}",
-            "已开启均衡器",
-            "已关闭均衡器（曲线保留）",
-            "已切换到预设：{}",
-            "已开启均衡器并切换到预设：{}",
-            "已切换到预设：{}（未保存的修改已丢弃）",
-            "已开启均衡器并切换到预设：{}（未保存的修改已丢弃）",
-            "已恢复平直",
-            "已恢复平直（均衡器仍关闭）",
-            "当前已是平直",
-            CUSTOM_PRESET_LABEL_KEY,
-        ];
         const FORBIDDEN: &[&str] = &[
             "无损",
             "原音",
@@ -1452,7 +1444,7 @@ mod tests {
             "增益补偿",
         ];
 
-        let mut keys: Vec<&str> = EQ_KEYS.to_vec();
+        let mut keys: Vec<&str> = EQ_COPY_KEYS.to_vec();
         keys.extend(BUILTIN_PRESETS.iter().map(|preset| preset.label_key));
         for key in keys {
             let english = Language::english_text(key)
