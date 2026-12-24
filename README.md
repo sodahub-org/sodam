@@ -239,6 +239,14 @@ Linux 额外提供输出方式（自动 / PipeWire / ALSA），macOS / Windows �
 （非对象）只会丢掉 `eq`，不影响 Cookie 和设备身份；对象里的坏字段会被修复，好的自定义
 预设保留。登出、登录和换号都会保留 EQ。
 
+开启后 EQ 实时生效，不重建播放器、不重开输出；DSP 只认 `enabled` 与 `bands`，`preset`
+只用于界面与配置。处理按 **decoder 采样率**（不是输出采样率）进行，`f0 >= 0.45·fs` 的频段
+自动旁路（例如 8 kHz 下 4k/8k/16k 段不生效）。自动前级在 512 点对数网格上取最大合成增益 M，
+衰减 `-(M + 1 dB)`；限幅 ceiling −1 dBFS（瞬时 attack、15 ms hold、100 ms release）与
+软削波降低削波风险，没有 look-ahead。自动前级与 decoder 采样率通过 `EqSnapshot` 单独回读，
+不写进 `PlaybackSnapshot`。性能基准：`cargo run --release -p sodam-core --example eq_bench`
+（48k ≤ 0.5%、192k ≤ 2% 单核）。
+
 日志默认按 `INFO` 记录在本机。设置页「诊断 → 详细日志」可把六个话题全部提到 `DEBUG`，
 即时生效、重启保持；环境变量与这个开关是并集——两边都只能记更多，不存在谁覆盖谁。
 PipeWire 回退与输出设备日志属于 `audio` 话题；目前没有对应的 `SODAM_AUDIO_LOG` 环境变量，
