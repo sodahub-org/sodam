@@ -611,8 +611,9 @@ fn pack_control(enabled: bool, gains: &[f32; BAND_COUNT]) -> u64 {
 ///
 /// 控制原子一次 `store(Release)` / `load(Acquire)` 打包 10 段 6 bit 增益（0.5 dB 步进）
 /// 与 1 bit `enabled`；回读原子打包 `applied_preamp_db` f32 高 32 位与
-/// `decoder_sample_rate` u32 低 32 位。音频线程每次创建新 `EqSource` 递增 generation，
-/// 旧 source 发布回读前校验 generation，避免覆盖新 source 的回读。
+/// `decoder_sample_rate` u32 低 32 位。generation 原子低 1 位是写锁、高位是代数：
+/// 音频线程每次创建新 `EqSource` 递增代数（等旧写锁释放），旧 source 发布回读前校验代数，
+/// 写回读期间持写锁，避免旧 source 覆盖新 source 的回读。
 pub struct EqControl {
     control: AtomicU64,
     readback: AtomicU64,
@@ -671,15 +672,44 @@ impl EqControl {
     }
 
     fn next_generation(&self) -> u64 {
-        self.generation.fetch_add(1, Ordering::AcqRel) + 1
+        loop {
+            let current = self.generation.load(Ordering::Acquire);
+            if current & 1 == 1 {
+                std::hint::spin_loop();
+                continue;
+            }
+            let next = ((current >> 1) + 1) << 1;
+            if self
+                .generation
+                .compare_exchange(current, next, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                return next >> 1;
+            }
+        }
     }
 
     fn publish_readback(&self, generation: u64, preamp_db: f32, sample_rate: u32) {
-        if self.generation.load(Ordering::Acquire) != generation {
-            return;
-        }
         let packed = (u64::from(preamp_db.to_bits()) << 32) | u64::from(sample_rate);
-        self.readback.store(packed, Ordering::Release);
+        loop {
+            let current = self.generation.load(Ordering::Acquire);
+            if current >> 1 != generation {
+                return;
+            }
+            if current & 1 == 0 {
+                if self
+                    .generation
+                    .compare_exchange(current, current | 1, Ordering::AcqRel, Ordering::Acquire)
+                    .is_ok()
+                {
+                    self.readback.store(packed, Ordering::Release);
+                    self.generation.store(current, Ordering::Release);
+                    return;
+                }
+            } else {
+                std::hint::spin_loop();
+            }
+        }
     }
 }
 
@@ -1078,25 +1108,25 @@ where
 
     fn update_control(&mut self) {
         let packed = self.control.load_packed();
-        if packed == self.last_control {
-            return;
-        }
-        self.last_control = packed;
-        let target = self.target_state(packed);
-        if target.active {
-            self.target_preamp_db = target.preamp_db;
-            if !self.active {
-                self.clear_dsp_state();
+        if packed != self.last_control {
+            self.last_control = packed;
+            let target = self.target_state(packed);
+            if target.active {
+                if !self.active {
+                    self.clear_dsp_state();
+                    self.target_active = true;
+                    self.active = true;
+                    self.target_preamp_db = target.preamp_db;
+                    self.snap_gains_and_preamp(&target.gains, target.preamp_db);
+                    self.recompute_coeffs();
+                    self.wet = 0.0;
+                    self.wet_target = 1.0;
+                    self.wet_step = 1.0 / self.fade_samples.max(1) as f64;
+                    self.publish_readback(true);
+                    return;
+                }
                 self.target_active = true;
-                self.active = true;
-                self.snap_gains_and_preamp(&target.gains, target.preamp_db);
-                self.recompute_coeffs();
-                self.wet = 0.0;
-                self.wet_target = 1.0;
-                self.wet_step = 1.0 / self.fade_samples.max(1) as f64;
-                self.publish_readback(true);
-            } else {
-                self.target_active = true;
+                self.target_preamp_db = target.preamp_db;
                 for (index, ramp) in self.gain_ramps.iter_mut().enumerate() {
                     ramp.set_target(target.gains[index], self.ramp_samples);
                 }
@@ -1111,24 +1141,33 @@ where
                 if self.wet < 1.0 {
                     self.wet_step = 1.0 / self.fade_samples.max(1) as f64;
                 }
-                let block_frames = self.block_frames;
-                for (index, ramp) in self.gain_ramps.iter_mut().enumerate() {
-                    ramp.advance(block_frames);
-                    self.current_gains[index] = ramp.current;
+                self.publish_readback(false);
+            } else {
+                self.target_preamp_db = 0.0;
+                if self.active {
+                    self.target_active = false;
+                    self.wet_target = 0.0;
+                    self.wet_step = 1.0 / self.fade_samples.max(1) as f64;
+                } else {
+                    self.target_active = false;
                 }
-                self.recompute_coeffs();
                 self.publish_readback(false);
             }
-        } else {
-            self.target_preamp_db = 0.0;
-            if self.active {
-                self.target_active = false;
-                self.wet_target = 0.0;
-                self.wet_step = 1.0 / self.fade_samples.max(1) as f64;
-            } else {
-                self.target_active = false;
+        }
+        if self.active {
+            let block_frames = self.block_frames;
+            let mut changed = false;
+            for (index, ramp) in self.gain_ramps.iter_mut().enumerate() {
+                let before = ramp.current;
+                ramp.advance(block_frames);
+                if ramp.current != before {
+                    changed = true;
+                }
+                self.current_gains[index] = ramp.current;
             }
-            self.publish_readback(false);
+            if changed {
+                self.recompute_coeffs();
+            }
         }
     }
 
