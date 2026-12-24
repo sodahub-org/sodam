@@ -3079,18 +3079,24 @@ mod tests {
             &test_eq_control(),
         )
         .expect("重建应该成功");
-        let samples = drain_mixer_samples(&mut source, 64);
-        assert!(samples.len() >= 2);
-        // 验证 seek 后第一帧仍在帧边界：0.5 s 处 1 kHz 余弦为 +1，左 +0.5、右 -0.5。
+        // player.play() 后要等下一次 periodic_access 才解除暂停，先多拉一点，
+        // 再找第一帧非静音样本验证 seek 后的帧边界。
+        let samples = drain_mixer_samples(&mut source, 256);
+        let first = samples
+            .chunks_exact(2)
+            .position(|frame| frame[0].abs() > 0.1 || frame[1].abs() > 0.1)
+            .expect("seek 后应尽快出声");
+        let frame = &samples[first * 2..first * 2 + 2];
+        // 0.5 s 处 1 kHz 余弦为 +1：左 +0.5、右 -0.5；奇偏移会让左右互换。
         assert!(
-            samples[0] > 0.1,
+            frame[0] > 0.1,
             "左声道应为正，实际 {}（seek 后左右声道可能互换）",
-            samples[0]
+            frame[0]
         );
         assert!(
-            samples[1] < -0.1,
+            frame[1] < -0.1,
             "右声道应为负，实际 {}（seek 后左右声道可能互换）",
-            samples[1]
+            frame[1]
         );
     }
 
