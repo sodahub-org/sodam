@@ -870,6 +870,8 @@ pub struct Root {
     pub(crate) env_cookie_opted_out: bool,
     /// 音量滑条的拖动会话：拖动中不排落盘，停手或松手时补一次；期间外部重载不回弹音量。
     pub(crate) volume_drag: sodam_core::drag_session::DragSession,
+    /// 设置页 EQ 响应曲线缓存：按 `(bands, sample_rate)` 缓存 128 个点，避免每帧重算。
+    pub(crate) eq_curve_cache: crate::ui::eq::EqCurveCache,
     /// 进度条的拖动会话：只有从进度条上按下的拖动才更新预览，松手提交一次 seek。
     pub(crate) progress_drag: sodam_core::drag_session::DragSession,
     /// 窗口激活状态观察句柄：窗口失焦时收尾滑条拖动。每个新窗口打开时重挂一次。
@@ -921,7 +923,24 @@ impl Root {
     }
 
     fn build(cx: &mut Context<Self>, make_engine: impl FnOnce(f32) -> PlaybackEngine) -> Self {
-        let config_path = Settings::config_path();
+        Self::build_with_config_path(cx, Settings::config_path(), make_engine)
+    }
+
+    /// 测试专用构造：注入沙箱配置路径，不新增生产 API。
+    #[cfg(test)]
+    pub(crate) fn build_with_path(
+        cx: &mut Context<Self>,
+        config_path: PathBuf,
+        make_engine: impl FnOnce(f32) -> PlaybackEngine,
+    ) -> Self {
+        Self::build_with_config_path(cx, config_path, make_engine)
+    }
+
+    fn build_with_config_path(
+        cx: &mut Context<Self>,
+        config_path: PathBuf,
+        make_engine: impl FnOnce(f32) -> PlaybackEngine,
+    ) -> Self {
         // 安全加载：坏文件绝不覆盖。备份可用就从备份继续、坏文件改名保留并告诉
         // 用户在哪；否则默认值启动并提示出错的大致位置。恢复编排收在领域层（#185）。
         // 读盘阶段只做内存修正，备份 / 回存 / 隔离改名全部交给写队列在后台做（#191）。
@@ -1240,6 +1259,7 @@ impl Root {
             config_poll_busy: false,
             env_cookie_opted_out: false,
             volume_drag: sodam_core::drag_session::DragSession::default(),
+            eq_curve_cache: crate::ui::eq::EqCurveCache::default(),
             progress_drag: sodam_core::drag_session::DragSession::default(),
             activation_sub: None,
             settings_writer,

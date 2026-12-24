@@ -1318,6 +1318,7 @@ pub(crate) fn settings_view(
         .children(window_controls_section(root, cx))
         .child(close_behavior_section(root, cx))
         .children(audio_output_section(root, cx))
+        .child(super::eq::section(root, cx))
         .child(
             div()
                 .flex()
@@ -2186,7 +2187,10 @@ fn row_note(text: String) -> AnyElement {
 
 /// 面板/列表行内小按钮（签名服务的测速 / 切换 / 删除 / 添加等）。
 /// 样式跟随旧版式的小按钮语言（surface_elevated 底、Tiny 文本）。
-fn signer_button(id: impl Into<gpui::ElementId>, label: String) -> gpui::Stateful<gpui::Div> {
+pub(crate) fn signer_button(
+    id: impl Into<gpui::ElementId>,
+    label: String,
+) -> gpui::Stateful<gpui::Div> {
     div()
         .id(id)
         .flex_none()

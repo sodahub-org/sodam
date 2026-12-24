@@ -693,6 +693,17 @@ impl EqControl {
         Self::decode_params(self.load_packed())
     }
 
+    /// 读回控制块里的 `enabled` 与 10 段增益；测试专用，不参与音频链路。
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn control_params(&self) -> (bool, [f32; BAND_COUNT]) {
+        let (enabled, gains) = Self::decode_params(self.load_packed());
+        let mut out = [0.0f32; BAND_COUNT];
+        for (slot, gain) in out.iter_mut().zip(gains.iter()) {
+            *slot = *gain as f32;
+        }
+        (enabled, out)
+    }
+
     fn next_generation(&self) -> u64 {
         loop {
             let current = self.readback.load(Ordering::Acquire);

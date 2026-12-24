@@ -474,6 +474,47 @@ impl Language {
             "电子" => "Electronic",
             "高音增强" => "Treble Boost",
             "自定义预设 {}" => "Custom preset {}",
+            "音效" => "Audio Effects",
+            "均衡器" => "Equalizer",
+            "调整播放时的声音风格，不改变音质档位" => {
+                "Shape the sound during playback; doesn't change the audio quality tier."
+            }
+            "开启均衡器" => "Enable Equalizer",
+            "关闭或平直时 EQ 不改变样本" => {
+                "When off or flat, the EQ doesn't change the samples."
+            }
+            "恢复平直" => "Reset to Flat",
+            "只把当前 10 段归零，保留开关状态和自定义预设" => {
+                "Resets the 10 bands to flat; keeps the switch state and custom presets."
+            }
+            "均衡器已关闭；开启后可调节曲线" => {
+                "Equalizer is off. Turn it on to adjust the curve."
+            }
+            "自定义（未保存）" => "Custom (unsaved)",
+            "当前曲目自动前级 {}" => "Current track auto preamp: {}",
+            "自动前级按当前曲线峰值预留 1 dB 余量，降低削波风险" => {
+                "Auto preamp reserves 1 dB headroom above the current curve peak to reduce clipping risk."
+            }
+            "曲线按 48 kHz 参考采样率示意" => "Curve shown at 48 kHz reference (schematic).",
+            "竖条是各段增益，曲线是合成频响；拖动竖条调节" => {
+                "Bars are band gains; the curve is the combined response. Drag a bar to adjust."
+            }
+            "当前采样率下 {} 段不生效" => "{} bands are inactive at the current sample rate.",
+            "曲线超出 ±12 dB 显示范围" => "Curve exceeds the ±12 dB display range.",
+            "{} 段增益 {}" => "{} band gain {}",
+            "已开启均衡器" => "Equalizer on",
+            "已关闭均衡器（曲线保留）" => "Equalizer off (curve kept)",
+            "已切换到预设：{}" => "Switched to preset: {}",
+            "已开启均衡器并切换到预设：{}" => "Equalizer on; switched to preset: {}",
+            "已切换到预设：{}（未保存的修改已丢弃）" => {
+                "Switched to preset: {} (unsaved changes discarded)"
+            }
+            "已开启均衡器并切换到预设：{}（未保存的修改已丢弃）" => {
+                "Equalizer on; switched to preset: {} (unsaved changes discarded)"
+            }
+            "已恢复平直" => "Reset to flat",
+            "已恢复平直（均衡器仍关闭）" => "Reset to flat (equalizer still off)",
+            "当前已是平直" => "Already flat",
             "音质：从下一首生效" => "Quality: applies from the next track",
             "已降档：所选 {}，实际 {}" => "Lower tier than selected: chose {}, got {}",
             "高于所选：所选 {}，实际 {}" => "Higher tier than selected: chose {}, got {}",
@@ -1327,6 +1368,103 @@ mod tests {
         let english = Language::english_text(key).expect("英文词典缺少自定义预设模板");
         assert_ne!(english, key);
         assert_eq!(key.matches("{}").count(), english.matches("{}").count());
+
+        for template in [
+            "当前曲目自动前级 {}",
+            "{} 段增益 {}",
+            "当前采样率下 {} 段不生效",
+            "已切换到预设：{}",
+            "已开启均衡器并切换到预设：{}",
+            "已切换到预设：{}（未保存的修改已丢弃）",
+            "已开启均衡器并切换到预设：{}（未保存的修改已丢弃）",
+        ] {
+            let english = Language::english_text(template)
+                .unwrap_or_else(|| panic!("英文词典缺少 EQ 模板：{template}"));
+            assert_ne!(english, template, "英文翻译不能和中文 key 一样：{template}");
+            assert_eq!(
+                template.matches("{}").count(),
+                english.matches("{}").count(),
+                "模板占位符个数对不上：{template}"
+            );
+        }
+    }
+
+    /// EQ 文案不夸大：只扫 EQ 相关 key，不扫全词典（现有「适合 24/96 无损」会误伤）。
+    #[test]
+    fn eq_copy_avoids_overclaiming() {
+        use sodam_core::eq::{BUILTIN_PRESETS, CUSTOM_PRESET_LABEL_KEY};
+
+        const EQ_KEYS: &[&str] = &[
+            "音效",
+            "均衡器",
+            "调整播放时的声音风格，不改变音质档位",
+            "开启均衡器",
+            "关闭或平直时 EQ 不改变样本",
+            "恢复平直",
+            "只把当前 10 段归零，保留开关状态和自定义预设",
+            "均衡器已关闭；开启后可调节曲线",
+            "自定义（未保存）",
+            "当前曲目自动前级 {}",
+            "自动前级按当前曲线峰值预留 1 dB 余量，降低削波风险",
+            "曲线按 48 kHz 参考采样率示意",
+            "竖条是各段增益，曲线是合成频响；拖动竖条调节",
+            "当前采样率下 {} 段不生效",
+            "曲线超出 ±12 dB 显示范围",
+            "{} 段增益 {}",
+            "已开启均衡器",
+            "已关闭均衡器（曲线保留）",
+            "已切换到预设：{}",
+            "已开启均衡器并切换到预设：{}",
+            "已切换到预设：{}（未保存的修改已丢弃）",
+            "已开启均衡器并切换到预设：{}（未保存的修改已丢弃）",
+            "已恢复平直",
+            "已恢复平直（均衡器仍关闭）",
+            "当前已是平直",
+            CUSTOM_PRESET_LABEL_KEY,
+        ];
+        const FORBIDDEN: &[&str] = &[
+            "无损",
+            "原音",
+            "原声",
+            "Hi-Fi",
+            "发烧",
+            "录音室",
+            "母带",
+            "bit-perfect",
+            "零延迟",
+            "无延迟",
+            "零削波",
+            "绝不削波",
+            "无失真",
+            "高保真",
+            "响度归一化",
+            "音量平衡",
+            "自动音量",
+            "等响",
+            "官方同款",
+            "汽水官方",
+            "云端同步",
+            "恢复默认",
+            "恢复出厂",
+            "旁路",
+            "不影响音质",
+            "实测频响",
+            "增益补偿",
+        ];
+
+        let mut keys: Vec<&str> = EQ_KEYS.to_vec();
+        keys.extend(BUILTIN_PRESETS.iter().map(|preset| preset.label_key));
+        for key in keys {
+            let english = Language::english_text(key)
+                .unwrap_or_else(|| panic!("英文词典缺少 EQ 文案：{key}"));
+            let haystack = format!("{key} {english}").to_lowercase();
+            for word in FORBIDDEN {
+                assert!(
+                    !haystack.contains(word.to_lowercase().as_str()),
+                    "EQ 文案不能出现「{word}」：{key} -> {english}"
+                );
+            }
+        }
     }
 
     /// 不符文案的模板放在核心层（状态行与档位菜单共用），也必须进词典：

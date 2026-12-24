@@ -12,6 +12,8 @@ repository.workspace = true
 # 库 crate 默认不启用系统依赖，由应用侧显式开启；见 CONTRIBUTING.md。
 default = []
 pipewire = ["dep:pipewire"]
+# 测试专用读回：让 app crate 的测试能确认启动 / 热重载把 EQ 推给了引擎。
+test-support = []
 
 [lints]
 # 继承工作区的检查规则（网上的图片不许直接解码，名单在 clippy.toml）。

@@ -420,6 +420,12 @@ impl PlaybackEngine {
         self.eq.snapshot()
     }
 
+    /// 测试专用：读回控制块里的 `enabled` 与 10 段增益，确认 `set_eq` 已推入。
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn eq_control_params(&self) -> (bool, [f32; 10]) {
+        self.eq.control_params()
+    }
+
     /// 输出方式/采样率变化后重建音频输出；音频线程会复用当前续播点。
     pub fn reconfigure_audio(&self) {
         self.send(Command::ReconfigureAudio);
