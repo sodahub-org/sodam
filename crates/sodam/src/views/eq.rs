@@ -3,7 +3,7 @@
 //! 本刀只做壳子与非拖动交互（开关 / 预设 / 恢复平直）；canvas 拖动与自定义预设
 //! 分别在后续刀接入。
 
-use super::settings::signer_button;
+use super::settings::small_button;
 use super::*;
 use crate::ui::eq::{band_opacity, bypassed_bands, canvas_box, preamp_display};
 use sodam_core::eq::{BAND_COUNT, BAND_LABELS, BUILTIN_PRESETS};
@@ -15,6 +15,27 @@ fn hint_line(text: impl Into<String>) -> AnyElement {
         .text_color(theme::text_faint())
         .child(text)
         .into_any_element()
+}
+
+fn chip_base(selected: bool) -> gpui::Div {
+    div()
+        .h(px(theme::size::CONTROL_SM))
+        .px(px(theme::space::MD))
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded(px(theme::radius::ROW))
+        .bg(if selected {
+            theme::accent_soft()
+        } else {
+            theme::surface_elevated()
+        })
+        .text_color(if selected {
+            theme::accent()
+        } else {
+            theme::text_muted()
+        })
+        .text_size(theme::Text::Small.size())
 }
 
 pub(crate) fn section(root: &mut Root, cx: &mut Context<Root>) -> AnyElement {
@@ -44,7 +65,7 @@ pub(crate) fn section(root: &mut Root, cx: &mut Context<Root>) -> AnyElement {
         .clipped
         .then(|| root.tr("曲线超出 ±12 dB 显示范围").to_string());
 
-    let reset_button = signer_button("eq-reset-flat", root.tr("恢复平直").to_string()).on_click(
+    let reset_button = small_button("eq-reset-flat", root.tr("恢复平直").to_string()).on_click(
         cx.listener(|root, _event: &ClickEvent, _window, cx| {
             root.reset_eq_flat(cx);
         }),
@@ -62,27 +83,10 @@ pub(crate) fn section(root: &mut Root, cx: &mut Context<Root>) -> AnyElement {
     let chips = BUILTIN_PRESETS.into_iter().map(|preset| {
         let selected = eq.preset == preset.id;
         let label = root.tr(preset.label_key);
-        div()
+        chip_base(selected)
             .id(format!("eq-preset-{}", preset.id))
-            .h(px(theme::size::CONTROL_SM))
-            .px(px(theme::space::MD))
-            .flex()
-            .items_center()
-            .justify_center()
-            .rounded(px(theme::radius::ROW))
-            .bg(if selected {
-                theme::accent_soft()
-            } else {
-                theme::surface_elevated()
-            })
-            .text_color(if selected {
-                theme::accent()
-            } else {
-                theme::text_muted()
-            })
             .hover(|style| style.bg(theme::surface_hover()))
             .cursor_pointer()
-            .text_size(theme::Text::Small.size())
             .child(label)
             .on_click(cx.listener(move |root, _event: &ClickEvent, _window, cx| {
                 root.select_eq_builtin(preset.id, cx);
@@ -189,19 +193,7 @@ pub(crate) fn section(root: &mut Root, cx: &mut Context<Root>) -> AnyElement {
                 .gap(px(theme::space::SM))
                 .children(chips)
                 .when(eq.preset == "custom", |this| {
-                    this.child(
-                        div()
-                            .h(px(theme::size::CONTROL_SM))
-                            .px(px(theme::space::MD))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .rounded(px(theme::radius::ROW))
-                            .bg(theme::accent_soft())
-                            .text_color(theme::accent())
-                            .text_size(theme::Text::Small.size())
-                            .child(root.tr("自定义（未保存）")),
-                    )
+                    this.child(chip_base(true).child(root.tr("自定义（未保存）")))
                 }),
         )
         .child(

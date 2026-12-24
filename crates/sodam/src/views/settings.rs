@@ -2185,9 +2185,9 @@ fn row_note(text: String) -> AnyElement {
         .into_any_element()
 }
 
-/// 面板/列表行内小按钮（签名服务的测速 / 切换 / 删除 / 添加等）。
+/// 面板/列表行内小按钮（签名服务的测速 / 切换 / 删除 / 添加、EQ 恢复平直等）。
 /// 样式跟随旧版式的小按钮语言（surface_elevated 底、Tiny 文本）。
-pub(crate) fn signer_button(
+pub(crate) fn small_button(
     id: impl Into<gpui::ElementId>,
     label: String,
 ) -> gpui::Stateful<gpui::Div> {
@@ -2240,7 +2240,7 @@ fn signers_panel(root: &mut Root, window: &Window, cx: &mut Context<Root>) -> An
                     .child(root.tr("测速中…"))
                     .into_any_element()
             } else {
-                signer_button("signer-test-all", root.tr("全部测速").to_string())
+                small_button("signer-test-all", root.tr("全部测速").to_string())
                     .on_click(cx.listener(|root, _event: &ClickEvent, _window, cx| {
                         root.measure_all_signers(cx);
                     }))
@@ -2357,16 +2357,17 @@ fn signers_panel(root: &mut Root, window: &Window, cx: &mut Context<Root>) -> An
         }
         if !is_active {
             row = row.child(
-                signer_button(("signer-activate", index), root.tr("设为当前").to_string())
-                    .on_click(cx.listener(move |root, _event: &ClickEvent, _window, cx| {
+                small_button(("signer-activate", index), root.tr("设为当前").to_string()).on_click(
+                    cx.listener(move |root, _event: &ClickEvent, _window, cx| {
                         // 点击时按地址解析（PR #348 二轮审查）：不捕获渲染时下标，
                         // 配置在两次绘制之间被外部重载也不会点错服务。
                         root.set_active_signer(url_for_activate.clone(), cx);
-                    })),
+                    }),
+                ),
             );
         }
         row = row.child(
-            signer_button(("signer-test", index), root.tr("测速").to_string()).on_click(
+            small_button(("signer-test", index), root.tr("测速").to_string()).on_click(
                 cx.listener(move |root, _event: &ClickEvent, _window, cx| {
                     root.measure_signer_latency(service.url.clone(), cx);
                 }),
@@ -2374,7 +2375,7 @@ fn signers_panel(root: &mut Root, window: &Window, cx: &mut Context<Root>) -> An
         );
         if !is_builtin {
             row = row.child(
-                signer_button(("signer-remove", index), root.tr("删除").to_string()).on_click(
+                small_button(("signer-remove", index), root.tr("删除").to_string()).on_click(
                     cx.listener(move |root, _event: &ClickEvent, _window, cx| {
                         root.remove_signer(url_for_remove.clone(), cx);
                     }),
@@ -2413,14 +2414,14 @@ fn signers_panel(root: &mut Root, window: &Window, cx: &mut Context<Root>) -> An
                 .flex_wrap()
                 .gap(px(theme::space::SM))
                 .child(
-                    signer_button("signer-add", root.tr("添加").to_string()).on_click(cx.listener(
+                    small_button("signer-add", root.tr("添加").to_string()).on_click(cx.listener(
                         |root, _event: &ClickEvent, _window, cx| {
                             root.submit_signer_form(cx);
                         },
                     )),
                 )
                 .child(
-                    signer_button(
+                    small_button(
                         "signer-restore-builtin",
                         root.tr("恢复内置公共签名").to_string(),
                     )

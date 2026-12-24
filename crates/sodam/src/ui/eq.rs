@@ -12,6 +12,7 @@ use gpui::{
     PathBuilder, Pixels, Rgba, Window,
 };
 use sodam_core::audio::PlaybackSnapshot;
+use sodam_core::audio_config::DEFAULT_SAMPLE_RATE;
 use sodam_core::eq::{
     is_band_active, peaking_magnitude_db, BandGains, EqSettings, EqSnapshot, BAND_COUNT,
     BAND_FREQUENCIES_HZ, MAX_GAIN_DB, PREAMP_GRID_MAX_HZ, PREAMP_GRID_MIN_HZ,
@@ -19,17 +20,18 @@ use sodam_core::eq::{
 
 use crate::ui::theme;
 
+/// canvas 高度（#426 第 5 节钉死 180px）。
+pub(crate) const CANVAS_HEIGHT: f32 = 180.0;
 /// canvas 上下各留 10px，0 dB 在中线。
 pub(crate) const CANVAS_PAD_Y: f32 = 10.0;
 /// 关闭态 / 旁路段置灰的透明度。
 pub(crate) const DIMMED_OPACITY: f32 = 0.45;
 /// 响应曲线采样点数。
 pub(crate) const CURVE_POINTS: usize = 128;
-/// 曲线两端固定频点（Hz）。
-const CURVE_MIN_HZ: f64 = 20.0;
-const CURVE_MAX_HZ: f64 = 20_000.0;
-/// `decoder_sample_rate == 0` 时曲线按 48 kHz 参考采样率示意。
-const REFERENCE_SAMPLE_RATE: u32 = 48_000;
+/// 竖条宽度 / thumb 直径 / 曲线线宽。
+const BAR_WIDTH: f32 = 6.0;
+const THUMB_SIZE: f32 = 10.0;
+const CURVE_STROKE: f32 = 1.5;
 
 /// 指针 x 落在哪一段：10 等宽列，x 出画布返回 `None`。
 #[allow(dead_code)] // 3b 拖动接线时使用；先在这里定死几何换算
@@ -102,7 +104,7 @@ pub(crate) fn band_opacity(enabled: bool, bypassed: bool) -> f32 {
 /// 当前采样率下哪些频段不生效（`f0 >= 0.45·fs`）；采样率未知按 48 kHz 参考。
 pub(crate) fn bypassed_bands(sample_rate: u32) -> [bool; BAND_COUNT] {
     let effective = if sample_rate == 0 {
-        REFERENCE_SAMPLE_RATE
+        DEFAULT_SAMPLE_RATE
     } else {
         sample_rate
     };
@@ -154,27 +156,14 @@ pub(crate) fn format_db(value: f32) -> String {
     }
 }
 
-/// 段增益读数格式：正数带 `+`，负数用 U+2212，零为 `0.0 dB`。
-#[allow(dead_code)] // 3b 拖动读数时使用；先在这里定死格式
-pub(crate) fn format_band_gain(value: f32) -> String {
-    let rounded = round_tenth(value);
-    if rounded > 0.0 {
-        format!("+{:.1} dB", rounded)
-    } else if rounded < 0.0 {
-        format!("−{:.1} dB", -rounded)
-    } else {
-        "0.0 dB".to_string()
-    }
-}
-
 /// 曲线 knots：`(0, 20 Hz)`、`((i+0.5)/10, f_i)`、`(1, 20 kHz)`。
 fn curve_knots() -> [(f32, f64); BAND_COUNT + 2] {
     let mut knots = [(0.0f32, 0.0f64); BAND_COUNT + 2];
-    knots[0] = (0.0, CURVE_MIN_HZ);
+    knots[0] = (0.0, PREAMP_GRID_MIN_HZ);
     for (index, f0) in BAND_FREQUENCIES_HZ.iter().enumerate() {
         knots[index + 1] = ((index as f32 + 0.5) / BAND_COUNT as f32, *f0);
     }
-    knots[BAND_COUNT + 1] = (1.0, CURVE_MAX_HZ);
+    knots[BAND_COUNT + 1] = (1.0, PREAMP_GRID_MAX_HZ);
     knots
 }
 
@@ -191,13 +180,13 @@ pub(crate) fn frequency_at_x(x: f32) -> f64 {
             return 2f64.powf(log2);
         }
     }
-    CURVE_MAX_HZ
+    PREAMP_GRID_MAX_HZ
 }
 
 /// 频率对应的归一化 x（0..1），与 [`frequency_at_x`] 互逆。
 pub(crate) fn x_at_frequency(freq_hz: f64) -> f32 {
     let knots = curve_knots();
-    let freq = freq_hz.clamp(CURVE_MIN_HZ, CURVE_MAX_HZ);
+    let freq = freq_hz.clamp(PREAMP_GRID_MIN_HZ, PREAMP_GRID_MAX_HZ);
     let log2 = freq.log2();
     for index in 0..knots.len() - 1 {
         let (x0, f0) = knots[index];
@@ -276,9 +265,10 @@ impl EqCurveCache {
 
 /// 真实合成响应：活跃段叠加、不含自动前级 / 限幅；超 ±12 dB 裁剪并标记。
 pub(crate) fn compute_curve(bands: &BandGains, sample_rate: u32) -> EqCurve {
+    let bands = bands.sanitized();
     let reference_rate = sample_rate == 0;
     let rate = if reference_rate {
-        REFERENCE_SAMPLE_RATE
+        DEFAULT_SAMPLE_RATE
     } else {
         sample_rate
     };
@@ -293,7 +283,7 @@ pub(crate) fn compute_curve(bands: &BandGains, sample_rate: u32) -> EqCurve {
             if x > x_end {
                 break;
             }
-            let raw = combined_response_db(bands, rate, frequency_at_x(x));
+            let raw = combined_response_db(&bands, rate, frequency_at_x(x));
             if raw > f64::from(MAX_GAIN_DB) || raw < -f64::from(MAX_GAIN_DB) {
                 clipped = true;
             }
@@ -303,7 +293,7 @@ pub(crate) fn compute_curve(bands: &BandGains, sample_rate: u32) -> EqCurve {
         if x_end < 1.0 {
             let last_x = points.last().map(|(x, _)| *x).unwrap_or(0.0);
             if last_x < x_end {
-                let raw = combined_response_db(bands, rate, max_freq);
+                let raw = combined_response_db(&bands, rate, max_freq);
                 if raw > f64::from(MAX_GAIN_DB) || raw < -f64::from(MAX_GAIN_DB) {
                     clipped = true;
                 }
@@ -342,7 +332,7 @@ fn build_curve_path(points: &[(f32, f32)], bounds: Bounds<Pixels>) -> Option<Pat
     }
     let left = f32::from(bounds.origin.x);
     let top = f32::from(bounds.origin.y);
-    let mut builder = PathBuilder::stroke(px(1.5));
+    let mut builder = PathBuilder::stroke(px(CURVE_STROKE));
     for (index, &(x_norm, db)) in points.iter().enumerate() {
         if !x_norm.is_finite() || !db.is_finite() {
             return None;
@@ -378,7 +368,13 @@ fn paint_canvas(
     let usable = (height - CANVAS_PAD_Y * 2.0).max(1.0);
     let grid_alpha = band_opacity(enabled, false);
 
-    for db in [12.0f32, 6.0, 0.0, -6.0, -12.0] {
+    for db in [
+        MAX_GAIN_DB,
+        MAX_GAIN_DB / 2.0,
+        0.0,
+        -MAX_GAIN_DB / 2.0,
+        -MAX_GAIN_DB,
+    ] {
         let y = y_for_gain(db, top, height);
         let color = if db == 0.0 {
             theme::text_faint().opacity(0.55 * grid_alpha)
@@ -393,18 +389,16 @@ fn paint_canvas(
     }
 
     let column = width / BAND_COUNT as f32;
-    let bar_width = 6.0;
-    let thumb = 10.0;
     for (index, gain) in bands.0.iter().enumerate() {
         let center_x = left + (index as f32 + 0.5) * column;
         let alpha = band_opacity(enabled, bypassed[index]);
         let track = Bounds {
-            origin: point(px(center_x - bar_width / 2.0), px(top + CANVAS_PAD_Y)),
-            size: size(px(bar_width), px(usable)),
+            origin: point(px(center_x - BAR_WIDTH / 2.0), px(top + CANVAS_PAD_Y)),
+            size: size(px(BAR_WIDTH), px(usable)),
         };
         window.paint_quad(rounded_quad(
             track,
-            bar_width / 2.0,
+            BAR_WIDTH / 2.0,
             theme::surface_hover().opacity(alpha),
         ));
 
@@ -417,23 +411,26 @@ fn paint_canvas(
         };
         if fill_bottom - fill_top > 0.5 {
             let fill_rect = Bounds {
-                origin: point(px(center_x - bar_width / 2.0), px(fill_top)),
-                size: size(px(bar_width), px(fill_bottom - fill_top)),
+                origin: point(px(center_x - BAR_WIDTH / 2.0), px(fill_top)),
+                size: size(px(BAR_WIDTH), px(fill_bottom - fill_top)),
             };
             window.paint_quad(rounded_quad(
                 fill_rect,
-                bar_width / 2.0,
+                BAR_WIDTH / 2.0,
                 theme::accent().opacity(alpha),
             ));
         }
 
         let thumb_rect = Bounds {
-            origin: point(px(center_x - thumb / 2.0), px(gain_y - thumb / 2.0)),
-            size: size(px(thumb), px(thumb)),
+            origin: point(
+                px(center_x - THUMB_SIZE / 2.0),
+                px(gain_y - THUMB_SIZE / 2.0),
+            ),
+            size: size(px(THUMB_SIZE), px(THUMB_SIZE)),
         };
         window.paint_quad(rounded_quad(
             thumb_rect,
-            thumb / 2.0,
+            THUMB_SIZE / 2.0,
             theme::text().opacity(alpha),
         ));
     }
@@ -471,7 +468,7 @@ pub(crate) fn canvas_box(
     div()
         .relative()
         .w_full()
-        .h(px(180.0))
+        .h(px(CANVAS_HEIGHT))
         .child(eq_canvas(bands, curve, enabled, bypassed))
         .into_any_element()
 }
@@ -646,6 +643,15 @@ mod tests {
     }
 
     #[test]
+    fn curve_sanitizes_bands_before_computing() {
+        let raw = BandGains([12.3, f32::NAN, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]);
+        let sanitized = raw.sanitized();
+        let from_raw = compute_curve(&raw, 48_000);
+        let from_sanitized = compute_curve(&sanitized, 48_000);
+        assert_eq!(from_raw.points, from_sanitized.points);
+    }
+
+    #[test]
     fn curve_cache_reuses_points_until_key_changes() {
         let rock = eq_with("rock");
         let mut cache = EqCurveCache::default();
@@ -732,14 +738,10 @@ mod tests {
     }
 
     #[test]
-    fn db_formatting_uses_unicode_minus_and_plus_for_gains() {
+    fn db_formatting_uses_unicode_minus() {
         assert_eq!(format_db(0.0), "0.0 dB");
         assert_eq!(format_db(-0.0), "0.0 dB");
         assert_eq!(format_db(-3.2), "−3.2 dB");
         assert_eq!(format_db(-3.25), "−3.3 dB");
-        assert_eq!(format_band_gain(3.5), "+3.5 dB");
-        assert_eq!(format_band_gain(-2.0), "−2.0 dB");
-        assert_eq!(format_band_gain(0.0), "0.0 dB");
-        assert_eq!(format_band_gain(-0.0), "0.0 dB");
     }
 }
