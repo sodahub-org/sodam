@@ -69,12 +69,7 @@ pub(crate) fn quantize_gain(db: f32) -> f32 {
         return 0.0;
     }
     let clamped = db.clamp(-MAX_GAIN_DB, MAX_GAIN_DB);
-    let quantized = (clamped * 2.0).round() / 2.0;
-    if quantized == 0.0 {
-        0.0
-    } else {
-        quantized
-    }
+    normalize_zero((clamped * 2.0).round() / 2.0)
 }
 
 /// 量化后的新增益与当前值不同才调用 `set_band`；同值返回 `false`，
@@ -101,13 +96,17 @@ pub(crate) fn band_opacity(enabled: bool, bypassed: bool) -> f32 {
     }
 }
 
-/// 当前采样率下哪些频段不生效（`f0 >= 0.45·fs`）；采样率未知按 48 kHz 参考。
-pub(crate) fn bypassed_bands(sample_rate: u32) -> [bool; BAND_COUNT] {
-    let effective = if sample_rate == 0 {
+fn effective_sample_rate(sample_rate: u32) -> u32 {
+    if sample_rate == 0 {
         DEFAULT_SAMPLE_RATE
     } else {
         sample_rate
-    };
+    }
+}
+
+/// 当前采样率下哪些频段不生效（`f0 >= 0.45·fs`）；采样率未知按 48 kHz 参考。
+pub(crate) fn bypassed_bands(sample_rate: u32) -> [bool; BAND_COUNT] {
+    let effective = effective_sample_rate(sample_rate);
     std::array::from_fn(|index| !is_band_active(BAND_FREQUENCIES_HZ[index], effective))
 }
 
@@ -134,16 +133,19 @@ pub(crate) fn preamp_display(
     format_db(eq_snapshot.applied_preamp_db)
 }
 
+fn normalize_zero(value: f32) -> f32 {
+    if value == 0.0 {
+        0.0
+    } else {
+        value
+    }
+}
+
 fn round_tenth(value: f32) -> f32 {
     if !value.is_finite() {
         return 0.0;
     }
-    let rounded = (value * 10.0).round() / 10.0;
-    if rounded == 0.0 {
-        0.0
-    } else {
-        rounded
-    }
+    normalize_zero((value * 10.0).round() / 10.0)
 }
 
 /// 自动前级 / 读数格式：0.1 dB 取整，负数用 U+2212，`-0.0 → 0.0`。
@@ -267,11 +269,7 @@ impl EqCurveCache {
 pub(crate) fn compute_curve(bands: &BandGains, sample_rate: u32) -> EqCurve {
     let bands = bands.sanitized();
     let reference_rate = sample_rate == 0;
-    let rate = if reference_rate {
-        DEFAULT_SAMPLE_RATE
-    } else {
-        sample_rate
-    };
+    let rate = effective_sample_rate(sample_rate);
     let max_freq = PREAMP_GRID_MAX_HZ.min(f64::from(rate) / 2.0);
     let mut points = Vec::with_capacity(CURVE_POINTS);
     let mut clipped = false;

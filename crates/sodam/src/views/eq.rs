@@ -179,12 +179,9 @@ pub(crate) fn section(root: &mut Root, cx: &mut Context<Root>) -> AnyElement {
                                 .child(switch),
                         ),
                 )
-                .child(
-                    div()
-                        .text_size(theme::Text::Tiny.size())
-                        .text_color(theme::text_faint())
-                        .child(root.tr("只把当前 10 段归零，保留开关状态和自定义预设")),
-                ),
+                .child(hint_line(
+                    root.tr("只把当前 10 段归零，保留开关状态和自定义预设"),
+                )),
         )
         .child(
             div()
@@ -210,12 +207,9 @@ pub(crate) fn section(root: &mut Root, cx: &mut Context<Root>) -> AnyElement {
                         .text_color(theme::text_muted())
                         .child(root.localized("当前曲目自动前级 {}", &[preamp])),
                 )
-                .child(
-                    div()
-                        .text_size(theme::Text::Tiny.size())
-                        .text_color(theme::text_faint())
-                        .child(root.tr("自动前级按当前曲线峰值预留 1 dB 余量，降低削波风险")),
-                ),
+                .child(hint_line(
+                    root.tr("自动前级按当前曲线峰值预留 1 dB 余量，降低削波风险"),
+                )),
         )
         .child(
             div()
