@@ -1461,6 +1461,8 @@ mod tests {
             -3.9,
         );
         approx(auto_preamp_db(&BandGains::default(), 48000), 0.0);
+        assert_eq!(peak_gain_db(&ten_twelve, 0), 0.0);
+        approx(auto_preamp_db(&ten_twelve, 0), 0.0);
     }
 
     #[test]
