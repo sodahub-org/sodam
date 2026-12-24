@@ -569,7 +569,9 @@ pub fn applied_preamp_db(enabled: bool, bands: &BandGains, sample_rate: u32) -> 
 
 /// 自动前级与 decoder 采样率回读快照（不进 `PlaybackSnapshot`）。
 ///
-/// `decoder_sample_rate` 是当前/最近一个 `EqSource` 的 decoder 采样率；停止或播完后清零。
+/// 两个字段分别来自 `preamp` 与 `readback` 两个原子，不保证同一代；只用于显示，
+/// 不要当成一致快照做逻辑判断。`decoder_sample_rate` 是当前/最近一个 `EqSource`
+/// 的 decoder 采样率；停止或播完后清零。
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct EqSnapshot {
     pub applied_preamp_db: f32,
@@ -726,18 +728,7 @@ impl EqControl {
 
     /// 停止或播完后清掉 decoder 采样率，保留由参数推导的自动前级。
     pub(crate) fn clear_decoder_rate(&self) {
-        loop {
-            let current = self.readback.load(Ordering::Acquire);
-            let generation = next_readback_generation(current);
-            let next = generation << 32;
-            if self
-                .readback
-                .compare_exchange(current, next, Ordering::AcqRel, Ordering::Acquire)
-                .is_ok()
-            {
-                return;
-            }
-        }
+        let _ = self.next_generation();
     }
 }
 
@@ -1243,18 +1234,13 @@ where
         for channel in 0..count {
             let dry = f64::from(self.frame[channel]);
             let processed = self.work[channel];
-            let mixed = if wet >= 1.0 {
-                processed
-            } else if wet <= 0.0 {
-                dry
-            } else {
-                dry * (1.0 - wet) + processed * wet
-            };
             let out = if wet <= 0.0 {
-                mixed
+                dry
             } else if wet >= 1.0 {
-                soft_clip(mixed)
+                soft_clip(processed)
             } else {
+                let mixed = dry * (1.0 - wet) + processed * wet;
+                // 削波量随 wet 缩放：wet=0 时保住旁路 bit-exact，淡出末端也不会从削波值跳回干声。
                 let clipped = soft_clip(mixed);
                 mixed + wet * (clipped - mixed)
             };
@@ -2532,9 +2518,7 @@ mod tests {
         let output: Vec<f32> = source.by_ref().collect();
         let skip = frames / 2;
         let measured = 20.0
-            * (rms(output[skip..].iter().map(|sample| f64::from(*sample)))
-                / rms(input[skip..].iter().map(|sample| f64::from(*sample))))
-            .log10();
+            * (rms(output[skip..].iter().copied()) / rms(input[skip..].iter().copied())).log10();
         assert!(
             (measured + 1.0).abs() < 0.1,
             "单段 +6 dB 含自动前级 -7 dB，净增益应约 -1.0 dB，实际 {measured}"
@@ -2561,9 +2545,7 @@ mod tests {
         let output: Vec<f32> = source.by_ref().collect();
         let skip = frames / 2;
         let measured = 20.0
-            * (rms(output[skip..].iter().map(|sample| f64::from(*sample)))
-                / rms(input[skip..].iter().map(|sample| f64::from(*sample))))
-            .log10();
+            * (rms(output[skip..].iter().copied()) / rms(input[skip..].iter().copied())).log10();
         assert!(
             (measured + 7.6).abs() < 0.2,
             "Rock 1 kHz 净增益应约 -7.6 dB，实际 {measured}"
@@ -3048,7 +3030,7 @@ mod tests {
         assert_eq!(snap.decoder_sample_rate, 48_000);
         assert!((snap.applied_preamp_db + 1.0).abs() < 1e-6);
         let after: Vec<f32> = source.by_ref().take(2_400).collect();
-        let measured = rms(after[480..].iter().map(|sample| f64::from(*sample)));
+        let measured = rms(after[480..].iter().copied());
         let expected = 0.1 / 2.0f64.sqrt() * 10f64.powf(-13.0 / 20.0);
         assert!(
             (measured - expected).abs() < 0.005,
@@ -3398,7 +3380,7 @@ mod tests {
             "切到 -6 dB 后自动前级应为 -1.0"
         );
         let tail = &transition[transition.len() - 480..];
-        let tail_rms = rms(tail.iter().map(|sample| f64::from(*sample)));
+        let tail_rms = rms(tail.iter().copied());
         let expected = 0.05 / 2.0f64.sqrt() * 10f64.powf(-7.0 / 20.0);
         assert!(
             (tail_rms - expected).abs() < 0.005,

@@ -74,11 +74,13 @@ impl Source for SpanSource {
 
 pub(crate) fn rms<I>(samples: I) -> f64
 where
-    I: IntoIterator<Item = f64>,
+    I: IntoIterator,
+    I::Item: Into<f64>,
 {
     let mut sum = 0.0f64;
     let mut count = 0usize;
     for sample in samples {
+        let sample = sample.into();
         sum += sample * sample;
         count += 1;
     }

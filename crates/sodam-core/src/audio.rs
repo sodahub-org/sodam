@@ -1056,12 +1056,22 @@ fn resume_point(
     })
 }
 
-/// 停掉当前播放器并丢掉它的输出。缓存租约与重开路径由调用方决定要不要一起扔
-/// （`fail_playback` 扔，自动重连留着——它要拿它们把歌接回原位置）。
-fn take_output_and_player(player: &mut Option<rodio::Player>, output: &mut Option<AudioOutput>) {
+/// 停掉并丢掉当前播放器，同时清掉 decoder 采样率回读。
+fn stop_player(player: &mut Option<rodio::Player>, eq: &EqControl) {
     if let Some(previous) = player.take() {
         previous.stop();
     }
+    eq.clear_decoder_rate();
+}
+
+/// 停掉当前播放器并丢掉它的输出。缓存租约与重开路径由调用方决定要不要一起扔
+/// （`fail_playback` 扔，自动重连留着——它要拿它们把歌接回原位置）。
+fn take_output_and_player(
+    player: &mut Option<rodio::Player>,
+    output: &mut Option<AudioOutput>,
+    eq: &EqControl,
+) {
+    stop_player(player, eq);
     *output = None;
 }
 
@@ -1071,8 +1081,9 @@ fn drop_current_output(
     output: &mut Option<AudioOutput>,
     lease: &mut Option<crate::cache::CacheLease>,
     current_path: &mut Option<PathBuf>,
+    eq: &EqControl,
 ) {
-    take_output_and_player(player, output);
+    take_output_and_player(player, output, eq);
     *lease = None;
     *current_path = None;
 }
@@ -1087,8 +1098,7 @@ fn fail_playback(
     eq: &EqControl,
     message: String,
 ) {
-    drop_current_output(player, output, lease, current_path);
-    eq.clear_decoder_rate();
+    drop_current_output(player, output, lease, current_path, eq);
     set_error(state, message);
 }
 
@@ -1276,7 +1286,7 @@ fn audio_thread(
                     };
                     // 先甩掉失效的输出，但**留着**缓存租约与重开路径：
                     // 自动重连要拿它们把歌接回原位置。
-                    take_output_and_player(&mut player, &mut output);
+                    take_output_and_player(&mut player, &mut output, eq.as_ref());
                     // 没有在播时不碰预算：那种情况直接落回旧行为。
                     let budget_allows = resume.is_some() && budget.begin_recovery(now, continuing);
                     match device_loss_outcome(resume, ended, budget_allows) {
@@ -1459,9 +1469,7 @@ fn audio_thread(
                 lease,
                 sequence,
             } => {
-                if let Some(previous) = player.take() {
-                    previous.stop();
-                }
+                stop_player(&mut player, eq.as_ref());
                 current_lease = None;
                 // 换了曲目就先断掉旧路径：装载失败时播放器已经没了，
                 // 但这条路径还指着上一首，拖进度条会拿它重建播放器。
@@ -1567,10 +1575,7 @@ fn audio_thread(
                 }
             }
             Command::Stop { forget } => {
-                if let Some(current) = player.take() {
-                    current.stop();
-                }
-                eq.clear_decoder_rate();
+                stop_player(&mut player, eq.as_ref());
                 current_lease = None;
                 current_path = None;
                 recovery = None;
@@ -1603,9 +1608,7 @@ fn audio_thread(
                 let paused = seek_keeps_paused(&recovery, &player);
                 recovery = None;
                 budget.reset();
-                if let Some(previous) = player.take() {
-                    previous.stop();
-                }
+                stop_player(&mut player, eq.as_ref());
                 if output.is_none() {
                     match open_output(stream_error.clone()) {
                         Ok(device) => output = Some(device),
@@ -1749,9 +1752,7 @@ fn follow_default_output(
     // 候选输出打开可能等待 PipeWire 初始化；这期间旧流仍在播放，
     // 所以必须在打开成功后再取续播位置，避免把等待期已播过的音频重播一遍。
     let resume = resume_point(&*ctx.player, ctx.state, latency_hint(&*ctx.output));
-    if let Some(previous) = ctx.player.take() {
-        previous.stop();
-    }
+    stop_player(ctx.player, ctx.eq.as_ref());
     // 旧播放器和旧输出都停掉后，才让新流的错误槽成为后续唯一的错误来源。
     *ctx.output = None;
     *ctx.stream_error = candidate_errors;
@@ -4567,7 +4568,7 @@ mod tests {
         let mut source = load_tone_and_drain(&engine, &sources, &path, "tone", 1);
         let seq = engine.snapshot().load_seq;
         let bypass = drain_mixer_samples(&mut source, 4_800);
-        let bypass_rms = rms(bypass.iter().map(|sample| f64::from(*sample)));
+        let bypass_rms = rms(bypass.iter().copied());
         assert!(
             (bypass_rms - 0.353_553).abs() < 0.005,
             "旁路应直通 0.5 幅度 1kHz 余弦：rms={bypass_rms}"
@@ -4579,7 +4580,7 @@ mod tests {
         let _ = drain_mixer_samples(&mut source, 4_800);
         assert_eq!(engine.eq_snapshot().applied_preamp_db, -7.0);
         let eq = drain_mixer_samples(&mut source, 4_800);
-        let eq_rms = rms(eq.iter().map(|sample| f64::from(*sample)));
+        let eq_rms = rms(eq.iter().copied());
         assert!(
             (eq_rms - 0.315_11).abs() < 0.01,
             "1k +6 dB 经自动前级 -7 dB 后净 -1 dB：rms={eq_rms}"
@@ -4595,17 +4596,13 @@ mod tests {
         let (engine, sources) = engine_with_manual_output(48_000, 2);
         let mut source = load_tone_and_drain(&engine, &sources, &path, "tone", 1);
         let seq = engine.snapshot().load_seq;
-        let before = rms(drain_mixer_samples(&mut source, 4_800)
-            .into_iter()
-            .map(f64::from));
+        let before = rms(drain_mixer_samples(&mut source, 4_800));
         assert!((before - 0.353_553).abs() < 0.005, "初始旁路：rms={before}");
 
         engine.set_eq(&single_band_1k());
         let _ = drain_mixer_samples(&mut source, 4_800);
         assert_eq!(engine.eq_snapshot().applied_preamp_db, -7.0);
-        let boosted = rms(drain_mixer_samples(&mut source, 4_800)
-            .into_iter()
-            .map(f64::from));
+        let boosted = rms(drain_mixer_samples(&mut source, 4_800));
         assert!(
             (boosted - 0.315_11).abs() < 0.01,
             "实时开 EQ 应生效：rms={boosted}"
@@ -4617,9 +4614,7 @@ mod tests {
         engine.set_eq(&eq_settings(false, [0.0; 10]));
         let _ = drain_mixer_samples(&mut source, 4_800);
         assert_eq!(engine.eq_snapshot().applied_preamp_db, 0.0);
-        let bypassed = rms(drain_mixer_samples(&mut source, 4_800)
-            .into_iter()
-            .map(f64::from));
+        let bypassed = rms(drain_mixer_samples(&mut source, 4_800));
         assert!(
             (bypassed - 0.353_553).abs() < 0.005,
             "实时关 EQ 应回到直通：rms={bypassed}"
@@ -4634,9 +4629,7 @@ mod tests {
         let (engine, sources) = engine_with_manual_output(48_000, 2);
         engine.set_eq(&single_band_1k());
         let mut source = load_tone_and_drain(&engine, &sources, &path, "tone", 2);
-        let before = rms(drain_mixer_samples(&mut source, 4_800)
-            .into_iter()
-            .map(f64::from));
+        let before = rms(drain_mixer_samples(&mut source, 4_800));
         assert!(
             (before - 0.315_11).abs() < 0.01,
             "装载即应带 EQ：rms={before}"
@@ -4651,9 +4644,7 @@ mod tests {
         assert!(snap.playing);
         // 旧播放器停掉前可能还会漏出几帧，先冲掉再量新源。
         let _ = drain_mixer_samples(&mut source, 4_800);
-        let after = rms(drain_mixer_samples(&mut source, 4_800)
-            .into_iter()
-            .map(f64::from));
+        let after = rms(drain_mixer_samples(&mut source, 4_800));
         assert!(
             (after - 0.315_11).abs() < 0.01,
             "seek 后 EQ 仍应生效：rms={after}"
@@ -4692,9 +4683,7 @@ mod tests {
             "恢复音量回执没有回来"
         );
         let _ = drain_mixer_samples(&mut second, 4_800);
-        let after = rms(drain_mixer_samples(&mut second, 4_800)
-            .into_iter()
-            .map(f64::from));
+        let after = rms(drain_mixer_samples(&mut second, 4_800));
         assert!(
             (after - 0.315_11).abs() < 0.01,
             "重配后 EQ 仍应生效：rms={after}"
@@ -4769,9 +4758,7 @@ mod tests {
         let mut second = guard.remove(0);
         drop(guard);
         let _ = drain_mixer_samples(&mut second, 4_800);
-        let after = rms(drain_mixer_samples(&mut second, 4_800)
-            .into_iter()
-            .map(f64::from));
+        let after = rms(drain_mixer_samples(&mut second, 4_800));
         assert!(
             (after - 0.315_11).abs() < 0.01,
             "重连后 EQ 仍应生效：rms={after}"
@@ -4803,9 +4790,7 @@ mod tests {
         let mut guard = sources8.lock().unwrap();
         let mut source8 = guard.remove(0);
         drop(guard);
-        let rms8 = rms(drain_mixer_samples(&mut source8, 4_800)
-            .into_iter()
-            .map(f64::from));
+        let rms8 = rms(drain_mixer_samples(&mut source8, 4_800));
         assert!(
             (rms8 - 0.353_553).abs() < 0.005,
             "8k 旁路应直通：rms={rms8}"
@@ -4831,9 +4816,7 @@ mod tests {
         let mut guard = sources16.lock().unwrap();
         let mut source16 = guard.remove(0);
         drop(guard);
-        let rms16 = rms(drain_mixer_samples(&mut source16, 4_800)
-            .into_iter()
-            .map(f64::from));
+        let rms16 = rms(drain_mixer_samples(&mut source16, 4_800));
         assert!(
             (rms16 - 0.353_553).abs() < 0.005,
             "16k 旁路应直通：rms={rms16}"
@@ -4950,14 +4933,39 @@ mod tests {
         let _ = load_tone(&engine, &path, "tone-2", 1);
         assert_eq!(opens.load(Ordering::SeqCst), 1, "停止再装载复用同一个输出");
         let _ = drain_mixer_samples(&mut source, 4_800);
-        let after = rms(drain_mixer_samples(&mut source, 4_800)
-            .into_iter()
-            .map(f64::from));
+        let after = rms(drain_mixer_samples(&mut source, 4_800));
         assert!(
             (after - 0.315_11).abs() < 0.01,
             "重新装载后 EQ 仍应生效：rms={after}"
         );
         assert_eq!(engine.eq_snapshot().decoder_sample_rate, 48_000);
+    }
+
+    #[test]
+    fn fail_playback_clears_decoder_rate() {
+        let control = test_eq_control();
+        let source = EqSource::new(
+            SpanSource::new(vec![(1, 48_000, vec![0.0f32; 64])]),
+            control.clone(),
+        );
+        assert_eq!(control.snapshot().decoder_sample_rate, 48_000);
+        let mut player = None;
+        let mut output = None;
+        let mut lease = None;
+        let mut current_path = None;
+        let state = Arc::new(Mutex::new(PlaybackSnapshot::default()));
+        fail_playback(
+            &mut player,
+            &mut output,
+            &mut lease,
+            &mut current_path,
+            &state,
+            control.as_ref(),
+            "测试停机".to_string(),
+        );
+        assert_eq!(control.snapshot().decoder_sample_rate, 0);
+        assert_eq!(state.lock().unwrap().error, "测试停机");
+        drop(source);
     }
 
     #[test]
@@ -4974,9 +4982,7 @@ mod tests {
         assert_eq!(snap.track_id, "b");
         assert_eq!(opens.load(Ordering::SeqCst), 1, "切歌复用同一个输出");
         let _ = drain_mixer_samples(&mut source, 4_800);
-        let after = rms(drain_mixer_samples(&mut source, 4_800)
-            .into_iter()
-            .map(f64::from));
+        let after = rms(drain_mixer_samples(&mut source, 4_800));
         assert!(
             (after - 0.315_11).abs() < 0.01,
             "切歌后 EQ 仍应生效：rms={after}"
