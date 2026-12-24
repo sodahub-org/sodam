@@ -2121,6 +2121,34 @@ mod tests {
         );
     }
 
+    /// 登录写回与重建会话都保留 EQ（设备级本地设置）。
+    #[test]
+    fn rebuilding_session_preserves_eq() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        let mut settings = Settings::default();
+        settings.eq.enabled = true;
+        settings.eq.preset = "rock".into();
+        settings.eq.bands = crate::eq::builtin_preset("rock").unwrap().bands;
+        settings.save_to(&path).unwrap();
+
+        let mut settings = Settings::load_from(&path);
+        let mut session = Session::new(&settings);
+        settings
+            .apply_login_cookie_to(&path, "sessionid_ss=x")
+            .unwrap();
+        session.adopt(&settings);
+
+        assert!(settings.eq.enabled);
+        assert_eq!(settings.eq.preset, "rock");
+        assert_eq!(
+            settings.eq.bands,
+            crate::eq::builtin_preset("rock").unwrap().bands
+        );
+        let reloaded = Settings::load_from(&path);
+        assert_eq!(reloaded.eq, settings.eq, "登录写回保留 EQ");
+    }
+
     /// 缓存标签按意图取：自动与空串同一个文件，换档位就换路径。
     #[test]
     fn cache_tag_follows_quality_intent() {

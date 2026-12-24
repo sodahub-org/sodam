@@ -232,6 +232,9 @@ pub struct Settings {
     /// 与环境变量是并集关系——两边都只能「记更多」，不存在谁覆盖谁。
     #[serde(default)]
     pub detailed_logs: bool,
+    /// 均衡器设置：默认关闭且平直；归一化见 [`Self::normalize_eq`]。
+    #[serde(default)]
+    pub eq: crate::eq::EqSettings,
 }
 
 /// 会话初始化要用的那几样东西：登录凭据、签名与设备身份、音质意图。
@@ -706,6 +709,12 @@ fn sanitize_config_value(value: &mut serde_json::Value) -> Vec<String> {
         drop_unless(key, &is_bool);
     }
     drop_unless("search_history", &is_string_array);
+    // 均衡器设置：只接受 JSON 对象；非对象整段丢掉，对象内的坏字段
+    // 由 `EqSettings` 自己的宽松反序列化修复，好自定义预设保留。
+    let is_eq = |value: &serde_json::Value| {
+        serde_json::from_value::<crate::eq::EqSettings>(value.clone()).is_ok()
+    };
+    drop_unless("eq", &is_eq);
     dropped
 }
 
@@ -745,7 +754,9 @@ pub fn load_settings_backup(path: &Path) -> Option<Settings> {
         .lock()
         .unwrap_or_else(|err| err.into_inner());
     let text = std::fs::read_to_string(settings_backup_path(path)).ok()?;
-    parse_settings_text(&text).ok()
+    let mut settings = parse_settings_text(&text).ok()?;
+    settings.normalize_eq();
+    Some(settings)
 }
 
 /// 把坏掉的主文件改名保留（`config.json` → `config.json.bad-<毫秒时间戳>`），
@@ -940,6 +951,7 @@ pub fn load_for_startup(path: &Path) -> StartupLoad {
                     let mut defaults = Settings::default();
                     defaults.normalize_playback();
                     defaults.normalize_signers();
+                    defaults.normalize_eq();
                     StartupLoad {
                         settings: defaults,
                         recovery: Some(StartupRecovery::FellBackToDefaults { error }),
@@ -1026,6 +1038,7 @@ impl Default for Settings {
             shortcut_volume_up: String::new(),
             shortcut_volume_down: String::new(),
             detailed_logs: false,
+            eq: crate::eq::EqSettings::default(),
         }
     }
 }
@@ -1066,6 +1079,7 @@ impl Settings {
                 // 地址，无需环境变量补全。）
                 let mut settings = Self::default();
                 settings.normalize_signers();
+                settings.normalize_eq();
                 return settings;
             }
             LoadOutcome::NotFound(settings) => Self::prepare_loaded(settings, false),
@@ -1129,6 +1143,7 @@ impl Settings {
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
                 let mut settings = Self::default();
                 settings.normalize_signers();
+                settings.normalize_eq();
                 return LoadOutcome::NotFound(settings);
             }
             Err(err) => {
@@ -1174,6 +1189,7 @@ impl Settings {
                 settings.normalize_playback();
                 settings.normalize_search_history();
                 let signers_migrated = settings.normalize_signers();
+                settings.normalize_eq();
                 // 绑定地址在归一化之后取（PR #348 四审）：旧默认地址会被迁移改写成
                 // 新默认值，事先记下会与运行时镜像对不上、token 就补不进去了。
                 // 存的是剥掉 userinfo/query 的端点，可能真的进盘，不带凭据。
@@ -1328,6 +1344,7 @@ impl Settings {
             snapshot.cookie.clear();
         }
         snapshot.normalize_signers();
+        snapshot.normalize_eq();
         snapshot
     }
 
@@ -1560,6 +1577,11 @@ impl Settings {
                 1.0
             };
         self.audio_cache_limit_mb = self.audio_cache_limit_mb.clamp(1024, 1024 * 1024);
+    }
+
+    /// 均衡器设置归一化：幂等；改动不计入 `needs_write_back`。
+    pub fn normalize_eq(&mut self) {
+        crate::eq::normalize_eq(&mut self.eq);
     }
 }
 
@@ -2279,6 +2301,8 @@ impl Settings {
             // 音频输出配置：不在 SessionInputs 里；改动重建输出并从原位置续播，不重建会话。
             audio_backend: _,
             audio_sample_rate: _,
+            // EQ 只作用于解码后 PCM，不重建会话。
+            eq: _,
             // —— 即时生效：会话不持，改了当场就能用 ——
             volume: _,
             volume_before_mute: _,
@@ -2336,6 +2360,8 @@ impl Settings {
         // 这枚是真登录来的，不是环境变量补的：摘掉标记，否则落盘前归一化会把它
         // 当成 env 凭据清掉，用户下次开程序又得重新登录。
         next.cookie_from_env = false;
+        // 内存里的 next 也要归一（save_to 落盘时会经 persisted_snapshot 再归一一次）。
+        next.normalize_eq();
         next.save_to(path).context("保存登录 Cookie 失败")?;
         *self = next;
         Ok(())
@@ -4154,6 +4180,7 @@ mod tests {
         // 坏文件回退默认值继续；默认值经签名服务列表归一化后与加载结果一致（#321）。
         let mut expected = Settings::default();
         expected.normalize_signers();
+        expected.normalize_eq();
         assert_eq!(loaded, expected);
         assert_eq!(
             std::fs::read_to_string(&path).unwrap(),
@@ -4257,7 +4284,7 @@ mod tests {
         let path = dir.path().join("config.json");
         std::fs::write(
             settings_backup_path(&path),
-            r#"{"cookie":"sessionid_ss=x","volume":5.0,"audio_cache_limit_mb":1,"search_history_enabled":false,"search_history":["stale"]}"#,
+            r#"{"cookie":"sessionid_ss=x","volume":5.0,"audio_cache_limit_mb":1,"search_history_enabled":false,"search_history":["stale"],"eq":{"preset":" ROCK ","bands":[0,0,0,0,0,0,0,0,0,0]}}"#,
         )
         .unwrap();
         std::fs::write(&path, "corrupt!").unwrap();
@@ -4276,6 +4303,11 @@ mod tests {
         assert!(
             load.settings.search_history.is_empty(),
             "关闭搜索历史后不得残留旧记录"
+        );
+        assert_eq!(load.settings.eq.preset, "rock", "备份里的 eq 也要归一化");
+        assert_eq!(
+            load.settings.eq.bands,
+            crate::eq::builtin_preset("rock").unwrap().bands
         );
         // 恢复的落盘修正由写队列在后台做（#191）。
         load.write_back
@@ -4602,6 +4634,7 @@ mod tests {
             shortcut_volume_up,
             shortcut_volume_down,
             detailed_logs,
+            eq,
             // 签名服务列表/下标/环境变量资格都不算会话输入（会话只持激活那一对）。
             signers: _,
             active_signer: _,
@@ -4692,6 +4725,7 @@ mod tests {
             changed("detailed_logs", |s| {
                 s.detailed_logs = !*detailed_logs;
             }),
+            changed("eq", |s| s.eq.enabled = !eq.enabled),
             changed("cookie_from_env", |s| {
                 s.cookie_from_env = !*cookie_from_env;
             }),
@@ -4723,12 +4757,16 @@ mod tests {
             theme: "light".into(),
             search_history: vec!["周杰伦".into()],
             detailed_logs: true,
+            eq: crate::eq::EqSettings {
+                enabled: true,
+                ..Default::default()
+            },
             ..Settings::default()
         };
         assert_eq!(
             live_only.session_inputs(),
             base.session_inputs(),
-            "音量/主题/搜索历史/详细日志都进不了会话输入"
+            "音量/主题/搜索历史/详细日志/EQ 都进不了会话输入"
         );
     }
 
@@ -5056,6 +5094,270 @@ mod tests {
             on_disk.cookie.is_empty(),
             "首启回存不许把环境变量来的 Cookie 写进配置文件"
         );
+    }
+
+    /// 非对象 `eq`（null / 字符串 / 数组 / 数字 / 布尔）整段丢掉，Cookie 与设备身份保留。
+    #[test]
+    fn non_object_eq_is_dropped_without_losing_identity() {
+        for bad in [
+            serde_json::json!(null),
+            serde_json::json!("flat"),
+            serde_json::json!([]),
+            serde_json::json!(1),
+            serde_json::json!(true),
+        ] {
+            let mut value = serde_json::json!({
+                "cookie": "sessionid_ss=x",
+                "device_id": "dev",
+                "eq": bad,
+            });
+            let dropped = sanitize_config_value(&mut value);
+            assert_eq!(dropped, vec!["eq".to_string()]);
+            assert!(value.get("eq").is_none());
+            assert_eq!(value["cookie"].as_str(), Some("sessionid_ss=x"));
+            assert_eq!(value["device_id"].as_str(), Some("dev"));
+        }
+
+        let text = r#"{"cookie":"sessionid_ss=x","device_id":"dev","eq":null}"#;
+        let settings = parse_settings_text(text).expect("非对象 eq 应被丢弃而不是整份失败");
+        assert_eq!(settings.cookie, "sessionid_ss=x");
+        assert_eq!(settings.device_id, "dev");
+        assert_eq!(settings.eq, crate::eq::EqSettings::default());
+    }
+
+    /// `eq` 对象里的坏字段宽松修复，好的自定义预设保留。
+    #[test]
+    fn eq_object_bad_fields_are_repaired_and_good_presets_kept() {
+        let text = r#"{
+            "cookie": "sessionid_ss=x",
+            "device_id": "dev",
+            "eq": {
+                "enabled": "yes",
+                "preset": 123,
+                "bands": "oops",
+                "custom_presets": [
+                    {"id": 7, "name": "  Good  ", "bands": [1, 2.25, "x", null, 99, -99]},
+                    {"id": "bad", "name": "skip"},
+                    {"id": 8, "name": 42, "bands": [0.5]},
+                    "not-an-object"
+                ],
+                "next_custom_id": -1,
+                "unknown": true
+            }
+        }"#;
+        let settings = parse_settings_text(text).expect("对象内坏字段应宽松修复");
+        assert_eq!(settings.cookie, "sessionid_ss=x");
+        assert_eq!(settings.device_id, "dev");
+        assert!(!settings.eq.enabled);
+        assert_eq!(settings.eq.preset, "custom");
+        assert_eq!(settings.eq.bands, crate::eq::BandGains::default());
+        assert_eq!(settings.eq.custom_presets.len(), 2);
+        assert_eq!(settings.eq.custom_presets[0].id, 7);
+        assert_eq!(
+            settings.eq.custom_presets[0].name.as_deref(),
+            Some("  Good  ")
+        );
+        assert_eq!(
+            settings.eq.custom_presets[0].bands,
+            crate::eq::BandGains([1.0, 2.5, 0.0, 0.0, 12.0, -12.0, 0.0, 0.0, 0.0, 0.0])
+        );
+        assert_eq!(settings.eq.custom_presets[1].id, 8);
+        assert_eq!(settings.eq.custom_presets[1].name, None);
+        assert_eq!(
+            settings.eq.custom_presets[1].bands,
+            crate::eq::BandGains([0.5, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0])
+        );
+        assert_eq!(settings.eq.next_custom_id, 1);
+    }
+
+    /// 缺 `eq`、`eq: {}`、未知字段都回默认关闭且平直。
+    #[test]
+    fn eq_defaults_and_empty_object() {
+        let missing: Settings = serde_json::from_str(r#"{"cookie":"sessionid_ss=x"}"#).unwrap();
+        assert_eq!(missing.eq, crate::eq::EqSettings::default());
+        let empty: Settings = serde_json::from_str(r#"{"eq":{}}"#).unwrap();
+        assert_eq!(empty.eq, crate::eq::EqSettings::default());
+        let unknown: Settings = serde_json::from_str(r#"{"eq":{"unknown":true}}"#).unwrap();
+        assert_eq!(unknown.eq, crate::eq::EqSettings::default());
+    }
+
+    #[test]
+    fn try_load_from_not_found_returns_default_eq() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        match Settings::try_load_from(&path) {
+            LoadOutcome::NotFound(settings) => {
+                assert_eq!(settings.eq, crate::eq::EqSettings::default());
+            }
+            other => panic!("不存在的文件应为 NotFound：{other:?}"),
+        }
+    }
+
+    /// 六个写盘入口都要把未归一化的 `eq` 归一后再写。
+    #[test]
+    fn every_save_entry_normalizes_eq() {
+        let mut settings = Settings::default();
+        settings.eq.enabled = true;
+        settings.eq.preset = " ROCK ".into();
+        settings.eq.bands = crate::eq::BandGains::default();
+        settings.eq.custom_presets = vec![crate::eq::CustomPreset {
+            id: 3,
+            name: Some("  My Preset  ".into()),
+            bands: crate::eq::BandGains([1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]),
+        }];
+        settings.eq.next_custom_id = 0;
+
+        let mut expected = settings.eq.clone();
+        crate::eq::normalize_eq(&mut expected);
+        assert_eq!(expected.preset, "rock");
+        assert_eq!(expected.next_custom_id, 4);
+
+        for entry in SaveEntry::ALL {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("config.json");
+            entry.write(&settings, &path);
+            let on_disk = settings_on_disk(&entry.written(&path));
+            assert_eq!(
+                on_disk.eq,
+                expected,
+                "{}：写盘入口没有归一化 eq",
+                entry.label()
+            );
+        }
+    }
+
+    /// `normalize_eq` 的改动不计入 `needs_write_back`，避免热重载写盘循环。
+    #[test]
+    fn normalize_eq_does_not_count_as_write_back() {
+        let _lock = crate::env_test_lock();
+        let _url = RestoredEnv::remove("QISHUI_SIGNER_URL");
+        let _token = RestoredEnv::remove("QISHUI_SIGNER_TOKEN");
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+
+        let mut settings = Settings::default();
+        settings.normalize_signers();
+        settings.eq.preset = " ROCK ".into();
+        settings.eq.bands = crate::eq::BandGains::default();
+        std::fs::write(&path, serde_json::to_string_pretty(&settings).unwrap()).unwrap();
+
+        match Settings::try_load_from(&path) {
+            LoadOutcome::Loaded {
+                settings,
+                needs_write_back,
+            } => {
+                assert_eq!(settings.eq.preset, "rock");
+                assert_eq!(
+                    settings.eq.bands,
+                    crate::eq::builtin_preset("rock").unwrap().bands
+                );
+                assert!(!needs_write_back, "eq 归一化不应触发写回");
+            }
+            other => panic!("应为 Loaded：{other:?}"),
+        }
+    }
+
+    #[test]
+    fn load_from_normalizes_eq() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        let mut settings = Settings::default();
+        settings.normalize_signers();
+        settings.eq.preset = " ROCK ".into();
+        std::fs::write(&path, serde_json::to_string_pretty(&settings).unwrap()).unwrap();
+
+        let loaded = Settings::load_from(&path);
+        assert_eq!(loaded.eq.preset, "rock");
+        assert_eq!(
+            loaded.eq.bands,
+            crate::eq::builtin_preset("rock").unwrap().bands
+        );
+    }
+
+    #[test]
+    fn load_settings_backup_normalizes_eq() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        let mut settings = Settings::default();
+        settings.normalize_signers();
+        settings.eq.preset = " ROCK ".into();
+        std::fs::write(
+            settings_backup_path(&path),
+            serde_json::to_string_pretty(&settings).unwrap(),
+        )
+        .unwrap();
+
+        let backup = load_settings_backup(&path).expect("备份应可读");
+        assert_eq!(backup.eq.preset, "rock");
+        assert_eq!(
+            backup.eq.bands,
+            crate::eq::builtin_preset("rock").unwrap().bands
+        );
+    }
+
+    #[test]
+    fn login_write_back_normalizes_eq_in_memory_and_on_disk() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        let mut settings = Settings::default();
+        settings.eq.preset = " ROCK ".into();
+        settings.eq.bands = crate::eq::BandGains::default();
+        settings
+            .apply_login_cookie_to(&path, "sessionid_ss=x")
+            .unwrap();
+        assert_eq!(settings.eq.preset, "rock");
+        assert_eq!(
+            settings.eq.bands,
+            crate::eq::builtin_preset("rock").unwrap().bands
+        );
+        let on_disk = settings_on_disk(&path);
+        assert_eq!(on_disk.eq, settings.eq);
+    }
+
+    #[test]
+    fn persisted_snapshot_normalizes_eq() {
+        let mut settings = Settings::default();
+        settings.eq.preset = " ROCK ".into();
+        let snapshot = settings.persisted_snapshot();
+        assert_eq!(snapshot.eq.preset, "rock");
+        assert_eq!(
+            snapshot.eq.bands,
+            crate::eq::builtin_preset("rock").unwrap().bands
+        );
+    }
+
+    #[test]
+    fn logout_and_login_write_back_preserve_eq() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        let mut settings = Settings {
+            cookie: "sessionid_ss=old".into(),
+            ..Settings::default()
+        };
+        settings.eq.enabled = true;
+        settings.eq.preset = "rock".into();
+        settings.eq.bands = crate::eq::builtin_preset("rock").unwrap().bands;
+        settings.eq.custom_presets.push(crate::eq::CustomPreset {
+            id: 1,
+            name: Some("My Curve".into()),
+            bands: crate::eq::BandGains([1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]),
+        });
+        settings.eq.next_custom_id = 2;
+        settings.save_to(&path).unwrap();
+
+        assert!(settings
+            .save_signed_out_to(&path, "sessionid_ss=old")
+            .unwrap());
+        let signed_out = settings_on_disk(&path);
+        assert_eq!(signed_out.cookie, "");
+        assert_eq!(signed_out.eq, settings.eq);
+
+        settings
+            .apply_login_cookie_to(&path, "sessionid_ss=new")
+            .unwrap();
+        let signed_in = settings_on_disk(&path);
+        assert_eq!(signed_in.cookie, "sessionid_ss=new");
+        assert_eq!(signed_in.eq, settings.eq);
     }
 
     /// 直接读盘上 JSON，绕开环境变量补全，免得用例受外部影响。

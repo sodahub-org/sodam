@@ -464,6 +464,16 @@ impl Language {
             "环境变量已设置，对应音频选择置灰且不生效" => {
                 "Environment variables are set; the corresponding audio choices are disabled"
             }
+            "平直" => "Flat",
+            "流行" => "Pop",
+            "摇滚" => "Rock",
+            "古典" => "Classical",
+            "低音增强" => "Bass Boost",
+            "人声增强" => "Vocal Boost",
+            "爵士" => "Jazz",
+            "电子" => "Electronic",
+            "高音增强" => "Treble Boost",
+            "自定义预设 {}" => "Custom preset {}",
             "音质：从下一首生效" => "Quality: applies from the next track",
             "已降档：所选 {}，实际 {}" => "Lower tier than selected: chose {}, got {}",
             "高于所选：所选 {}，实际 {}" => "Higher tier than selected: chose {}, got {}",
@@ -1280,6 +1290,43 @@ mod tests {
                 "英文词典缺少音质档位的翻译：{key}"
             );
         }
+    }
+
+    /// EQ 预设显示名来自 `sodam-core::eq` 的单一来源，必须都有英文翻译，
+    /// 且模板占位符个数一致。
+    #[test]
+    fn eq_preset_labels_have_english_entries() {
+        use std::collections::BTreeSet;
+
+        use sodam_core::eq::{preset_label_key, BUILTIN_PRESETS, CUSTOM_PRESET_LABEL_KEY};
+
+        let mut ids = BTreeSet::new();
+        let mut keys = BTreeSet::new();
+        for preset in BUILTIN_PRESETS {
+            assert!(ids.insert(preset.id), "预设 id 重复：{}", preset.id);
+            assert!(
+                keys.insert(preset.label_key),
+                "预设文案 key 重复：{}",
+                preset.label_key
+            );
+            assert_eq!(
+                preset_label_key(preset.id),
+                Some(preset.label_key),
+                "preset_label_key 与 BUILTIN_PRESETS 不一致：{}",
+                preset.id
+            );
+            let english = Language::english_text(preset.label_key)
+                .unwrap_or_else(|| panic!("英文词典缺少预设文案：{}", preset.label_key));
+            assert_ne!(
+                english, preset.label_key,
+                "英文翻译不能和中文 key 一样：{}",
+                preset.label_key
+            );
+        }
+        let key = CUSTOM_PRESET_LABEL_KEY;
+        let english = Language::english_text(key).expect("英文词典缺少自定义预设模板");
+        assert_ne!(english, key);
+        assert_eq!(key.matches("{}").count(), english.matches("{}").count());
     }
 
     /// 不符文案的模板放在核心层（状态行与档位菜单共用），也必须进词典：
