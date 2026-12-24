@@ -527,17 +527,11 @@ fn peak_gain_from_active(active: &[(f64, f64)], sample_rate: u32) -> f64 {
 
 /// 活跃频段在 512 点对数网格上的最大合成增益 M（dB），下限 0。
 pub fn peak_gain_db(bands: &BandGains, sample_rate: u32) -> f64 {
-    if sample_rate == 0 {
-        return 0.0;
-    }
     peak_gain_from_active(&active_bands(bands, sample_rate), sample_rate)
 }
 
 /// 自动前级（dB）：`−(M + 1 dB)`，M 按 0.1 dB half-up 取整；平直 / 全旁路返回 0。
 pub fn auto_preamp_db(bands: &BandGains, sample_rate: u32) -> f32 {
-    if sample_rate == 0 {
-        return 0.0;
-    }
     let active = active_bands(bands, sample_rate);
     if active.is_empty() {
         return 0.0;
