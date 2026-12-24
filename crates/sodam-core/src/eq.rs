@@ -3034,15 +3034,26 @@ mod tests {
 
     #[test]
     fn eq_source_try_seek_clears_pending_frame() {
-        let control = control_with(false, [0.0; BAND_COUNT]);
-        let input = vec![0.1f32, 0.2, 0.3, 0.4];
-        let mut source = EqSource::new(samples_source(input, 2, 48_000), control);
-        assert_eq!(source.next(), Some(0.1));
-        assert_eq!(source.next(), Some(0.2));
-        assert_eq!(source.next(), Some(0.3));
+        let control = control_with(true, [0.0, 0.0, 0.0, 0.0, 0.0, 6.0, 0.0, 0.0, 0.0, 0.0]);
+        let input = vec![0.1f32, 0.2, 0.3, 0.4, 0.5, 0.6];
+        let mut source = EqSource::new(samples_source(input.clone(), 2, 48_000), control.clone());
+        let first = source.next().expect("第一帧左声道");
+        assert!(first.is_finite());
+        assert_eq!(source.frame_pos, 1);
+        assert_eq!(source.frame_len, 2, "active 路径应缓冲整帧");
+
+        // 已消费一整帧（偶数样本），SamplesBuffer 的 seek 不会踩到奇声道偏移。
         source.try_seek(Duration::ZERO).expect("seek");
-        assert_eq!(source.next(), Some(0.1));
-        assert_eq!(source.next(), Some(0.2));
+        assert_eq!(source.frame_pos, 0);
+        assert_eq!(source.frame_len, 0);
+
+        let mut fresh = EqSource::new(samples_source(input, 2, 48_000), control);
+        let expected: Vec<f32> = fresh.by_ref().take(4).collect();
+        let actual: Vec<f32> = source.by_ref().take(4).collect();
+        assert_eq!(
+            actual, expected,
+            "seek 后应从第一帧重新开始，不能吐出旧帧残留"
+        );
     }
 
     #[test]

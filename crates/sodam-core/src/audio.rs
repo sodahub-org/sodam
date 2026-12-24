@@ -675,8 +675,12 @@ fn rebuild_player_at(
     player.pause();
     if position > std::time::Duration::ZERO {
         // 队列里的 current 还是 Empty，直接 seek 会返回 NotSupported；
-        // 先拉一帧把当前音源物化出来，这一帧会被下面的 seek 冲掉。
-        let _ = source.next();
+        // 先拉一整帧把当前音源物化出来，这一帧会被下面的 seek 冲掉。
+        // 只拉一个样本会让立体声解码器停在奇声道偏移，seek 后左右声道互换。
+        let channels = source.channels().get() as usize;
+        for _ in 0..channels.max(1) {
+            let _ = source.next();
+        }
         // 直接 seek 音源：同步执行，不经过 Player::try_seek 的反馈通道，
         // 也不等音频回调。输出设备已经死了也能立即返回。
         if source.try_seek(position).is_err() {
@@ -3055,6 +3059,38 @@ mod tests {
         assert!(
             matches!(&returned, Ok(true)),
             "重建不能在等音频回调时卡住：{returned:?}"
+        );
+    }
+
+    #[test]
+    fn rebuild_player_at_seeks_on_frame_boundary_for_stereo() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("stereo.wav");
+        std::fs::write(&path, test_wav_at(8_000, 2, 1)).unwrap();
+        let channels = rodio::ChannelCount::new(2).expect("2 channels");
+        let rate = rodio::SampleRate::new(8_000).expect("8kHz");
+        let (mixer, mut source) = rodio::mixer::mixer(channels, rate);
+        let _player = rebuild_player_at(
+            &mixer,
+            &path,
+            std::time::Duration::from_millis(500),
+            1.0,
+            false,
+            &test_eq_control(),
+        )
+        .expect("重建应该成功");
+        let samples = drain_mixer_samples(&mut source, 64);
+        assert!(samples.len() >= 2);
+        // 0.5 s 处 1 kHz 余弦为 +1：左声道 +0.5，右声道 -0.5；奇偏移会让左右互换。
+        assert!(
+            samples[0] > 0.1,
+            "左声道应为正，实际 {}（可能 seek 落在奇样本偏移）",
+            samples[0]
+        );
+        assert!(
+            samples[1] < -0.1,
+            "右声道应为负，实际 {}（可能 seek 落在奇样本偏移）",
+            samples[1]
         );
     }
 

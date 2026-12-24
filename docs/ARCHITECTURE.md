@@ -152,8 +152,10 @@ TrackItem + cache path
 generation 防止旧 source 覆盖新 source 的回读。自动前级按 decoder 采样率在 512 点对数网格上取
 最大合成增益 M、衰减 `-(M + 1 dB)`；`f0 >= 0.45·fs` 的频段逐段旁路；限幅 ceiling −1 dBFS
 （瞬时 attack、15 ms hold、100 ms release），软削波 D5 在限幅之后；10 ms 干湿交叉淡化、
-30 ms 增益 ramp、前级下降 1.5 ms / 上升 30 ms；没有 look-ahead。`EqControl` 跨
-`reconfigure_audio`、设备重连与 `stop_and_forget` 保留；`try_seek` 清空 EQ 状态并转发 seek。
+30 ms 增益 ramp、前级下降 1.5 ms / 上升 30 ms；没有 look-ahead。换 EQ 只改原子块，
+不重建 Player、不重开输出；同一套 DSP 跨 PipeWire / cpal 与 macOS / Windows 后端，按 decoder
+采样率计算，snapshot 不含 EQ。`EqControl` 跨 `reconfigure_audio`、设备重连与
+`stop_and_forget` 保留；`try_seek` 清空 EQ 状态并转发 seek。
 性能基准：`cargo run --release -p sodam-core --example eq_bench`（48k ≤ 0.5%、192k ≤ 2% 单核）。
 PipeWire stream 不请求 `RT_PROCESS`：回调中的 `MixerSource::next()` 会触发
 rodio 同步解码/读包，不是 RT-safe 工作。PipeWire 不可用（没有 socket、连接失败、
