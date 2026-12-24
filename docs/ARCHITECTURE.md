@@ -96,7 +96,8 @@ libresoda 的 HTTP 和下载是阻塞的；GPUI 渲染不能阻塞。规则如�
 3. 带分页 / 可取消语义的请求使用 `request_seq` 丢弃过期结果。
 4. 封面状态收在 `sodam-core` 的 `CoverStore`：缩略图和原图各一格，有界并发、
    一条 URL 一条记录；渲染路径只查内存快照。
-5. 音频线程独立于 GPUI，通过 channel 接收命令，通过 snapshot 共享状态。
+5. 音频线程独立于 GPUI，通过 channel 接收命令，通过 snapshot 共享状态；EQ 参数走
+   `Arc<EqControl>` 原子块直写（不进命令队列、不进 snapshot），回读走单独的 `EqSnapshot` 原子。
 
 ## 播放链路
 
@@ -104,7 +105,7 @@ libresoda 的 HTTP 和下载是阻塞的；GPUI 渲染不能阻塞。规则如�
 TrackItem + cache path
   → CachedTrack（本地路径、音质、缓存租约）
   → PlaybackEngine::load(track, cached) → 装载序号
-  → rodio Decoder + Player/Mixer
+  → rodio Decoder → EqSource（10 段 peaking + 自动前级 + 联动限幅 + 软削波）→ Player/Mixer
   → Linux: PipeWire F32LE stream（默认）或 cpal 默认输出（fallback）
   → macOS/Windows: cpal 默认输出
   → snapshot: track_id / title / playing / position / duration / quality / error
@@ -143,7 +144,21 @@ TrackItem + cache path
 `output_rate_fallback`。PipeWire 流显式协商 20ms buffer，位置快照按 PipeWire 报告的设备延迟
 扣除预填充，避免歌词抢在声音前面。设置变化会发 `ReconfigureAudio` 给音频线程：先打开新输出，
 再从原播放位置接回后停旧流；不随曲目切换，避免重建流导致爆音或无声窗口。
-解码、seek、音量与暂停仍由 rodio `Mixer` / `Player` 负责。PipeWire stream 不请求 `RT_PROCESS`：回调中的 `MixerSource::next()` 会触发
+解码、seek、音量与暂停仍由 rodio `Mixer` / `Player` 负责。EQ 级 `EqSource` 包在 Decoder 之后：
+`Command::Load` 与 `rebuild_player_at` 统一走 `wrap_decoder`；`Load` 先 `Player::new()`、`append`
+再 `mixer.add(source)`，让 mixer 首次拿到的 span 就是 decoder 的声道与采样率（不再按队列默认格式
+转换）。参数通过 `Arc<EqControl>` 原子块直写（10 段 6 bit 增益 + `enabled`），不走命令通道、
+不进 `PlaybackSnapshot`；回读 `EqSnapshot { applied_preamp_db, decoder_sample_rate }` 单独发布，
+generation 与采样率打包在回读原子、自动前级单独一个原子，发布/清零走 compare_exchange（回读只用于显示，不在音频回调自旋等锁）；停止或播完后 decoder 采样率清零。自动前级按
+decoder 采样率在 512 点对数网格上取最大合成增益 M、衰减 `-(M + 1 dB)`；`f0 >= 0.45·fs` 的频段
+逐段旁路；限幅 ceiling −1 dBFS（瞬时 attack、15 ms hold、100 ms release），软削波 D5 在干湿混合
+之后、削波量随 wet 缩放（限幅输出 ≤ −1 dBFS，软削波主要保护交叉淡化时的干声混合）；10 ms 干湿交叉淡化、
+30 ms 增益 ramp、前级下降 1.5 ms / 上升 30 ms；没有 look-ahead。换 EQ 只改原子块，
+不重建 Player、不重开输出；同一套 DSP 跨 PipeWire / cpal 与 macOS / Windows 后端，按 decoder
+采样率计算，snapshot 不含 EQ。`EqControl` 跨 `reconfigure_audio`、设备重连与
+`stop_and_forget` 保留；`try_seek` 清空 EQ 状态并转发 seek。
+性能基准：`cargo run --release -p sodam-core --example eq_bench`（输出单核占比；目标 48k ≤ 0.5%、192k ≤ 2%，未作为 CI 门禁）。
+PipeWire stream 不请求 `RT_PROCESS`：回调中的 `MixerSource::next()` 会触发
 rodio 同步解码/读包，不是 RT-safe 工作。PipeWire 不可用（没有 socket、连接失败、
 协商格式失败或 5 秒就绪超时）时自动回退到 cpal ALSA `default`，因此没有 PipeWire 的机器仍可播放。
 PipeWire **初始化失败**后，本次进程内后续开流默认直接走 ALSA，避免反复等待不可用的 PipeWire；

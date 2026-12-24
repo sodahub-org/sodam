@@ -943,6 +943,7 @@ impl Root {
         // 这里补上开关状态（环境变量那一路已在出口初始化时读过，两者取并集）。
         log_outlet::set_global_detailed(settings.detailed_logs);
         let engine = make_engine(settings.volume);
+        engine.set_eq(&settings.eq);
         settings.volume = engine.snapshot().volume;
         // 首次运行要落盘（用户可以直接编辑 config.json 换签名服务 / 钉死设备指纹）。
         // 旧行为保存的是补过环境变量的这份设置；内容交给写队列里的回存，不在 UI 线程写。

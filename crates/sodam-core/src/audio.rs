@@ -22,6 +22,7 @@ use std::path::PathBuf;
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 
+use crate::eq::{EqControl, EqSettings, EqSnapshot, EqSource};
 use crate::log_outlet::{log_event, LogLevel, LogTopic};
 use crate::models::TrackItem;
 use crate::session::CachedTrack;
@@ -234,6 +235,7 @@ pub struct PlaybackEngine {
     tx: Sender<Command>,
     snapshot: Arc<Mutex<PlaybackSnapshot>>,
     next_load: AtomicU64,
+    eq: Arc<EqControl>,
 }
 
 impl Default for PlaybackEngine {
@@ -279,9 +281,11 @@ impl PlaybackEngine {
             ..Default::default()
         }));
         let state = snapshot.clone();
+        let eq = Arc::new(EqControl::new());
+        let thread_eq = eq.clone();
         let spawned = std::thread::Builder::new()
             .name("sodam-audio".to_string())
-            .spawn(move || audio_thread(rx, state, open_output, probe));
+            .spawn(move || audio_thread(rx, state, thread_eq, open_output, probe));
         if let Err(err) = spawned {
             let detail = err.to_string();
             log_event(
@@ -298,6 +302,7 @@ impl PlaybackEngine {
             tx,
             snapshot,
             next_load: AtomicU64::new(1),
+            eq,
         }
     }
 
@@ -363,6 +368,7 @@ impl PlaybackEngine {
 
     pub fn stop(&self) {
         self.send(Command::Stop { forget: false });
+        self.eq.clear_decoder_rate();
     }
 
     /// 停止播放，并把曲目身份和错误文案从快照里清掉（`stop` 只停音频，这些还留着）。
@@ -384,6 +390,7 @@ impl PlaybackEngine {
             })
             .unwrap_or(1);
         let sent = self.tx.send(Command::Stop { forget: true }).is_ok();
+        self.eq.clear_decoder_rate();
         if let Ok(mut snap) = self.snapshot.lock() {
             clear_playback_state(&mut snap);
             if !sent {
@@ -400,6 +407,17 @@ impl PlaybackEngine {
         if volume.is_finite() {
             self.send(Command::SetVolume(volume.clamp(0.0, 1.0)));
         }
+    }
+
+    /// 实时更新 EQ 参数（只取 `enabled` 与 `bands`）；不重建播放器、不重开输出。
+    pub fn set_eq(&self, settings: &EqSettings) {
+        self.eq.set_eq(settings);
+    }
+
+    /// 读取 EQ 回读快照（自动前级与 decoder 采样率；停止/播完后采样率为 0）；
+    /// 无锁、不进 `PlaybackSnapshot`。
+    pub fn eq_snapshot(&self) -> EqSnapshot {
+        self.eq.snapshot()
     }
 
     /// 输出方式/采样率变化后重建音频输出；音频线程会复用当前续播点。
@@ -618,6 +636,14 @@ fn mark_seek_failed(state: &Arc<Mutex<PlaybackSnapshot>>, message: String) {
     }
 }
 
+/// 把解码器包进 EQ 级；`Command::Load` 与 `rebuild_player_at` 都走这里。
+fn wrap_decoder<S>(decoder: S, eq: &Arc<EqControl>) -> EqSource<S>
+where
+    S: rodio::Source<Item = f32> + Send + 'static,
+{
+    EqSource::new(decoder, eq.clone())
+}
+
 /// 从缓存文件重新建立播放器，并恢复到指定位置。
 ///
 /// 已播完的 rodio source 是不可逆的：`try_seek()` 会返回 `Ok` 但不会移动。
@@ -628,6 +654,7 @@ fn rebuild_player_at(
     position: std::time::Duration,
     volume: f32,
     paused: bool,
+    eq: &Arc<EqControl>,
 ) -> Result<rodio::Player, String> {
     let file = match std::fs::File::open(path) {
         Ok(file) => file,
@@ -646,13 +673,16 @@ fn rebuild_player_at(
     };
     let (player, mut source) = rodio::Player::new();
     player.set_volume(volume);
-    player.append(decoder);
+    player.append(wrap_decoder(decoder, eq));
     // 先暂停，再在挂到 mixer 之前定位，避免往旧起点漏出几毫秒声音。
     player.pause();
     if position > std::time::Duration::ZERO {
         // 队列里的 current 还是 Empty，直接 seek 会返回 NotSupported；
-        // 先拉一帧把当前音源物化出来，这一帧会被下面的 seek 冲掉。
-        let _ = source.next();
+        // 先拉满一帧把当前音源物化出来，让解码器落在帧边界上。
+        let channels = source.channels().get() as usize;
+        for _ in 0..channels.max(1) {
+            let _ = source.next();
+        }
         // 直接 seek 音源：同步执行，不经过 Player::try_seek 的反馈通道，
         // 也不等音频回调。输出设备已经死了也能立即返回。
         if source.try_seek(position).is_err() {
@@ -1026,12 +1056,22 @@ fn resume_point(
     })
 }
 
-/// 停掉当前播放器并丢掉它的输出。缓存租约与重开路径由调用方决定要不要一起扔
-/// （`fail_playback` 扔，自动重连留着——它要拿它们把歌接回原位置）。
-fn take_output_and_player(player: &mut Option<rodio::Player>, output: &mut Option<AudioOutput>) {
+/// 停掉并丢掉当前播放器，同时清掉 decoder 采样率回读。
+fn stop_player(player: &mut Option<rodio::Player>, eq: &EqControl) {
     if let Some(previous) = player.take() {
         previous.stop();
     }
+    eq.clear_decoder_rate();
+}
+
+/// 停掉当前播放器并丢掉它的输出。缓存租约与重开路径由调用方决定要不要一起扔
+/// （`fail_playback` 扔，自动重连留着——它要拿它们把歌接回原位置）。
+fn take_output_and_player(
+    player: &mut Option<rodio::Player>,
+    output: &mut Option<AudioOutput>,
+    eq: &EqControl,
+) {
+    stop_player(player, eq);
     *output = None;
 }
 
@@ -1041,8 +1081,9 @@ fn drop_current_output(
     output: &mut Option<AudioOutput>,
     lease: &mut Option<crate::cache::CacheLease>,
     current_path: &mut Option<PathBuf>,
+    eq: &EqControl,
 ) {
-    take_output_and_player(player, output);
+    take_output_and_player(player, output, eq);
     *lease = None;
     *current_path = None;
 }
@@ -1054,28 +1095,65 @@ fn fail_playback(
     lease: &mut Option<crate::cache::CacheLease>,
     current_path: &mut Option<PathBuf>,
     state: &Arc<Mutex<PlaybackSnapshot>>,
+    eq: &EqControl,
     message: String,
 ) {
-    drop_current_output(player, output, lease, current_path);
+    drop_current_output(player, output, lease, current_path, eq);
     set_error(state, message);
+}
+
+/// 音频线程里重建播放器要改的那组状态，避免每加一个能力就继续拉长参数表。
+struct PlaybackContext<'a> {
+    output: &'a mut Option<AudioOutput>,
+    player: &'a mut Option<rodio::Player>,
+    current_path: &'a mut Option<PathBuf>,
+    watchdog: &'a mut OutputWatchdog,
+    state: &'a Arc<Mutex<PlaybackSnapshot>>,
+    stream_error: &'a mut OutputErrors,
+    eq: &'a Arc<EqControl>,
+}
+
+fn playback_ctx<'a>(
+    output: &'a mut Option<AudioOutput>,
+    player: &'a mut Option<rodio::Player>,
+    current_path: &'a mut Option<PathBuf>,
+    watchdog: &'a mut OutputWatchdog,
+    state: &'a Arc<Mutex<PlaybackSnapshot>>,
+    stream_error: &'a mut OutputErrors,
+    eq: &'a Arc<EqControl>,
+) -> PlaybackContext<'a> {
+    PlaybackContext {
+        output,
+        player,
+        current_path,
+        watchdog,
+        state,
+        stream_error,
+        eq,
+    }
 }
 
 /// 在新输出上按 `resume` 重建播放器并同步快照。
 ///
 /// 调用方负责确认「有位置、有路可重开、输出已打开」；这里只做重建，失败就是失败。
 fn attach_player(
+    ctx: &mut PlaybackContext<'_>,
     output: &AudioOutput,
-    player: &mut Option<rodio::Player>,
     path: &std::path::Path,
     resume: ResumePoint,
     volume: f32,
-    state: &Arc<Mutex<PlaybackSnapshot>>,
-    watchdog: &mut OutputWatchdog,
 ) -> Result<(), String> {
-    let rebuilt = rebuild_player_at(output.mixer(), path, resume.position, volume, resume.paused)?;
-    *player = Some(rebuilt);
-    *watchdog = OutputWatchdog::new(std::time::Instant::now());
-    if let Ok(mut snap) = state.lock() {
+    let rebuilt = rebuild_player_at(
+        output.mixer(),
+        path,
+        resume.position,
+        volume,
+        resume.paused,
+        ctx.eq,
+    )?;
+    *ctx.player = Some(rebuilt);
+    *ctx.watchdog = OutputWatchdog::new(std::time::Instant::now());
+    if let Ok(mut snap) = ctx.state.lock() {
         snap.position_seconds = resume.position.as_secs_f64();
         snap.playing = !resume.paused;
         snap.recovering = false;
@@ -1111,23 +1189,17 @@ fn seek_keeps_paused(recovery: &Option<DeviceRecovery>, player: &Option<rodio::P
 }
 
 /// 自动重连的一次尝试：拿当前默认设备重开输出，再把播放器按失效前的位置接上。
-#[allow(clippy::too_many_arguments)]
 fn try_reconnect(
+    ctx: &mut PlaybackContext<'_>,
     recovery: &DeviceRecovery,
-    output: &mut Option<AudioOutput>,
-    player: &mut Option<rodio::Player>,
-    current_path: Option<&std::path::Path>,
-    state: &Arc<Mutex<PlaybackSnapshot>>,
-    failures: &OutputErrors,
-    watchdog: &mut OutputWatchdog,
     open_output: &mut impl FnMut(OutputErrors) -> OutputResult,
 ) -> ReconnectStep {
-    let Some(path) = current_path else {
+    let Some(path) = (*ctx.current_path).clone() else {
         // 正常情况下有播放器就一定有重开路径；真丢了就没法接回去，别假装成功。
         return ReconnectStep::Unrecoverable("当前曲目没有可重新打开的缓存".to_string());
     };
-    let volume = state.lock().map(|snap| snap.volume).unwrap_or(1.0);
-    let opened = match open_output(failures.clone()) {
+    let volume = ctx.state.lock().map(|snap| snap.volume).unwrap_or(1.0);
+    let opened = match open_output((*ctx.stream_error).clone()) {
         Ok(device) => device,
         Err(err) => {
             log_engine_failure("设备失效后重连音频输出失败", &err);
@@ -1135,16 +1207,8 @@ fn try_reconnect(
         }
     };
     let selected_device_id = opened.selected_device_id().map(str::to_string);
-    let attached = attach_player(
-        &opened,
-        player,
-        path,
-        recovery.resume,
-        volume,
-        state,
-        watchdog,
-    );
-    *output = Some(opened);
+    let attached = attach_player(ctx, &opened, &path, recovery.resume, volume);
+    *ctx.output = Some(opened);
     match attached {
         Ok(()) => ReconnectStep::Resumed(selected_device_id),
         Err(err) => ReconnectStep::Unrecoverable(err),
@@ -1154,6 +1218,7 @@ fn try_reconnect(
 fn audio_thread(
     rx: Receiver<Command>,
     state: Arc<Mutex<PlaybackSnapshot>>,
+    eq: Arc<EqControl>,
     mut open_output: impl FnMut(OutputErrors) -> OutputResult,
     mut probe: impl FnMut() -> Option<String>,
 ) {
@@ -1198,6 +1263,7 @@ fn audio_thread(
                         &mut current_lease,
                         &mut current_path,
                         &state,
+                        eq.as_ref(),
                         AUDIO_OUTPUT_LOST.to_string(),
                     );
                     finished_reported = true;
@@ -1220,7 +1286,7 @@ fn audio_thread(
                     };
                     // 先甩掉失效的输出，但**留着**缓存租约与重开路径：
                     // 自动重连要拿它们把歌接回原位置。
-                    take_output_and_player(&mut player, &mut output);
+                    take_output_and_player(&mut player, &mut output, eq.as_ref());
                     // 没有在播时不碰预算：那种情况直接落回旧行为。
                     let budget_allows = resume.is_some() && budget.begin_recovery(now, continuing);
                     match device_loss_outcome(resume, ended, budget_allows) {
@@ -1251,6 +1317,7 @@ fn audio_thread(
                                 &mut current_lease,
                                 &mut current_path,
                                 &state,
+                                eq.as_ref(),
                                 AUDIO_OUTPUT_LOST.to_string(),
                             );
                             finished_reported = true;
@@ -1267,19 +1334,21 @@ fn audio_thread(
             // 基线会记成新设备，而流还绑在旧设备上——之后 poll 看不见变化，
             // 播放就留在已经不是默认的那台设备上。
             let baseline = probe();
-            let outcome = match &recovery {
-                Some(step) => try_reconnect(
-                    step,
+            let outcome = {
+                let mut ctx = playback_ctx(
                     &mut output,
                     &mut player,
-                    current_path.as_deref(),
-                    &state,
-                    &stream_error,
+                    &mut current_path,
                     &mut watchdog,
-                    &mut open_output,
-                ),
-                // 上一行刚确认在重连；分支只为不把借用带进可变操作。
-                None => ReconnectStep::Unavailable,
+                    &state,
+                    &mut stream_error,
+                    &eq,
+                );
+                match &recovery {
+                    Some(step) => try_reconnect(&mut ctx, step, &mut open_output),
+                    // 上一行刚确认在重连；分支只为不把借用带进可变操作。
+                    None => ReconnectStep::Unavailable,
+                }
             };
             match outcome {
                 ReconnectStep::Resumed(selected_device_id) => {
@@ -1306,6 +1375,7 @@ fn audio_thread(
                             &mut current_lease,
                             &mut current_path,
                             &state,
+                            eq.as_ref(),
                             AUDIO_OUTPUT_LOST.to_string(),
                         );
                         finished_reported = true;
@@ -1319,6 +1389,7 @@ fn audio_thread(
                         &mut current_lease,
                         &mut current_path,
                         &state,
+                        eq.as_ref(),
                         message,
                     );
                     finished_reported = true;
@@ -1346,6 +1417,7 @@ fn audio_thread(
                         &mut current_lease,
                         &mut current_path,
                         &state,
+                        eq.as_ref(),
                         "音频输出长时间无响应，请重试播放".to_string(),
                     );
                     finished_reported = true;
@@ -1357,6 +1429,7 @@ fn audio_thread(
                 // 必须用本地的 finished_reported 标志（否则自动下一首永远不触发）。
                 if report_completion_if_needed(&state, current.empty(), finished_reported) {
                     finished_reported = true;
+                    eq.clear_decoder_rate();
                 }
             }
             // 设备切换放在「播完」判定**之后**：如果恰好在这个 tick 播完，
@@ -1366,15 +1439,19 @@ fn audio_thread(
             // 已打开的流仍绑在旧设备上，不重建就得重启应用才生效。
             if output.is_some() {
                 if let Some(candidate) = device_watcher.poll(&mut probe) {
-                    if follow_default_output(
-                        &mut output,
-                        &mut player,
-                        &mut current_path,
-                        &mut watchdog,
-                        &state,
-                        &mut stream_error,
-                        &mut open_output,
-                    ) {
+                    let switched = {
+                        let mut ctx = playback_ctx(
+                            &mut output,
+                            &mut player,
+                            &mut current_path,
+                            &mut watchdog,
+                            &state,
+                            &mut stream_error,
+                            &eq,
+                        );
+                        follow_default_output(&mut ctx, &mut open_output)
+                    };
+                    if switched {
                         device_watcher.reset(candidate);
                     }
                 }
@@ -1391,9 +1468,7 @@ fn audio_thread(
                 lease,
                 sequence,
             } => {
-                if let Some(previous) = player.take() {
-                    previous.stop();
-                }
+                stop_player(&mut player, eq.as_ref());
                 current_lease = None;
                 // 换了曲目就先断掉旧路径：装载失败时播放器已经没了，
                 // 但这条路径还指着上一首，拖进度条会拿它重建播放器。
@@ -1439,10 +1514,11 @@ fn audio_thread(
                         continue;
                     }
                 };
-                let new_player = rodio::Player::connect_new(device.mixer());
+                let (new_player, source) = rodio::Player::new();
                 let volume = state.lock().map(|snap| snap.volume).unwrap_or(1.0);
                 new_player.set_volume(volume);
-                new_player.append(decoder);
+                new_player.append(wrap_decoder(decoder, &eq));
+                device.mixer().add(source);
                 new_player.play();
                 if let Ok(mut snap) = state.lock() {
                     snap.load_seq = sequence;
@@ -1498,9 +1574,7 @@ fn audio_thread(
                 }
             }
             Command::Stop { forget } => {
-                if let Some(current) = player.take() {
-                    current.stop();
-                }
+                stop_player(&mut player, eq.as_ref());
                 current_lease = None;
                 current_path = None;
                 recovery = None;
@@ -1533,9 +1607,7 @@ fn audio_thread(
                 let paused = seek_keeps_paused(&recovery, &player);
                 recovery = None;
                 budget.reset();
-                if let Some(previous) = player.take() {
-                    previous.stop();
-                }
+                stop_player(&mut player, eq.as_ref());
                 if output.is_none() {
                     match open_output(stream_error.clone()) {
                         Ok(device) => output = Some(device),
@@ -1559,7 +1631,7 @@ fn audio_thread(
                     mark_seek_failed(&state, message);
                     continue;
                 };
-                match rebuild_player_at(device.mixer(), &path, target, volume, paused) {
+                match rebuild_player_at(device.mixer(), &path, target, volume, paused, &eq) {
                     Ok(rebuilt) => {
                         player = Some(rebuilt);
                         watchdog = OutputWatchdog::new(std::time::Instant::now());
@@ -1583,8 +1655,12 @@ fn audio_thread(
                 }
             }
             Command::ReconfigureAudio => {
+                let was_reported = finished_reported;
                 finished_reported =
                     report_completion_before_reconfigure(&player, &state, finished_reported);
+                if !was_reported && finished_reported {
+                    eq.clear_decoder_rate();
+                }
                 // 设备失效后正在自动重连：此时还没有输出，别再额外开一次流。
                 // 把重连提前到下一 tick，直接用新配置开流并按原续播点接回，
                 // 避免双开流、回退到失效前的旧位置，或误报「已保留当前输出」。
@@ -1609,15 +1685,19 @@ fn audio_thread(
                     }
                 } else {
                     let baseline = probe();
-                    if follow_default_output(
-                        &mut output,
-                        &mut player,
-                        &mut current_path,
-                        &mut watchdog,
-                        &state,
-                        &mut stream_error,
-                        &mut open_output,
-                    ) {
+                    let switched = {
+                        let mut ctx = playback_ctx(
+                            &mut output,
+                            &mut player,
+                            &mut current_path,
+                            &mut watchdog,
+                            &state,
+                            &mut stream_error,
+                            &eq,
+                        );
+                        follow_default_output(&mut ctx, &mut open_output)
+                    };
+                    if switched {
                         if let Some(device) = output.as_ref() {
                             device_watcher.align_after_open(device.selected_device_id(), baseline);
                         }
@@ -1651,15 +1731,10 @@ fn latency_hint(output: &Option<AudioOutput>) -> std::time::Duration {
 /// 但接不回播放器并已报错的路径；返回 `false` = 新输出没打开，旧流保留，
 /// 下一轮轮询会再报同一个候选。
 fn follow_default_output(
-    output: &mut Option<AudioOutput>,
-    player: &mut Option<rodio::Player>,
-    current_path: &mut Option<PathBuf>,
-    watchdog: &mut OutputWatchdog,
-    state: &Arc<Mutex<PlaybackSnapshot>>,
-    stream_error: &mut OutputErrors,
+    ctx: &mut PlaybackContext<'_>,
     open_output: &mut impl FnMut(OutputErrors) -> OutputResult,
 ) -> bool {
-    let volume = state.lock().map(|snap| snap.volume).unwrap_or(1.0);
+    let volume = ctx.state.lock().map(|snap| snap.volume).unwrap_or(1.0);
 
     // 切换期间旧流仍然活着：给它单独的错误槽，避免旧流在等待新流就绪时
     // 写入的错误被 worker 误判成新流失效。新流接管后才替换全局错误槽。
@@ -1675,41 +1750,43 @@ fn follow_default_output(
     };
     // 候选输出打开可能等待 PipeWire 初始化；这期间旧流仍在播放，
     // 所以必须在打开成功后再取续播位置，避免把等待期已播过的音频重播一遍。
-    let resume = resume_point(player, state, latency_hint(output));
-    if let Some(previous) = player.take() {
-        previous.stop();
-    }
+    let resume = resume_point(&*ctx.player, ctx.state, latency_hint(&*ctx.output));
+    stop_player(ctx.player, ctx.eq.as_ref());
     // 旧播放器和旧输出都停掉后，才让新流的错误槽成为后续唯一的错误来源。
-    *output = None;
-    *stream_error = candidate_errors;
+    *ctx.output = None;
+    *ctx.stream_error = candidate_errors;
     let Some(resume) = resume else {
         // 没在播（已停止 / 已播完）：换好输出即可，下一次装载直接用新设备。
         // 但同拍排着 pending Seek 时要留住路径，否则下一条 Seek 找不到缓存重建。
-        let seek_pending = state.lock().map(|snap| snap.seek_pending).unwrap_or(false);
+        let seek_pending = ctx
+            .state
+            .lock()
+            .map(|snap| snap.seek_pending)
+            .unwrap_or(false);
         if !seek_pending {
-            *current_path = None;
+            *ctx.current_path = None;
         }
-        *output = Some(new_output);
-        clear_nonfatal_error(state);
+        *ctx.output = Some(new_output);
+        clear_nonfatal_error(ctx.state);
         return true;
     };
-    let Some(path) = current_path.take() else {
+    let Some(path) = ctx.current_path.take() else {
         // 有位置却没路可重开：别让界面以为还在播，报一句实话。
-        *output = Some(new_output);
-        set_error(state, "切换音频设备后没能继续播放。".to_string());
+        *ctx.output = Some(new_output);
+        set_error(ctx.state, "切换音频设备后没能继续播放。".to_string());
         return true;
     };
-    let attached = attach_player(&new_output, player, &path, resume, volume, state, watchdog);
-    *output = Some(new_output);
+    let attached = attach_player(ctx, &new_output, &path, resume, volume);
+    *ctx.output = Some(new_output);
     if let Err(err) = attached {
         // 重建失败：这条路径在新设备上也没用了（`take` 之后不塞回去），
         // 别让下次拖进度条再失败一次。播放器已经停了，再开一次输出也接不回来，
         // 所以这次候选算处理完，别让轮询每 2 秒白开一次流。
         log_engine_failure("切换音频设备后重新打开失败", &err);
-        set_error(state, "切换音频设备后没能继续播放。".to_string());
+        set_error(ctx.state, "切换音频设备后没能继续播放。".to_string());
         return true;
     }
-    *current_path = Some(path);
+    *ctx.current_path = Some(path);
     true
 }
 
@@ -1771,6 +1848,7 @@ pub fn clear_cache() -> crate::cache::ClearReport {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::{rms, SpanSource};
 
     #[test]
     #[ignore = "requires a system audio device"]
@@ -1859,16 +1937,18 @@ mod tests {
         let mut current_path = None;
         let mut watchdog = OutputWatchdog::new(std::time::Instant::now());
         let state = Arc::new(Mutex::new(PlaybackSnapshot::default()));
+        let eq = test_eq_control();
+        let mut ctx = PlaybackContext {
+            output: &mut output,
+            player: &mut player,
+            current_path: &mut current_path,
+            watchdog: &mut watchdog,
+            state: &state,
+            stream_error: &mut stream_error,
+            eq: &eq,
+        };
 
-        assert!(follow_default_output(
-            &mut output,
-            &mut player,
-            &mut current_path,
-            &mut watchdog,
-            &state,
-            &mut stream_error,
-            &mut open,
-        ));
+        assert!(follow_default_output(&mut ctx, &mut open));
         assert!(stream_error.lock().unwrap().is_none());
         assert_eq!(
             output
@@ -1892,16 +1972,18 @@ mod tests {
             seek_pending: true,
             ..Default::default()
         }));
+        let eq = test_eq_control();
+        let mut ctx = PlaybackContext {
+            output: &mut output,
+            player: &mut player,
+            current_path: &mut current_path,
+            watchdog: &mut watchdog,
+            state: &state,
+            stream_error: &mut stream_error,
+            eq: &eq,
+        };
 
-        assert!(follow_default_output(
-            &mut output,
-            &mut player,
-            &mut current_path,
-            &mut watchdog,
-            &state,
-            &mut stream_error,
-            &mut open,
-        ));
+        assert!(follow_default_output(&mut ctx, &mut open));
         assert_eq!(
             output
                 .as_ref()
@@ -1925,16 +2007,18 @@ mod tests {
         let mut current_path = Some(PathBuf::from("song.m4a"));
         let mut watchdog = OutputWatchdog::new(std::time::Instant::now());
         let state = Arc::new(Mutex::new(PlaybackSnapshot::default()));
+        let eq = test_eq_control();
+        let mut ctx = PlaybackContext {
+            output: &mut output,
+            player: &mut player,
+            current_path: &mut current_path,
+            watchdog: &mut watchdog,
+            state: &state,
+            stream_error: &mut stream_error,
+            eq: &eq,
+        };
 
-        assert!(follow_default_output(
-            &mut output,
-            &mut player,
-            &mut current_path,
-            &mut watchdog,
-            &state,
-            &mut stream_error,
-            &mut open,
-        ));
+        assert!(follow_default_output(&mut ctx, &mut open));
         assert_eq!(current_path, None, "无 pending Seek 时按原语义清空路径");
     }
 
@@ -2245,6 +2329,7 @@ mod tests {
                 std::time::Duration::ZERO,
                 1.0,
                 false,
+                &test_eq_control(),
             )
             .unwrap(),
         );
@@ -2258,16 +2343,18 @@ mod tests {
         let mut current_path = Some(path);
         let mut watchdog = OutputWatchdog::new(std::time::Instant::now());
         let mut stream_error: OutputErrors = Arc::new(Mutex::new(None));
+        let eq = test_eq_control();
+        let mut ctx = PlaybackContext {
+            output: &mut output,
+            player: &mut player,
+            current_path: &mut current_path,
+            watchdog: &mut watchdog,
+            state: &state,
+            stream_error: &mut stream_error,
+            eq: &eq,
+        };
 
-        assert!(follow_default_output(
-            &mut output,
-            &mut player,
-            &mut current_path,
-            &mut watchdog,
-            &state,
-            &mut stream_error,
-            &mut open,
-        ));
+        assert!(follow_default_output(&mut ctx, &mut open));
         assert!(
             (state.lock().unwrap().position_seconds - 2.0).abs() < 0.01,
             "resume 应在候选输出打开后取，而不是打开前"
@@ -2408,6 +2495,7 @@ mod tests {
                 ..Default::default()
             })),
             next_load: AtomicU64::new(1),
+            eq: Arc::new(EqControl::new()),
         };
 
         engine.seek(10.0);
@@ -2630,6 +2718,27 @@ mod tests {
         }
     }
 
+    fn test_eq_control() -> Arc<EqControl> {
+        Arc::new(EqControl::new())
+    }
+
+    fn eq_settings(enabled: bool, bands: [f32; 10]) -> EqSettings {
+        EqSettings {
+            enabled,
+            preset: "custom".to_string(),
+            bands: crate::eq::BandGains(bands),
+            ..Default::default()
+        }
+    }
+
+    fn single_band_1k() -> EqSettings {
+        eq_settings(true, [0.0, 0.0, 0.0, 0.0, 0.0, 6.0, 0.0, 0.0, 0.0, 0.0])
+    }
+
+    fn eight_k_band() -> EqSettings {
+        eq_settings(true, [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 6.0, 0.0])
+    }
+
     #[test]
     fn audio_thread_acknowledges_failed_loads_and_accepts_retries() {
         let dir = tempfile::tempdir().unwrap();
@@ -2694,6 +2803,36 @@ mod tests {
         wav
     }
 
+    /// 指定采样率 / 声道的 16-bit PCM WAV：1 kHz 余弦，幅度 0.5，奇数声道反相。
+    fn test_wav_at(rate: u32, channels: u16, seconds: u32) -> Vec<u8> {
+        let channels = channels.max(1);
+        let frames = rate * seconds;
+        let data_len = frames * u32::from(channels) * 2;
+        let mut wav = Vec::with_capacity(44 + data_len as usize);
+        wav.extend_from_slice(b"RIFF");
+        wav.extend_from_slice(&(36 + data_len).to_le_bytes());
+        wav.extend_from_slice(b"WAVEfmt ");
+        wav.extend_from_slice(&16u32.to_le_bytes());
+        wav.extend_from_slice(&1u16.to_le_bytes()); // PCM
+        wav.extend_from_slice(&channels.to_le_bytes());
+        wav.extend_from_slice(&rate.to_le_bytes());
+        wav.extend_from_slice(&(rate * u32::from(channels) * 2).to_le_bytes());
+        wav.extend_from_slice(&(channels * 2).to_le_bytes());
+        wav.extend_from_slice(&16u16.to_le_bytes());
+        wav.extend_from_slice(b"data");
+        wav.extend_from_slice(&data_len.to_le_bytes());
+        for frame in 0..frames {
+            let phase = 2.0 * std::f32::consts::PI * 1000.0 * frame as f32 / rate as f32;
+            let base = 0.5 * phase.cos();
+            for channel in 0..channels {
+                let value = if channel % 2 == 0 { base } else { -base };
+                let sample = (value * 32767.0).round() as i16;
+                wav.extend_from_slice(&sample.to_le_bytes());
+            }
+        }
+        wav
+    }
+
     /// 没有声卡的 CI 也能把「装载成功」跑到：只挂一个 mixer，没有系统流。
     ///
     /// 拉样本的线程按 8kHz 实时节奏走，否则整段音频会在一瞬间被「播完」。
@@ -2702,12 +2841,16 @@ mod tests {
     }
 
     fn fake_output_with_id(device_id: Option<&str>) -> AudioOutput {
-        let channels = rodio::ChannelCount::new(2).expect("2 channels");
-        let rate = rodio::SampleRate::new(8_000).expect("8kHz");
+        fake_output_at_with_id(8_000, 2, device_id)
+    }
+
+    fn fake_output_at_with_id(rate: u32, channels: u16, device_id: Option<&str>) -> AudioOutput {
+        let channels = rodio::ChannelCount::new(channels.max(1)).expect("channels");
+        let rate = rodio::SampleRate::new(rate.max(1)).expect("rate");
         let (mixer, mut source) = rodio::mixer::mixer(channels, rate);
+        let samples_per_tick = (rate.get() as usize / 50).max(1) * channels.get() as usize;
         std::thread::spawn(move || loop {
-            // 320 samples @ 8kHz 立体声 = 20ms。
-            for _ in 0..320 {
+            for _ in 0..samples_per_tick {
                 if source.next().is_none() {
                     break;
                 }
@@ -2715,6 +2858,89 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(20));
         });
         AudioOutput::detached_with_id(mixer, device_id.map(str::to_string))
+    }
+
+    fn engine_with_manual_output(
+        rate: u32,
+        channels: u16,
+    ) -> (PlaybackEngine, Arc<Mutex<Vec<rodio::mixer::MixerSource>>>) {
+        let (engine, sources, _opens) = engine_with_manual_output_counted(rate, channels);
+        (engine, sources)
+    }
+
+    fn engine_with_manual_output_counted(
+        rate: u32,
+        channels: u16,
+    ) -> (
+        PlaybackEngine,
+        Arc<Mutex<Vec<rodio::mixer::MixerSource>>>,
+        Arc<std::sync::atomic::AtomicUsize>,
+    ) {
+        let sources: Arc<Mutex<Vec<rodio::mixer::MixerSource>>> = Arc::new(Mutex::new(Vec::new()));
+        let opens = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let sources_for_open = sources.clone();
+        let opens_for_open = opens.clone();
+        let engine = PlaybackEngine::with_output(
+            1.0,
+            move |_| {
+                opens_for_open.fetch_add(1, Ordering::SeqCst);
+                let channels = rodio::ChannelCount::new(channels).expect("channels");
+                let rate = rodio::SampleRate::new(rate).expect("rate");
+                let (mixer, source) = rodio::mixer::mixer(channels, rate);
+                sources_for_open.lock().unwrap().push(source);
+                Ok(AudioOutput::detached_with_id(mixer, None))
+            },
+            || None,
+        );
+        engine.set_volume(1.0);
+        (engine, sources, opens)
+    }
+
+    fn drain_mixer_samples(source: &mut rodio::mixer::MixerSource, frames: usize) -> Vec<f32> {
+        let channels = source.channels().get() as usize;
+        let mut samples = Vec::with_capacity(frames * channels);
+        for _ in 0..frames * channels {
+            match source.next() {
+                Some(sample) => samples.push(sample),
+                None => break,
+            }
+        }
+        samples
+    }
+
+    fn load_tone(
+        engine: &PlaybackEngine,
+        path: &std::path::Path,
+        id: &str,
+        duration_seconds: i64,
+    ) -> PlaybackSnapshot {
+        let seq = engine.load(
+            TrackItem {
+                id: id.into(),
+                duration_seconds,
+                ..Default::default()
+            },
+            cached_track(path),
+        );
+        let snap = wait_for(engine, |snap| snap.load_seq == seq && snap.playing);
+        assert!(snap.error.is_empty(), "装载失败：{}", snap.error);
+        snap
+    }
+
+    /// 装载一首测试音并冲掉开头 4800 帧，返回可继续拉取的 mixer 源。
+    fn load_tone_and_drain(
+        engine: &PlaybackEngine,
+        sources: &Arc<Mutex<Vec<rodio::mixer::MixerSource>>>,
+        path: &std::path::Path,
+        id: &str,
+        duration_seconds: i64,
+    ) -> rodio::mixer::MixerSource {
+        let _ = load_tone(engine, path, id, duration_seconds);
+        let mut guard = sources.lock().unwrap();
+        let mut source = guard.remove(0);
+        drop(guard);
+        let _ = drain_mixer_samples(&mut source, 4_800);
+        source
     }
 
     fn wait_for(
@@ -2747,8 +2973,11 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
         assert!(probes.load(Ordering::SeqCst) > settled, "{message}");
-        // ack 不能和当前音量相同，否则 wait_for 立刻返回，什么都没证明；
-        // 从当前值往上找一个不同的值，调用方不用手写互不相同的魔法数。
+        ack_volume_after_command(engine, "设备探测后的音量回执没有回来");
+    }
+
+    /// 发一条与当前音量不同的音量命令并等回执，用来确认音频线程已处理完前面的命令。
+    fn ack_volume_after_command(engine: &PlaybackEngine, message: &str) {
         let current = engine.snapshot().volume;
         let mut ack = 0.42;
         while (ack - current).abs() < 0.001 {
@@ -2756,10 +2985,7 @@ mod tests {
         }
         engine.set_volume(ack);
         let snap = wait_for(engine, |snap| (snap.volume - ack).abs() < 0.001);
-        assert!(
-            (snap.volume - ack).abs() < 0.001,
-            "设备探测后的音量回执没有回来"
-        );
+        assert!((snap.volume - ack).abs() < 0.001, "{message}");
     }
 
     /// A 装载成功后切到坏歌：装载失败，再拖进度条不能拿 A 的旧路径重建播放器。
@@ -2826,8 +3052,14 @@ mod tests {
 
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
-            let result =
-                rebuild_player_at(&mixer, &path, std::time::Duration::from_secs(3), 0.0, false);
+            let result = rebuild_player_at(
+                &mixer,
+                &path,
+                std::time::Duration::from_secs(3),
+                0.0,
+                false,
+                &test_eq_control(),
+            );
             let _ = tx.send(result.is_ok());
         });
 
@@ -2835,6 +3067,44 @@ mod tests {
         assert!(
             matches!(&returned, Ok(true)),
             "重建不能在等音频回调时卡住：{returned:?}"
+        );
+    }
+
+    #[test]
+    fn rebuild_player_at_seeks_on_frame_boundary_for_stereo() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("stereo.wav");
+        std::fs::write(&path, test_wav_at(8_000, 2, 1)).unwrap();
+        let channels = rodio::ChannelCount::new(2).expect("2 channels");
+        let rate = rodio::SampleRate::new(8_000).expect("8kHz");
+        let (mixer, mut source) = rodio::mixer::mixer(channels, rate);
+        let _player = rebuild_player_at(
+            &mixer,
+            &path,
+            std::time::Duration::from_millis(500),
+            1.0,
+            false,
+            &test_eq_control(),
+        )
+        .expect("重建应该成功");
+        // player.play() 后要等下一次 periodic_access 才解除暂停，先多拉一点，
+        // 再找第一帧非静音样本；断言的是 seek 后左右声道符号，不是拉取次数。
+        let samples = drain_mixer_samples(&mut source, 256);
+        let first = samples
+            .chunks_exact(2)
+            .position(|frame| frame[0].abs() > 0.1 || frame[1].abs() > 0.1)
+            .expect("seek 后应尽快出声");
+        let frame = &samples[first * 2..first * 2 + 2];
+        // 0.5 s 处 1 kHz 余弦为 +1：左 +0.5、右 -0.5；奇偏移会让左右互换。
+        assert!(
+            frame[0] > 0.1,
+            "左声道应为正，实际 {}（seek 后左右声道可能互换）",
+            frame[0]
+        );
+        assert!(
+            frame[1] < -0.1,
+            "右声道应为负，实际 {}（seek 后左右声道可能互换）",
+            frame[1]
         );
     }
 
@@ -2849,9 +3119,15 @@ mod tests {
         let rate = rodio::SampleRate::new(8_000).expect("8kHz");
         let (mixer, source) = rodio::mixer::mixer(channels, rate);
         let _keep_alive = source;
-        let player =
-            rebuild_player_at(&mixer, &path, std::time::Duration::from_secs(3), 1.0, false)
-                .expect("重建应该成功");
+        let player = rebuild_player_at(
+            &mixer,
+            &path,
+            std::time::Duration::from_secs(3),
+            1.0,
+            false,
+            &test_eq_control(),
+        )
+        .expect("重建应该成功");
         assert!(player.get_pos().is_zero(), "没有回调时 get_pos 应该还是 0");
 
         let state = Arc::new(Mutex::new(PlaybackSnapshot {
@@ -2877,9 +3153,15 @@ mod tests {
         let rate = rodio::SampleRate::new(8_000).expect("8kHz");
         let (mixer, source) = rodio::mixer::mixer(channels, rate);
         let _keep_alive = source;
-        let player =
-            rebuild_player_at(&mixer, &path, std::time::Duration::from_secs(3), 1.0, false)
-                .expect("重建应该成功");
+        let player = rebuild_player_at(
+            &mixer,
+            &path,
+            std::time::Duration::from_secs(3),
+            1.0,
+            false,
+            &test_eq_control(),
+        )
+        .expect("重建应该成功");
         assert!(player.get_pos().is_zero(), "没有回调时 get_pos 应该还是 0");
 
         let state = Arc::new(Mutex::new(PlaybackSnapshot {
@@ -2895,12 +3177,6 @@ mod tests {
         );
     }
 
-    fn drain_mixer(source: &mut rodio::mixer::MixerSource, frames: usize) {
-        for _ in 0..frames * 2 {
-            let _ = source.next();
-        }
-    }
-
     #[test]
     fn sync_progress_subtracts_nonzero_latency() {
         let dir = tempfile::tempdir().unwrap();
@@ -2910,10 +3186,17 @@ mod tests {
         let channels = rodio::ChannelCount::new(2).expect("2 channels");
         let rate = rodio::SampleRate::new(8_000).expect("8kHz");
         let (mixer, mut source) = rodio::mixer::mixer(channels, rate);
-        let player = rebuild_player_at(&mixer, &path, std::time::Duration::ZERO, 1.0, false)
-            .expect("重建应该成功");
+        let player = rebuild_player_at(
+            &mixer,
+            &path,
+            std::time::Duration::ZERO,
+            1.0,
+            false,
+            &test_eq_control(),
+        )
+        .expect("重建应该成功");
         // 拉 0.5 秒（8kHz 立体声 = 4000 帧）进输出缓冲。
-        drain_mixer(&mut source, 4_000);
+        let _ = drain_mixer_samples(&mut source, 4_000);
         let position = player.get_pos().as_secs_f64();
         assert!(
             (position - 0.5).abs() < 0.05,
@@ -2939,9 +3222,16 @@ mod tests {
         let channels = rodio::ChannelCount::new(2).expect("2 channels");
         let rate = rodio::SampleRate::new(8_000).expect("8kHz");
         let (mixer, mut source) = rodio::mixer::mixer(channels, rate);
-        let player = rebuild_player_at(&mixer, &path, std::time::Duration::ZERO, 1.0, false)
-            .expect("重建应该成功");
-        drain_mixer(&mut source, 4_000);
+        let player = rebuild_player_at(
+            &mixer,
+            &path,
+            std::time::Duration::ZERO,
+            1.0,
+            false,
+            &test_eq_control(),
+        )
+        .expect("重建应该成功");
+        let _ = drain_mixer_samples(&mut source, 4_000);
 
         let state = Arc::new(Mutex::new(PlaybackSnapshot::default()));
         sync_progress(&state, &player, std::time::Duration::from_secs(1));
@@ -3065,6 +3355,7 @@ mod tests {
             tx,
             snapshot: Arc::new(Mutex::new(PlaybackSnapshot::default())),
             next_load: AtomicU64::new(1),
+            eq: Arc::new(EqControl::new()),
         };
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("cached.m4a");
@@ -3127,6 +3418,7 @@ mod tests {
                 ..Default::default()
             })),
             next_load: AtomicU64::new(1),
+            eq: Arc::new(EqControl::new()),
         };
         // 不等任何人：返回的这一刻快照就必须已经是空的。种进去的每个字段
         // 都带非默认值，清空的每一行被删这里都会红。
@@ -3161,6 +3453,7 @@ mod tests {
                 ..Default::default()
             })),
             next_load: AtomicU64::new(1),
+            eq: Arc::new(EqControl::new()),
         };
         engine.stop_and_forget();
         let snap = engine.snapshot();
@@ -3188,6 +3481,7 @@ mod tests {
                 ..Default::default()
             })),
             next_load: AtomicU64::new(1),
+            eq: Arc::new(EqControl::new()),
         };
         let first = engine.stop_and_forget();
         let second = engine.stop_and_forget();
@@ -4197,6 +4491,503 @@ mod tests {
             (delta - elapsed).abs() < 0.35,
             "播放位置增量应跟随墙钟，实际 wall={elapsed:.3}s delta={delta:.3}s"
         );
+    }
+
+    #[test]
+    fn load_first_span_uses_decoder_channels_and_rate() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("stereo.wav");
+        std::fs::write(&path, test_wav_at(44_100, 2, 1)).unwrap();
+        let (engine, sources) = engine_with_manual_output(44_100, 2);
+        let seq = engine.load(
+            TrackItem {
+                id: "stereo".into(),
+                duration_seconds: 1,
+                ..Default::default()
+            },
+            cached_track(&path),
+        );
+        let snap = wait_for(&engine, |snap| snap.load_seq == seq && snap.playing);
+        assert!(snap.error.is_empty(), "装载失败：{}", snap.error);
+        let mut guard = sources.lock().unwrap();
+        let mut source = guard.remove(0);
+        drop(guard);
+        let samples = drain_mixer_samples(&mut source, 256);
+        assert_eq!(samples.len(), 512, "44.1k 立体声应产出 256 帧");
+        assert!(
+            (samples[0] - 0.5).abs() < 1e-3,
+            "首帧左声道应是 +0.5：{}",
+            samples[0]
+        );
+        assert!(
+            (samples[1] + 0.5).abs() < 1e-3,
+            "首帧右声道应是 -0.5：{}",
+            samples[1]
+        );
+        for frame in 0..256 {
+            let left = samples[frame * 2];
+            let right = samples[frame * 2 + 1];
+            assert!(
+                (left + right).abs() < 1e-3,
+                "第 {frame} 帧左右声道应反相：{left} / {right}"
+            );
+        }
+    }
+
+    #[test]
+    fn eq_source_span_change_recomputes_in_audio_path() {
+        let control = test_eq_control();
+        control.set_eq(&eight_k_band());
+        let span0 = vec![0.1f32; 800];
+        let span1 = vec![0.1f32; 4_800 * 2];
+        let source = SpanSource::new(vec![(1, 8_000, span0), (2, 48_000, span1)]);
+        let mut wrapped = wrap_decoder(source, &control);
+        assert_eq!(control.snapshot().decoder_sample_rate, 8_000);
+        assert_eq!(
+            control.snapshot().applied_preamp_db,
+            0.0,
+            "8k 下 8 kHz 段旁路，前级应为 0"
+        );
+
+        let output: Vec<f32> = wrapped.by_ref().collect();
+        assert_eq!(output.len(), 800 + 4_800 * 2);
+        assert_eq!(control.snapshot().decoder_sample_rate, 48_000);
+        assert!(
+            (control.snapshot().applied_preamp_db + 7.0).abs() < 1e-6,
+            "48k 下 8 kHz 段生效，前级应重算为 -7 dB"
+        );
+    }
+
+    #[test]
+    fn load_applies_eq_and_bypass_passthrough() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("tone.wav");
+        std::fs::write(&path, test_wav_at(48_000, 2, 1)).unwrap();
+        let (engine, sources) = engine_with_manual_output(48_000, 2);
+        let mut source = load_tone_and_drain(&engine, &sources, &path, "tone", 1);
+        let seq = engine.snapshot().load_seq;
+        let bypass = drain_mixer_samples(&mut source, 4_800);
+        let bypass_rms = rms(bypass.iter().copied());
+        assert!(
+            (bypass_rms - 0.353_553).abs() < 0.005,
+            "旁路应直通 0.5 幅度 1kHz 余弦：rms={bypass_rms}"
+        );
+        assert_eq!(engine.eq_snapshot().applied_preamp_db, 0.0);
+        assert_eq!(engine.eq_snapshot().decoder_sample_rate, 48_000);
+
+        engine.set_eq(&single_band_1k());
+        let _ = drain_mixer_samples(&mut source, 4_800);
+        assert_eq!(engine.eq_snapshot().applied_preamp_db, -7.0);
+        let eq = drain_mixer_samples(&mut source, 4_800);
+        let eq_rms = rms(eq.iter().copied());
+        assert!(
+            (eq_rms - 0.315_11).abs() < 0.01,
+            "1k +6 dB 经自动前级 -7 dB 后净 -1 dB：rms={eq_rms}"
+        );
+        assert_eq!(engine.snapshot().load_seq, seq, "改 EQ 不该重新装载");
+    }
+
+    #[test]
+    fn set_eq_realtime_changes_output_without_reload() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("tone.wav");
+        std::fs::write(&path, test_wav_at(48_000, 2, 1)).unwrap();
+        let (engine, sources) = engine_with_manual_output(48_000, 2);
+        let mut source = load_tone_and_drain(&engine, &sources, &path, "tone", 1);
+        let seq = engine.snapshot().load_seq;
+        let before = rms(drain_mixer_samples(&mut source, 4_800));
+        assert!((before - 0.353_553).abs() < 0.005, "初始旁路：rms={before}");
+
+        engine.set_eq(&single_band_1k());
+        let _ = drain_mixer_samples(&mut source, 4_800);
+        assert_eq!(engine.eq_snapshot().applied_preamp_db, -7.0);
+        let boosted = rms(drain_mixer_samples(&mut source, 4_800));
+        assert!(
+            (boosted - 0.315_11).abs() < 0.01,
+            "实时开 EQ 应生效：rms={boosted}"
+        );
+        let snap = engine.snapshot();
+        assert_eq!(snap.load_seq, seq, "实时改 EQ 不该重新装载");
+        assert!(snap.playing && snap.error.is_empty());
+
+        engine.set_eq(&eq_settings(false, [0.0; 10]));
+        let _ = drain_mixer_samples(&mut source, 4_800);
+        assert_eq!(engine.eq_snapshot().applied_preamp_db, 0.0);
+        let bypassed = rms(drain_mixer_samples(&mut source, 4_800));
+        assert!(
+            (bypassed - 0.353_553).abs() < 0.005,
+            "实时关 EQ 应回到直通：rms={bypassed}"
+        );
+    }
+
+    #[test]
+    fn try_seek_clears_state_and_keeps_eq_active() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("tone.wav");
+        std::fs::write(&path, test_wav_at(48_000, 2, 2)).unwrap();
+        let (engine, sources) = engine_with_manual_output(48_000, 2);
+        engine.set_eq(&single_band_1k());
+        let mut source = load_tone_and_drain(&engine, &sources, &path, "tone", 2);
+        let before = rms(drain_mixer_samples(&mut source, 4_800));
+        assert!(
+            (before - 0.315_11).abs() < 0.01,
+            "装载即应带 EQ：rms={before}"
+        );
+        assert_eq!(engine.eq_snapshot().applied_preamp_db, -7.0);
+
+        engine.seek(1.0);
+        let snap = wait_for(&engine, |snap| {
+            !snap.seek_pending && snap.position_seconds >= 0.99
+        });
+        assert!(snap.error.is_empty(), "seek 失败：{}", snap.error);
+        assert!(snap.playing);
+        // 旧播放器停掉前可能还会漏出几帧，先冲掉再量新源。
+        let _ = drain_mixer_samples(&mut source, 4_800);
+        let after = rms(drain_mixer_samples(&mut source, 4_800));
+        assert!(
+            (after - 0.315_11).abs() < 0.01,
+            "seek 后 EQ 仍应生效：rms={after}"
+        );
+        assert_eq!(engine.eq_snapshot().applied_preamp_db, -7.0);
+        assert_eq!(engine.eq_snapshot().decoder_sample_rate, 48_000);
+    }
+
+    #[test]
+    fn reconfigure_audio_keeps_eq_params() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("tone.wav");
+        std::fs::write(&path, test_wav_at(48_000, 2, 1)).unwrap();
+        let (engine, sources) = engine_with_manual_output(48_000, 2);
+        engine.set_eq(&single_band_1k());
+        let _first = load_tone_and_drain(&engine, &sources, &path, "tone", 1);
+        assert_eq!(engine.eq_snapshot().applied_preamp_db, -7.0);
+
+        engine.reconfigure_audio();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while std::time::Instant::now() < deadline && sources.lock().unwrap().is_empty() {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let mut guard = sources.lock().unwrap();
+        assert!(!guard.is_empty(), "重配后应打开新输出");
+        let mut second = guard.remove(0);
+        drop(guard);
+        // 新 mixer 先发布、播放器后接上；用一条音量回执确认重配命令已处理完，
+        // 再恢复测量音量，避免在空 mixer 上量到静音。
+        let current_volume = engine.snapshot().volume;
+        ack_volume_after_command(&engine, "重配后的音量回执没有回来");
+        engine.set_volume(current_volume);
+        let snap = wait_for(&engine, |snap| (snap.volume - current_volume).abs() < 0.001);
+        assert!(
+            (snap.volume - current_volume).abs() < 0.001,
+            "恢复音量回执没有回来"
+        );
+        let _ = drain_mixer_samples(&mut second, 4_800);
+        let after = rms(drain_mixer_samples(&mut second, 4_800));
+        assert!(
+            (after - 0.315_11).abs() < 0.01,
+            "重配后 EQ 仍应生效：rms={after}"
+        );
+        assert_eq!(engine.eq_snapshot().applied_preamp_db, -7.0);
+        assert_eq!(engine.eq_snapshot().decoder_sample_rate, 48_000);
+        let snap = engine.snapshot();
+        assert!(snap.error.is_empty(), "重配失败：{}", snap.error);
+        assert!(snap.playing);
+    }
+
+    #[test]
+    fn device_loss_reconnect_preserves_eq() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("tone.wav");
+        std::fs::write(&path, test_wav_at(48_000, 2, 5)).unwrap();
+        let sources: Arc<Mutex<Vec<rodio::mixer::MixerSource>>> = Arc::new(Mutex::new(Vec::new()));
+        let slots: Arc<Mutex<Vec<OutputErrors>>> = Arc::new(Mutex::new(Vec::new()));
+        let opens = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let sources_for_open = sources.clone();
+        let slots_for_open = slots.clone();
+        let opens_for_open = opens.clone();
+        let engine = PlaybackEngine::with_output(
+            1.0,
+            move |failures| {
+                opens_for_open.fetch_add(1, Ordering::SeqCst);
+                slots_for_open.lock().unwrap().push(failures);
+                let channels = rodio::ChannelCount::new(2).expect("channels");
+                let rate = rodio::SampleRate::new(48_000).expect("rate");
+                let (mixer, source) = rodio::mixer::mixer(channels, rate);
+                sources_for_open.lock().unwrap().push(source);
+                Ok(AudioOutput::detached_with_id(mixer, None))
+            },
+            || Some("wasapi:speakers".to_string()),
+        );
+        engine.set_volume(1.0);
+        engine.set_eq(&single_band_1k());
+        let _first = load_tone_and_drain(&engine, &sources, &path, "tone", 5);
+        let snap = wait_for(&engine, |snap| snap.position_seconds > 0.05);
+        assert!(
+            snap.position_seconds > 0.05,
+            "进度没走：{}",
+            snap.position_seconds
+        );
+        let first = slots
+            .lock()
+            .unwrap()
+            .first()
+            .cloned()
+            .expect("首个输出应有错误槽");
+        *first.lock().unwrap() = Some(StreamFailure::DeviceLost);
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let mut resumed = false;
+        while std::time::Instant::now() < deadline {
+            let snap = engine.snapshot();
+            if opens.load(Ordering::SeqCst) >= 2
+                && snap.playing
+                && !snap.recovering
+                && snap.error.is_empty()
+            {
+                resumed = true;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(resumed, "设备失效后应自动重连");
+        assert_eq!(engine.eq_snapshot().applied_preamp_db, -7.0);
+        assert_eq!(engine.eq_snapshot().decoder_sample_rate, 48_000);
+        let mut guard = sources.lock().unwrap();
+        assert!(!guard.is_empty(), "重连应打开新输出");
+        let mut second = guard.remove(0);
+        drop(guard);
+        let _ = drain_mixer_samples(&mut second, 4_800);
+        let after = rms(drain_mixer_samples(&mut second, 4_800));
+        assert!(
+            (after - 0.315_11).abs() < 0.01,
+            "重连后 EQ 仍应生效：rms={after}"
+        );
+    }
+
+    #[test]
+    fn eq_snapshot_uses_decoder_rate_and_low_rate_bypass() {
+        let dir = tempfile::tempdir().unwrap();
+        let eight_band = eight_k_band();
+
+        // 8k：8 kHz 频段 f0 >= 0.45·fs，整段旁路，前级 0。
+        let path8 = dir.path().join("8k.wav");
+        std::fs::write(&path8, test_wav_at(8_000, 2, 1)).unwrap();
+        let (engine8, sources8) = engine_with_manual_output(8_000, 2);
+        engine8.set_eq(&eight_band);
+        let seq = engine8.load(
+            TrackItem {
+                id: "8k".into(),
+                duration_seconds: 1,
+                ..Default::default()
+            },
+            cached_track(&path8),
+        );
+        let snap = wait_for(&engine8, |snap| snap.load_seq == seq && snap.playing);
+        assert!(snap.error.is_empty(), "8k 装载失败：{}", snap.error);
+        assert_eq!(engine8.eq_snapshot().decoder_sample_rate, 8_000);
+        assert_eq!(engine8.eq_snapshot().applied_preamp_db, 0.0);
+        let mut guard = sources8.lock().unwrap();
+        let mut source8 = guard.remove(0);
+        drop(guard);
+        let rms8 = rms(drain_mixer_samples(&mut source8, 4_800));
+        assert!(
+            (rms8 - 0.353_553).abs() < 0.005,
+            "8k 旁路应直通：rms={rms8}"
+        );
+
+        // 16k：8 kHz 仍 >= 0.45·fs，旁路。
+        let path16 = dir.path().join("16k.wav");
+        std::fs::write(&path16, test_wav_at(16_000, 2, 1)).unwrap();
+        let (engine16, sources16) = engine_with_manual_output(16_000, 2);
+        engine16.set_eq(&eight_band);
+        let seq = engine16.load(
+            TrackItem {
+                id: "16k".into(),
+                duration_seconds: 1,
+                ..Default::default()
+            },
+            cached_track(&path16),
+        );
+        let snap = wait_for(&engine16, |snap| snap.load_seq == seq && snap.playing);
+        assert!(snap.error.is_empty(), "16k 装载失败：{}", snap.error);
+        assert_eq!(engine16.eq_snapshot().decoder_sample_rate, 16_000);
+        assert_eq!(engine16.eq_snapshot().applied_preamp_db, 0.0);
+        let mut guard = sources16.lock().unwrap();
+        let mut source16 = guard.remove(0);
+        drop(guard);
+        let rms16 = rms(drain_mixer_samples(&mut source16, 4_800));
+        assert!(
+            (rms16 - 0.353_553).abs() < 0.005,
+            "16k 旁路应直通：rms={rms16}"
+        );
+
+        // 44.1k 解码器 + 48k 输出：回读按 decoder 采样率，8 kHz 频段生效。
+        let path44 = dir.path().join("44k.wav");
+        std::fs::write(&path44, test_wav_at(44_100, 2, 1)).unwrap();
+        let (engine44, _sources44) = engine_with_manual_output(48_000, 2);
+        engine44.set_eq(&eight_band);
+        let seq = engine44.load(
+            TrackItem {
+                id: "44k".into(),
+                duration_seconds: 1,
+                ..Default::default()
+            },
+            cached_track(&path44),
+        );
+        let snap = wait_for(&engine44, |snap| snap.load_seq == seq && snap.playing);
+        assert!(snap.error.is_empty(), "44.1k 装载失败：{}", snap.error);
+        assert_eq!(engine44.eq_snapshot().decoder_sample_rate, 44_100);
+        assert_eq!(engine44.eq_snapshot().applied_preamp_db, -7.0);
+
+        // 低采样率下 Treble 预设只让 1k/2k 生效：8k -3.1 dB，16k -4.7 dB。
+        let treble = EqSettings {
+            enabled: true,
+            preset: "treble_boost".to_string(),
+            bands: crate::eq::builtin_preset("treble_boost").unwrap().bands,
+            ..Default::default()
+        };
+        let path8b = dir.path().join("8k-treble.wav");
+        std::fs::write(&path8b, test_wav_at(8_000, 2, 1)).unwrap();
+        let (engine8b, _sources8b) = engine_with_manual_output(8_000, 2);
+        engine8b.set_eq(&treble);
+        let seq = engine8b.load(
+            TrackItem {
+                id: "8k-treble".into(),
+                duration_seconds: 1,
+                ..Default::default()
+            },
+            cached_track(&path8b),
+        );
+        let snap = wait_for(&engine8b, |snap| snap.load_seq == seq && snap.playing);
+        assert!(snap.error.is_empty());
+        assert_eq!(engine8b.eq_snapshot().applied_preamp_db, -3.1);
+
+        let path16b = dir.path().join("16k-treble.wav");
+        std::fs::write(&path16b, test_wav_at(16_000, 2, 1)).unwrap();
+        let (engine16b, _sources16b) = engine_with_manual_output(16_000, 2);
+        engine16b.set_eq(&treble);
+        let seq = engine16b.load(
+            TrackItem {
+                id: "16k-treble".into(),
+                duration_seconds: 1,
+                ..Default::default()
+            },
+            cached_track(&path16b),
+        );
+        let snap = wait_for(&engine16b, |snap| snap.load_seq == seq && snap.playing);
+        assert!(snap.error.is_empty());
+        assert_eq!(engine16b.eq_snapshot().applied_preamp_db, -4.7);
+    }
+
+    #[test]
+    fn eq_control_is_not_part_of_playback_snapshot() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("tone.wav");
+        std::fs::write(&path, test_wav_at(48_000, 2, 1)).unwrap();
+        let (engine, sources) = engine_with_manual_output(48_000, 2);
+        let mut source = load_tone_and_drain(&engine, &sources, &path, "tone", 1);
+        let before = engine.snapshot();
+        let settings = EqSettings {
+            enabled: true,
+            preset: "rock".to_string(),
+            bands: crate::eq::BandGains([0.0, 0.0, 0.0, 0.0, 0.0, 6.0, 0.0, 0.0, 0.0, 0.0]),
+            custom_presets: Vec::new(),
+            next_custom_id: 7,
+        };
+        engine.set_eq(&settings);
+        let after = engine.snapshot();
+        assert_eq!(before, after, "set_eq 不该改 PlaybackSnapshot");
+        let _ = drain_mixer_samples(&mut source, 4_800);
+        assert_eq!(
+            engine.eq_snapshot().applied_preamp_db,
+            -7.0,
+            "只认 enabled+bands，不认 preset"
+        );
+    }
+
+    #[test]
+    fn stop_and_forget_keeps_eq_control() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("tone.wav");
+        std::fs::write(&path, test_wav_at(48_000, 2, 1)).unwrap();
+        let (engine, sources, opens) = engine_with_manual_output_counted(48_000, 2);
+        engine.set_eq(&single_band_1k());
+        let mut source = load_tone_and_drain(&engine, &sources, &path, "tone", 1);
+        assert_eq!(engine.eq_snapshot().applied_preamp_db, -7.0);
+
+        engine.stop_and_forget();
+        let snap = wait_for(&engine, |snap| snap.track_id.is_empty() && !snap.playing);
+        assert!(snap.track_id.is_empty());
+        assert_eq!(
+            engine.eq_snapshot().applied_preamp_db,
+            -7.0,
+            "停止不该清 EQ 参数"
+        );
+        assert_eq!(
+            engine.eq_snapshot().decoder_sample_rate,
+            0,
+            "停止后 decoder 采样率应清零"
+        );
+
+        let _ = load_tone(&engine, &path, "tone-2", 1);
+        assert_eq!(opens.load(Ordering::SeqCst), 1, "停止再装载复用同一个输出");
+        let _ = drain_mixer_samples(&mut source, 4_800);
+        let after = rms(drain_mixer_samples(&mut source, 4_800));
+        assert!(
+            (after - 0.315_11).abs() < 0.01,
+            "重新装载后 EQ 仍应生效：rms={after}"
+        );
+        assert_eq!(engine.eq_snapshot().decoder_sample_rate, 48_000);
+    }
+
+    #[test]
+    fn fail_playback_clears_decoder_rate() {
+        let control = test_eq_control();
+        let source = EqSource::new(
+            SpanSource::new(vec![(1, 48_000, vec![0.0f32; 64])]),
+            control.clone(),
+        );
+        assert_eq!(control.snapshot().decoder_sample_rate, 48_000);
+        let mut player = None;
+        let mut output = None;
+        let mut lease = None;
+        let mut current_path = None;
+        let state = Arc::new(Mutex::new(PlaybackSnapshot::default()));
+        fail_playback(
+            &mut player,
+            &mut output,
+            &mut lease,
+            &mut current_path,
+            &state,
+            control.as_ref(),
+            "测试停机".to_string(),
+        );
+        assert_eq!(control.snapshot().decoder_sample_rate, 0);
+        assert_eq!(state.lock().unwrap().error, "测试停机");
+        drop(source);
+    }
+
+    #[test]
+    fn load_next_track_keeps_eq_params() {
+        let dir = tempfile::tempdir().unwrap();
+        let path_a = dir.path().join("a.wav");
+        let path_b = dir.path().join("b.wav");
+        std::fs::write(&path_a, test_wav_at(48_000, 2, 1)).unwrap();
+        std::fs::write(&path_b, test_wav_at(48_000, 2, 1)).unwrap();
+        let (engine, sources, opens) = engine_with_manual_output_counted(48_000, 2);
+        engine.set_eq(&single_band_1k());
+        let mut source = load_tone_and_drain(&engine, &sources, &path_a, "a", 1);
+        let snap = load_tone(&engine, &path_b, "b", 1);
+        assert_eq!(snap.track_id, "b");
+        assert_eq!(opens.load(Ordering::SeqCst), 1, "切歌复用同一个输出");
+        let _ = drain_mixer_samples(&mut source, 4_800);
+        let after = rms(drain_mixer_samples(&mut source, 4_800));
+        assert!(
+            (after - 0.315_11).abs() < 0.01,
+            "切歌后 EQ 仍应生效：rms={after}"
+        );
+        assert_eq!(engine.eq_snapshot().applied_preamp_db, -7.0);
+        assert_eq!(engine.eq_snapshot().decoder_sample_rate, 48_000);
     }
 
     #[test]

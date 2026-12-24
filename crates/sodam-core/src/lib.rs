@@ -44,6 +44,9 @@ pub use play_report::PlayReporter;
 pub use queue::{PlayMode, Queue};
 pub use session::Session;
 
+#[cfg(test)]
+pub(crate) mod test_support;
+
 /// 测试用：进程环境变量是全局的，同 crate 里改环境变量的用例共用这把锁，
 /// 避免一个用例设/清变量时被并行跑的用例看到（#192）。
 #[cfg(test)]
