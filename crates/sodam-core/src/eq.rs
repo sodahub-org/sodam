@@ -620,6 +620,12 @@ pub struct EqControl {
     generation: AtomicU64,
 }
 
+impl Default for EqControl {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl EqControl {
     pub fn new() -> Self {
         Self {
