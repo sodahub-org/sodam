@@ -96,7 +96,8 @@ libresoda 的 HTTP 和下载是阻塞的；GPUI 渲染不能阻塞。规则如�
 3. 带分页 / 可取消语义的请求使用 `request_seq` 丢弃过期结果。
 4. 封面状态收在 `sodam-core` 的 `CoverStore`：缩略图和原图各一格，有界并发、
    一条 URL 一条记录；渲染路径只查内存快照。
-5. 音频线程独立于 GPUI，通过 channel 接收命令，通过 snapshot 共享状态。
+5. 音频线程独立于 GPUI，通过 channel 接收命令，通过 snapshot 共享状态；EQ 参数走
+   `Arc<EqControl>` 原子块直写（不进命令队列、不进 snapshot），回读走单独的 `EqSnapshot` 原子。
 
 ## 播放链路
 

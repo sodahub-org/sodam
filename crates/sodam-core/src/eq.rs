@@ -1,6 +1,7 @@
-//! 均衡器（EQ）的纯模型、预设曲线、归一化与自动前级。
+//! 均衡器（EQ）的模型、预设曲线、归一化、自动前级与实时 DSP。
 //!
-//! 这里不碰 UI、不碰音频线程：只放可单测的纯函数与配置模型。
+//! 纯函数与配置模型可直接单测；`EqSource` / `EqControl` 是音频线程用的 DSP 级，
+//! 不碰 UI，也不依赖 GPUI。
 
 use rodio::source::SeekError;
 use rodio::{ChannelCount, SampleRate, Source};
@@ -475,6 +476,13 @@ pub fn is_band_active(f0_hz: f64, sample_rate: u32) -> bool {
     fs > 0.0 && f0_hz < 0.45 * fs
 }
 
+fn band_coefficients(f0_hz: f64, gain_db: f64, sample_rate: u32) -> (f64, f64, f64) {
+    let a = 10f64.powf(gain_db / 40.0);
+    let g = (std::f64::consts::PI * f0_hz / f64::from(sample_rate)).tan();
+    let k = 1.0 / (EQ_Q * a);
+    (a, g, k)
+}
+
 /// 单段 peaking 的闭式幅度响应（dB），TPT SVF 等价式。
 pub fn peaking_magnitude_db(f0_hz: f64, gain_db: f64, sample_rate: u32, freq_hz: f64) -> f64 {
     let fs = f64::from(sample_rate);
@@ -484,9 +492,7 @@ pub fn peaking_magnitude_db(f0_hz: f64, gain_db: f64, sample_rate: u32, freq_hz:
     if freq_hz <= 0.0 || freq_hz >= fs / 2.0 {
         return 0.0;
     }
-    let a = 10f64.powf(gain_db / 40.0);
-    let g = (std::f64::consts::PI * f0_hz / fs).tan();
-    let k = 1.0 / (EQ_Q * a);
+    let (a, g, k) = band_coefficients(f0_hz, gain_db, sample_rate);
     let w = 2.0 * std::f64::consts::PI * freq_hz / fs;
     let cos_w = w.cos();
     let sin_w = w.sin();
@@ -498,19 +504,14 @@ pub fn peaking_magnitude_db(f0_hz: f64, gain_db: f64, sample_rate: u32, freq_hz:
     10.0 * (num / den).log10()
 }
 
-fn active_bands(bands: &BandGains, sample_rate: u32) -> Vec<(f64, f64)> {
+fn has_active_band(bands: &BandGains, sample_rate: u32) -> bool {
     BAND_FREQUENCIES_HZ
         .iter()
         .zip(bands.0.iter())
-        .filter(|(f0, gain)| is_band_active(**f0, sample_rate) && **gain != 0.0)
-        .map(|(f0, gain)| (*f0, f64::from(*gain)))
-        .collect()
+        .any(|(f0, gain)| is_band_active(*f0, sample_rate) && *gain != 0.0)
 }
 
-fn peak_gain_from_active(active: &[(f64, f64)], sample_rate: u32) -> f64 {
-    if active.is_empty() {
-        return 0.0;
-    }
+fn peak_gain_from_bands(bands: &BandGains, sample_rate: u32) -> f64 {
     let fs = f64::from(sample_rate);
     let max_freq = PREAMP_GRID_MAX_HZ.min(fs / 2.0);
     if max_freq <= PREAMP_GRID_MIN_HZ {
@@ -522,8 +523,10 @@ fn peak_gain_from_active(active: &[(f64, f64)], sample_rate: u32) -> f64 {
         let t = index as f64 / steps;
         let freq = PREAMP_GRID_MIN_HZ * (max_freq / PREAMP_GRID_MIN_HZ).powf(t);
         let mut total = 0.0;
-        for &(f0, gain) in active {
-            total += peaking_magnitude_db(f0, gain, sample_rate, freq);
+        for (f0, gain) in BAND_FREQUENCIES_HZ.iter().zip(bands.0.iter()) {
+            if is_band_active(*f0, sample_rate) && *gain != 0.0 {
+                total += peaking_magnitude_db(*f0, f64::from(*gain), sample_rate, freq);
+            }
         }
         peak = peak.max(total);
     }
@@ -532,16 +535,18 @@ fn peak_gain_from_active(active: &[(f64, f64)], sample_rate: u32) -> f64 {
 
 /// 活跃频段在 512 点对数网格上的最大合成增益 M（dB），下限 0。
 pub fn peak_gain_db(bands: &BandGains, sample_rate: u32) -> f64 {
-    peak_gain_from_active(&active_bands(bands, sample_rate), sample_rate)
+    if !has_active_band(bands, sample_rate) {
+        return 0.0;
+    }
+    peak_gain_from_bands(bands, sample_rate)
 }
 
 /// 自动前级（dB）：`−(M + 1 dB)`，M 按 0.1 dB half-up 取整；平直 / 全旁路返回 0。
 pub fn auto_preamp_db(bands: &BandGains, sample_rate: u32) -> f32 {
-    let active = active_bands(bands, sample_rate);
-    if active.is_empty() {
+    if !has_active_band(bands, sample_rate) {
         return 0.0;
     }
-    let peak = peak_gain_from_active(&active, sample_rate);
+    let peak = peak_gain_from_bands(bands, sample_rate);
     let rounded = (peak * 10.0 + 0.5).floor() / 10.0;
     (-(rounded + PREAMP_HEADROOM_DB)) as f32
 }
@@ -566,7 +571,7 @@ fn limiter_ceiling() -> f64 {
     10f64.powf(-1.0 / 20.0)
 }
 
-/// 软削波 D5：`|x| ≤ 0.98` 原样，超过按 `0.98 + 0.02·tanh(...)` 压缩。
+/// 软削波 D5 曲线：`|x| ≤ 0.98` 原样，超过按 `0.98 + 0.02·tanh(...)` 压缩。
 fn soft_clip(x: f64) -> f64 {
     let abs = x.abs();
     if abs <= 0.98 {
@@ -580,8 +585,11 @@ fn encode_gain(gain: f32) -> u8 {
     if !gain.is_finite() {
         return 24;
     }
-    let steps = (f64::from(gain) / f64::from(GAIN_STEP_DB)).round() as i64 + 24;
-    steps.clamp(0, 48) as u8
+    let steps = (f64::from(gain) / f64::from(GAIN_STEP_DB))
+        .clamp(-24.0, 24.0)
+        .round() as i64
+        + 24;
+    steps as u8
 }
 
 fn decode_gain(steps: u64) -> f64 {
@@ -644,16 +652,11 @@ impl EqControl {
         }
     }
 
-    pub fn applied_preamp_db(&self) -> f32 {
-        self.snapshot().applied_preamp_db
+    fn load_packed(&self) -> u64 {
+        self.control.load(Ordering::Acquire)
     }
 
-    pub fn decoder_sample_rate(&self) -> u32 {
-        self.snapshot().decoder_sample_rate
-    }
-
-    fn load_params(&self) -> (bool, [f64; BAND_COUNT]) {
-        let packed = self.control.load(Ordering::Acquire);
+    fn decode_params(packed: u64) -> (bool, [f64; BAND_COUNT]) {
         let enabled = (packed >> 60) & 1 == 1;
         let mut gains = [0.0f64; BAND_COUNT];
         for (index, gain) in gains.iter_mut().enumerate() {
@@ -661,6 +664,10 @@ impl EqControl {
             *gain = decode_gain(steps);
         }
         (enabled, gains)
+    }
+
+    fn load_params(&self) -> (bool, [f64; BAND_COUNT]) {
+        Self::decode_params(self.load_packed())
     }
 
     fn next_generation(&self) -> u64 {
@@ -687,9 +694,7 @@ struct BandCoeffs {
 
 impl BandCoeffs {
     fn for_band(f0_hz: f64, gain_db: f64, sample_rate: u32) -> Self {
-        let a = 10f64.powf(gain_db / 40.0);
-        let g = (std::f64::consts::PI * f0_hz / f64::from(sample_rate)).tan();
-        let k = 1.0 / (EQ_Q * a);
+        let (a, g, k) = band_coefficients(f0_hz, gain_db, sample_rate);
         let a1 = 1.0 / (1.0 + g * (g + k));
         let a2 = g * a1;
         let a3 = g * a2;
@@ -872,6 +877,13 @@ pub struct EqSource<S> {
     target_preamp_db: f32,
     last_published_preamp: f32,
     last_published_rate: u32,
+    last_control: u64,
+}
+
+struct TargetState {
+    gains: [f64; BAND_COUNT],
+    active: bool,
+    preamp_db: f32,
 }
 
 impl<S> EqSource<S>
@@ -915,6 +927,7 @@ where
             target_preamp_db: 0.0,
             last_published_preamp: f32::NAN,
             last_published_rate: 0,
+            last_control: u64::MAX,
         };
         source.configure_span(channels, sample_rate);
         source
@@ -978,30 +991,41 @@ where
         self.inactive_countdown = 0;
     }
 
-    fn snap_to_target(&mut self) {
-        let (enabled, gains) = self.control.load_params();
+    fn target_state(&self, packed: u64) -> TargetState {
+        let (enabled, gains) = EqControl::decode_params(packed);
         let bands = BandGains(gains.map(|gain| gain as f32));
         let target_gains = effective_gains(&gains, self.sample_rate);
-        let target_active = enabled && target_gains.iter().any(|gain| *gain != 0.0);
-        let target_preamp_db = if target_active {
+        let active = enabled && target_gains.iter().any(|gain| *gain != 0.0);
+        let preamp_db = if active {
             auto_preamp_db(&bands, self.sample_rate)
         } else {
             0.0
         };
-        self.target_active = target_active;
-        self.active = target_active;
-        self.target_preamp_db = target_preamp_db;
+        TargetState {
+            gains: target_gains,
+            active,
+            preamp_db,
+        }
+    }
+
+    fn snap_gains_and_preamp(&mut self, gains: &[f64; BAND_COUNT], preamp_db: f32) {
         for (index, ramp) in self.gain_ramps.iter_mut().enumerate() {
-            ramp.snap(target_gains[index]);
-            self.current_gains[index] = target_gains[index];
+            ramp.snap(gains[index]);
+            self.current_gains[index] = gains[index];
             self.coeff_gains[index] = f64::NAN;
         }
-        self.preamp.snap(if target_active {
-            db_to_linear_f64(f64::from(target_preamp_db))
-        } else {
-            1.0
-        });
-        self.wet = if target_active { 1.0 } else { 0.0 };
+        self.preamp.snap(db_to_linear_f64(f64::from(preamp_db)));
+    }
+
+    fn snap_to_target(&mut self) {
+        let packed = self.control.load_packed();
+        self.last_control = packed;
+        let target = self.target_state(packed);
+        self.target_active = target.active;
+        self.active = target.active;
+        self.target_preamp_db = target.preamp_db;
+        self.snap_gains_and_preamp(&target.gains, target.preamp_db);
+        self.wet = if target.active { 1.0 } else { 0.0 };
         self.wet_target = self.wet;
         self.wet_step = 0.0;
         self.recompute_coeffs();
@@ -1053,28 +1077,19 @@ where
     }
 
     fn update_control(&mut self) {
-        let (enabled, gains) = self.control.load_params();
-        let bands = BandGains(gains.map(|gain| gain as f32));
-        let target_gains = effective_gains(&gains, self.sample_rate);
-        let target_active = enabled && target_gains.iter().any(|gain| *gain != 0.0);
-        let target_preamp_db = if target_active {
-            auto_preamp_db(&bands, self.sample_rate)
-        } else {
-            0.0
-        };
-        if target_active {
-            self.target_preamp_db = target_preamp_db;
+        let packed = self.control.load_packed();
+        if packed == self.last_control {
+            return;
+        }
+        self.last_control = packed;
+        let target = self.target_state(packed);
+        if target.active {
+            self.target_preamp_db = target.preamp_db;
             if !self.active {
                 self.clear_dsp_state();
                 self.target_active = true;
                 self.active = true;
-                for (index, ramp) in self.gain_ramps.iter_mut().enumerate() {
-                    ramp.snap(target_gains[index]);
-                    self.current_gains[index] = target_gains[index];
-                    self.coeff_gains[index] = f64::NAN;
-                }
-                self.preamp
-                    .snap(db_to_linear_f64(f64::from(target_preamp_db)));
+                self.snap_gains_and_preamp(&target.gains, target.preamp_db);
                 self.recompute_coeffs();
                 self.wet = 0.0;
                 self.wet_target = 1.0;
@@ -1083,9 +1098,9 @@ where
             } else {
                 self.target_active = true;
                 for (index, ramp) in self.gain_ramps.iter_mut().enumerate() {
-                    ramp.set_target(target_gains[index], self.ramp_samples);
+                    ramp.set_target(target.gains[index], self.ramp_samples);
                 }
-                let target_linear = db_to_linear_f64(f64::from(target_preamp_db));
+                let target_linear = db_to_linear_f64(f64::from(target.preamp_db));
                 let preamp_frames = if target_linear < self.preamp.current {
                     self.preamp_fast_samples
                 } else {
@@ -2612,7 +2627,7 @@ mod tests {
     }
 
     #[test]
-    fn soft_clip_d5_bypasses_limiter() {
+    fn soft_clip_d5_curve_is_bounded_and_monotonic() {
         assert_eq!(soft_clip(0.5), 0.5);
         assert_eq!(soft_clip(-0.5), -0.5);
         assert_eq!(soft_clip(0.98), 0.98);
@@ -3053,6 +3068,13 @@ mod tests {
                 gains[index]
             );
         }
+        control.set_params(
+            true,
+            &BandGains([1e30, -1e30, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]),
+        );
+        let (_, gains) = control.load_params();
+        assert_eq!(gains[0], 12.0, "超大有限增益应钳到 +12 dB 而不是溢出");
+        assert_eq!(gains[1], -12.0, "超小有限增益应钳到 -12 dB 而不是溢出");
     }
 
     #[test]
@@ -3118,6 +3140,23 @@ mod tests {
         fn assert_send_static<T: Send + 'static>() {}
         assert_send_static::<EqSource<rodio::buffer::SamplesBuffer>>();
         assert_send_static::<EqControl>();
+    }
+
+    #[test]
+    fn eq_source_caches_control_between_blocks() {
+        let control = control_with(true, [0.0, 0.0, 0.0, 0.0, 0.0, 6.0, 0.0, 0.0, 0.0, 0.0]);
+        let input = sine_buffer(48_000, 1, 256, 1000.0, 0.1);
+        let mut source = EqSource::new(samples_source(input, 1, 48_000), control.clone());
+        let initial = source.last_control;
+        assert_ne!(initial, u64::MAX, "构造时应记录当前控制块");
+        let _: Vec<f32> = source.by_ref().take(64).collect();
+        assert_eq!(source.last_control, initial, "控制块没变时不应重算");
+        control.set_params(
+            true,
+            &BandGains([0.0, 0.0, 0.0, 0.0, 0.0, -6.0, 0.0, 0.0, 0.0, 0.0]),
+        );
+        let _: Vec<f32> = source.by_ref().take(64).collect();
+        assert_ne!(source.last_control, initial, "控制块变化后应更新缓存");
     }
 
     #[test]

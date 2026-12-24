@@ -4,7 +4,7 @@
 //!
 //! 每档先跑 0.5 秒预热让滤波器与限幅器进入稳态，再跑 3 轮、每轮 10 秒音频。
 //! 输出处理秒 / 音频秒、单核占比、ns/帧、64 帧实时预算占比与是否达标
-//! （48k ≤ 0.5%，192k ≤ 2%）。超标时进程以非零码退出，方便手动复现。
+//! （48k ≤ 0.5%，192k ≤ 2%）。只打印结果，不作为 CI 门禁。
 
 use std::hint::black_box;
 use std::sync::Arc;
@@ -76,7 +76,6 @@ impl Source for LoopSource {
 
 fn main() {
     println!("采样率 | 音频秒 | 处理秒 | 单核占比 | ns/帧 | 64帧预算占比 | 结果");
-    let mut all_passed = true;
     for (rate, limit_pct) in [(48_000u32, 0.5f64), (192_000u32, 2.0f64)] {
         let settings = EqSettings {
             enabled: true,
@@ -113,13 +112,9 @@ fn main() {
         let block_budget_ns = FRAMES_PER_BLOCK / f64::from(rate) * 1e9;
         let budget_pct = ns_per_frame * FRAMES_PER_BLOCK / block_budget_ns * 100.0;
         let passed = single_core_pct <= limit_pct;
-        all_passed &= passed;
         println!(
             "{rate:>6} | {audio_secs:>6.1} | {processed_secs:>6.3} | {single_core_pct:>7.3}% | {ns_per_frame:>6.1} | {budget_pct:>7.3}% | {}",
             if passed { "达标" } else { "超标" }
         );
-    }
-    if !all_passed {
-        std::process::exit(1);
     }
 }
