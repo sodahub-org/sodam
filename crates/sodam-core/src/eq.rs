@@ -506,18 +506,11 @@ pub fn peaking_magnitude_db(f0_hz: f64, gain_db: f64, sample_rate: u32, freq_hz:
     peaking_magnitude_db_from_trig(a, g, k, w.cos(), w.sin())
 }
 
-fn has_active_band(bands: &BandGains, sample_rate: u32) -> bool {
-    BAND_FREQUENCIES_HZ
-        .iter()
-        .zip(bands.0.iter())
-        .any(|(f0, gain)| is_band_active(*f0, sample_rate) && *gain != 0.0)
-}
-
-fn peak_gain_from_bands(bands: &BandGains, sample_rate: u32) -> f64 {
+fn peak_gain_from_bands(bands: &BandGains, sample_rate: u32) -> Option<f64> {
     let fs = f64::from(sample_rate);
     let max_freq = PREAMP_GRID_MAX_HZ.min(fs / 2.0);
     if max_freq <= PREAMP_GRID_MIN_HZ {
-        return 0.0;
+        return None;
     }
     // 每个活跃频段的系数只算一次；512 点网格里只做三角与 log10，
     // 避免控制块变化时在音频线程重复 5120 次 tan / pow。
@@ -530,7 +523,7 @@ fn peak_gain_from_bands(bands: &BandGains, sample_rate: u32) -> f64 {
         }
     }
     if active == 0 {
-        return 0.0;
+        return None;
     }
     let steps = (PREAMP_GRID_POINTS - 1) as f64;
     let mut peak = 0.0f64;
@@ -549,23 +542,19 @@ fn peak_gain_from_bands(bands: &BandGains, sample_rate: u32) -> f64 {
         }
         peak = peak.max(total);
     }
-    peak
+    Some(peak)
 }
 
 /// 活跃频段在 512 点对数网格上的最大合成增益 M（dB），下限 0。
 pub fn peak_gain_db(bands: &BandGains, sample_rate: u32) -> f64 {
-    if !has_active_band(bands, sample_rate) {
-        return 0.0;
-    }
-    peak_gain_from_bands(bands, sample_rate)
+    peak_gain_from_bands(bands, sample_rate).unwrap_or(0.0)
 }
 
 /// 自动前级（dB）：`−(M + 1 dB)`，M 按 0.1 dB half-up 取整；平直 / 全旁路返回 0。
 pub fn auto_preamp_db(bands: &BandGains, sample_rate: u32) -> f32 {
-    if !has_active_band(bands, sample_rate) {
+    let Some(peak) = peak_gain_from_bands(bands, sample_rate) else {
         return 0.0;
-    }
-    let peak = peak_gain_from_bands(bands, sample_rate);
+    };
     let rounded = (peak * 10.0 + 0.5).floor() / 10.0;
     (-(rounded + PREAMP_HEADROOM_DB)) as f32
 }
@@ -579,6 +568,8 @@ pub fn applied_preamp_db(enabled: bool, bands: &BandGains, sample_rate: u32) -> 
 }
 
 /// 自动前级与 decoder 采样率回读快照（不进 `PlaybackSnapshot`）。
+///
+/// `decoder_sample_rate` 是当前/最近一个 `EqSource` 的 decoder 采样率；停止或播完后清零。
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct EqSnapshot {
     pub applied_preamp_db: f32,
@@ -630,9 +621,10 @@ fn pack_control(enabled: bool, gains: &[f32; BAND_COUNT]) -> u64 {
 ///
 /// 控制原子一次 `store(Release)` / `load(Acquire)` 打包 10 段 6 bit 增益（0.5 dB 步进）
 /// 与 1 bit `enabled`；回读原子打包 `applied_preamp_db` f32 高 32 位与
-/// `decoder_sample_rate` u32 低 32 位。generation 原子低 1 位是写锁、高位是代数：
-/// 音频线程每次创建新 `EqSource` 递增代数（等旧写锁释放），旧 source 发布回读前校验代数，
-/// 写回读期间持写锁，避免旧 source 覆盖新 source 的回读。
+/// `decoder_sample_rate` u32 低 32 位。generation 是单调递增的代数：音频线程每次创建
+/// 新 `EqSource` 递增代数，旧 source 发布回读前校验代数，通常能挡住旧 source 覆盖新回读。
+/// 回读只用于显示，不参与音频链路；极端竞态下旧 source 可能短暂覆盖新回读，下一次控制块
+/// 变化或新 source 发布会刷新，因此不在音频回调里自旋等锁。
 pub struct EqControl {
     control: AtomicU64,
     readback: AtomicU64,
@@ -692,44 +684,23 @@ impl EqControl {
     }
 
     fn next_generation(&self) -> u64 {
-        loop {
-            let current = self.generation.load(Ordering::Acquire);
-            if current & 1 == 1 {
-                std::hint::spin_loop();
-                continue;
-            }
-            let next = ((current >> 1) + 1) << 1;
-            if self
-                .generation
-                .compare_exchange(current, next, Ordering::AcqRel, Ordering::Acquire)
-                .is_ok()
-            {
-                return next >> 1;
-            }
-        }
+        self.generation.fetch_add(1, Ordering::AcqRel) + 1
     }
 
     fn publish_readback(&self, generation: u64, preamp_db: f32, sample_rate: u32) {
-        let packed = (u64::from(preamp_db.to_bits()) << 32) | u64::from(sample_rate);
-        loop {
-            let current = self.generation.load(Ordering::Acquire);
-            if current >> 1 != generation {
-                return;
-            }
-            if current & 1 == 0 {
-                if self
-                    .generation
-                    .compare_exchange(current, current | 1, Ordering::AcqRel, Ordering::Acquire)
-                    .is_ok()
-                {
-                    self.readback.store(packed, Ordering::Release);
-                    self.generation.store(current, Ordering::Release);
-                    return;
-                }
-            } else {
-                std::hint::spin_loop();
-            }
+        if self.generation.load(Ordering::Acquire) != generation {
+            return;
         }
+        let packed = (u64::from(preamp_db.to_bits()) << 32) | u64::from(sample_rate);
+        self.readback.store(packed, Ordering::Release);
+    }
+
+    /// 停止或播完后清掉 decoder 采样率，保留由参数推导的自动前级。
+    pub(crate) fn clear_decoder_rate(&self) {
+        self.generation.fetch_add(1, Ordering::AcqRel);
+        let packed = self.readback.load(Ordering::Acquire);
+        self.readback
+            .store(packed & 0xffff_ffff_0000_0000, Ordering::Release);
     }
 }
 
@@ -888,7 +859,7 @@ fn db_to_linear_f64(db: f64) -> f64 {
     10f64.powf(db / 20.0)
 }
 
-/// 包在解码器后的 EQ 级：10 段 peaking 串联 + 自动前级 + 联动限幅 + 软削波。
+/// 包在解码器后的 EQ 级：10 段 peaking 串联 + 自动前级 + 联动限幅 + 干湿混合后软削波。
 ///
 /// `next()` 在音频回调里运行：正常路径零锁、零分配、零日志、零 panic。
 pub struct EqSource<S> {
@@ -995,7 +966,7 @@ where
     }
 
     /// 清帧缓冲、滤波器、限幅器、平滑与交叉淡化状态，并吸附到当前目标。
-    pub fn reset_state(&mut self) {
+    fn reset_state(&mut self) {
         self.clear_state();
         self.snap_to_target();
     }
@@ -1053,11 +1024,7 @@ where
         let bands = BandGains(gains.map(|gain| gain as f32));
         let target_gains = effective_gains(&gains, self.sample_rate);
         let active = enabled && target_gains.iter().any(|gain| *gain != 0.0);
-        let preamp_db = if active {
-            auto_preamp_db(&bands, self.sample_rate)
-        } else {
-            0.0
-        };
+        let preamp_db = applied_preamp_db(enabled, &bands, self.sample_rate);
         TargetState {
             gains: target_gains,
             active,
@@ -1090,11 +1057,7 @@ where
     }
 
     fn publish_readback(&mut self, force: bool) {
-        let applied = if self.target_active {
-            self.target_preamp_db
-        } else {
-            0.0
-        };
+        let applied = self.target_preamp_db;
         let rate = self.sample_rate;
         if force
             || (applied - self.last_published_preamp).abs() > 1e-6
@@ -1242,14 +1205,15 @@ where
         let mut output_non_finite = false;
         for channel in 0..count {
             let dry = f64::from(self.frame[channel]);
-            let processed = soft_clip(self.work[channel]);
-            let out = if wet >= 1.0 {
+            let processed = self.work[channel];
+            let mixed = if wet >= 1.0 {
                 processed
             } else if wet <= 0.0 {
                 dry
             } else {
                 dry * (1.0 - wet) + processed * wet
             };
+            let out = if wet > 0.0 { soft_clip(mixed) } else { mixed };
             let out = if out.is_finite() {
                 if out.abs() < 1e-25 {
                     0.0
@@ -1406,20 +1370,18 @@ where
     fn try_seek(&mut self, pos: Duration) -> Result<(), SeekError> {
         match self.inner.try_seek(pos) {
             Ok(()) => {
-                self.clear_state();
                 let inner_channels = self.inner.channels().get() as usize;
                 let inner_rate = self.inner.sample_rate().get();
                 if inner_channels != self.channels || inner_rate != self.sample_rate {
                     self.configure_span(inner_channels, inner_rate);
                 } else {
-                    self.snap_to_target();
+                    self.reset_state();
                 }
                 Ok(())
             }
             Err(err) if err.source_intact() => Err(err),
             Err(err) => {
-                self.clear_state();
-                self.snap_to_target();
+                self.reset_state();
                 Err(err)
             }
         }
@@ -1429,6 +1391,7 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::{rms, SpanSource};
 
     fn approx(actual: f32, expected: f32) {
         assert!(
@@ -2381,17 +2344,6 @@ mod tests {
         vec![value; frames * channels as usize]
     }
 
-    fn rms(samples: &[f32]) -> f64 {
-        if samples.is_empty() {
-            return 0.0;
-        }
-        let sum: f64 = samples
-            .iter()
-            .map(|sample| f64::from(*sample) * f64::from(*sample))
-            .sum();
-        (sum / samples.len() as f64).sqrt()
-    }
-
     fn rms_f64(samples: &[f64]) -> f64 {
         if samples.is_empty() {
             return 0.0;
@@ -2423,76 +2375,6 @@ mod tests {
             .chunks_exact(channels)
             .map(|chunk| chunk[channel].abs())
             .fold(0.0f32, f32::max)
-    }
-
-    struct SpanSource {
-        spans: Vec<(u16, u32, Vec<f32>)>,
-        index: usize,
-        pos: usize,
-    }
-
-    impl SpanSource {
-        fn new(spans: Vec<(u16, u32, Vec<f32>)>) -> Self {
-            Self {
-                spans,
-                index: 0,
-                pos: 0,
-            }
-        }
-
-        fn current(&self) -> Option<&(u16, u32, Vec<f32>)> {
-            self.spans.get(self.index)
-        }
-    }
-
-    impl Iterator for SpanSource {
-        type Item = f32;
-
-        fn next(&mut self) -> Option<f32> {
-            let (_, _, samples) = self.spans.get(self.index)?;
-            if self.pos >= samples.len() {
-                return None;
-            }
-            let sample = samples[self.pos];
-            self.pos += 1;
-            if self.pos == samples.len() {
-                self.index += 1;
-                self.pos = 0;
-            }
-            Some(sample)
-        }
-    }
-
-    impl Source for SpanSource {
-        fn current_span_len(&self) -> Option<usize> {
-            self.current().map(|(_, _, samples)| samples.len())
-        }
-
-        fn channels(&self) -> ChannelCount {
-            self.current().map_or(
-                ChannelCount::new(1).expect("1 channel"),
-                |(channels, _, _)| ChannelCount::new(*channels).expect("channels"),
-            )
-        }
-
-        fn sample_rate(&self) -> SampleRate {
-            self.current()
-                .map_or(SampleRate::new(48_000).expect("48k"), |(_, rate, _)| {
-                    SampleRate::new(*rate).expect("rate")
-                })
-        }
-
-        fn total_duration(&self) -> Option<Duration> {
-            None
-        }
-
-        fn try_seek(&mut self, _pos: Duration) -> Result<(), SeekError> {
-            if self.index + 1 < self.spans.len() {
-                self.index += 1;
-                self.pos = 0;
-            }
-            Ok(())
-        }
     }
 
     struct NoSeekSource(rodio::buffer::SamplesBuffer);

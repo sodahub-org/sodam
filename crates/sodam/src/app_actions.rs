@@ -6267,7 +6267,7 @@ impl Root {
     /// 外部改动的配置热生效：只应用、不保存（#185）。
     ///
     /// 字段分三类：
-    /// * 已有即时生效路径的（主题/语言/音量/播放模式/缓存上限/详细日志/快捷键）——
+    /// * 已有即时生效路径的（主题/语言/音量/播放模式/缓存上限/详细日志/快捷键/EQ）——
     ///   沿用同样的应用逻辑，只是不回写文件；
     /// * 会话类（签名地址/Token/Cookie/设备身份/音质意图）——重建会话，当前曲目
     ///   不断，下一次取流/搜索/上报用新值；Cookie 变更视为换身份；
@@ -7480,6 +7480,23 @@ mod source_guard {
             .min()
             .unwrap_or(body.len());
         &body[..end]
+    }
+}
+
+#[cfg(test)]
+mod settings_reload_source_guards {
+    use super::source_guard::body_of;
+
+    /// 外部改 eq 必须推给引擎；否则热重载后保存的 EQ 不会生效。
+    #[test]
+    fn external_eq_change_is_pushed_to_engine() {
+        let source = include_str!("app_actions.rs");
+        let body = body_of(source, "fn apply_external_settings");
+        let compact: String = body.split_whitespace().collect();
+        assert!(
+            compact.contains("ifold.eq!=incoming.eq{self.engine.set_eq(&incoming.eq);}"),
+            "apply_external_settings 必须在 eq 变化时调用 engine.set_eq"
+        );
     }
 }
 

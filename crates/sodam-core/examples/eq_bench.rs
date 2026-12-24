@@ -1,10 +1,10 @@
-//! EQ DSP 单核性能基准：48k / 192k 立体声、10 段全 +12 dB，量处理耗时与实时预算占比。
+//! EQ DSP 单核性能基准：48k / 192k 立体声、10 段全 +12 dB，量处理耗时与单核占比。
 //!
 //! `cargo run --release -p sodam-core --example eq_bench`
 //!
 //! 每档先跑 0.5 秒预热让滤波器与限幅器进入稳态，再跑 3 轮、每轮 10 秒音频。
-//! 输出处理秒 / 音频秒、单核占比、ns/帧、64 帧实时预算占比与是否达标
-//! （48k ≤ 0.5%，192k ≤ 2%）。只打印结果，不作为 CI 门禁。
+//! 输出处理秒 / 音频秒、单核占比、ns/帧与是否达标（48k ≤ 0.5%，192k ≤ 2%）。
+//! 只打印结果，不作为 CI 门禁。
 
 use std::hint::black_box;
 use std::sync::Arc;
@@ -15,7 +15,7 @@ use sodam_core::eq::{BandGains, EqControl, EqSettings, EqSource, BAND_COUNT};
 
 const ROUNDS: usize = 3;
 const SECONDS_PER_ROUND: u32 = 10;
-const FRAMES_PER_BLOCK: f64 = 64.0;
+const CHANNELS: u16 = 2;
 
 /// 循环播放一段预生成的正弦缓冲：源本身只做一次数组读取，计时几乎全是 EQ DSP。
 struct LoopSource {
@@ -27,7 +27,7 @@ struct LoopSource {
 impl LoopSource {
     fn new(sample_rate: u32) -> Self {
         let frames = sample_rate as usize;
-        let mut data = Vec::with_capacity(frames * 2);
+        let mut data = Vec::with_capacity(frames * CHANNELS as usize);
         for frame in 0..frames {
             // 幅度 10.0：自动前级 -19.4 dB 后仍高于限幅 ceiling，让 attack/hold/release
             // 真正参与基准，而不是只跑一遍限幅器的峰值检测。
@@ -64,7 +64,7 @@ impl Source for LoopSource {
     }
 
     fn channels(&self) -> ChannelCount {
-        ChannelCount::new(2).expect("2 channels")
+        ChannelCount::new(CHANNELS).expect("2 channels")
     }
 
     fn sample_rate(&self) -> SampleRate {
@@ -77,11 +77,10 @@ impl Source for LoopSource {
 }
 
 fn main() {
-    println!("采样率 | 音频秒 | 处理秒 | 单核占比 | ns/帧 | 64帧预算占比 | 结果");
+    println!("采样率 | 音频秒 | 处理秒 | 单核占比 | ns/帧 | 结果");
     for (rate, limit_pct) in [(48_000u32, 0.5f64), (192_000u32, 2.0f64)] {
         let settings = EqSettings {
             enabled: true,
-            preset: "custom".to_string(),
             bands: BandGains([12.0; BAND_COUNT]),
             ..Default::default()
         };
@@ -89,7 +88,7 @@ fn main() {
         control.set_eq(&settings);
         let mut source = EqSource::new(LoopSource::new(rate), control);
 
-        let channels = 2u64;
+        let channels = u64::from(CHANNELS);
         let frames = u64::from(rate) * u64::from(SECONDS_PER_ROUND);
         let samples = frames * channels;
         let warmup_samples = (u64::from(rate) / 2) * channels;
@@ -111,11 +110,9 @@ fn main() {
         let single_core_pct = processed_secs / audio_secs * 100.0;
         let total_frames = frames * ROUNDS as u64;
         let ns_per_frame = processed_secs * 1e9 / total_frames as f64;
-        let block_budget_ns = FRAMES_PER_BLOCK / f64::from(rate) * 1e9;
-        let budget_pct = ns_per_frame * FRAMES_PER_BLOCK / block_budget_ns * 100.0;
         let passed = single_core_pct <= limit_pct;
         println!(
-            "{rate:>6} | {audio_secs:>6.1} | {processed_secs:>6.3} | {single_core_pct:>7.3}% | {ns_per_frame:>6.1} | {budget_pct:>7.3}% | {}",
+            "{rate:>6} | {audio_secs:>6.1} | {processed_secs:>6.3} | {single_core_pct:>7.3}% | {ns_per_frame:>6.1} | {}",
             if passed { "达标" } else { "超标" }
         );
     }
