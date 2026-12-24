@@ -1305,7 +1305,6 @@ fn audio_thread(
                             // 判定走和普通播完同一条规则：跳转在途中先不报，等新位置接上。
                             if report_completion_if_needed(&state, true, finished_reported) {
                                 finished_reported = true;
-                                eq.clear_decoder_rate();
                             }
                         }
                         DeviceLossOutcome::Fail => {

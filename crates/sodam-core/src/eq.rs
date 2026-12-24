@@ -1234,16 +1234,10 @@ where
         for channel in 0..count {
             let dry = f64::from(self.frame[channel]);
             let processed = self.work[channel];
-            let out = if wet <= 0.0 {
-                dry
-            } else if wet >= 1.0 {
-                soft_clip(processed)
-            } else {
-                let mixed = dry * (1.0 - wet) + processed * wet;
-                // 削波量随 wet 缩放：wet=0 时保住旁路 bit-exact，淡出末端也不会从削波值跳回干声。
-                let clipped = soft_clip(mixed);
-                mixed + wet * (clipped - mixed)
-            };
+            let mixed = dry * (1.0 - wet) + processed * wet;
+            // 削波量随 wet 缩放：wet=0 时保住旁路 bit-exact，淡出末端也不会从削波值跳回干声。
+            let clipped = soft_clip(mixed);
+            let out = mixed + wet * (clipped - mixed);
             let out = if out.is_finite() {
                 if out.abs() < 1e-25 {
                     0.0
