@@ -14,6 +14,7 @@ pub mod cover;
 pub mod deadline;
 pub mod decode;
 pub mod drag_session;
+pub mod eq;
 pub mod failure;
 pub mod library;
 pub mod log_outlet;

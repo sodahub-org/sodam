@@ -221,6 +221,23 @@ Linux 额外提供输出方式（自动 / PipeWire / ALSA），macOS / Windows �
 音质偏好只表达**意图**：「自动」= 不设上限，由服务端按账号权益与单曲可用档位收敛，
 实际拿到哪一档由播放条徽章如实显示。选具体档位时从**下一首**开始生效，当前曲目不重载。
 
+### 均衡器（EQ）
+
+配置字段 `eq` 保存均衡器设置，默认关闭且平直：
+
+| 字段 | 说明 |
+| --- | --- |
+| `enabled` | 是否开启 EQ，默认 `false` |
+| `preset` | 当前预设：`flat` / `pop` / `rock` / `classical` / `bass_boost` / `vocal_boost` / `jazz` / `electronic` / `treble_boost` / `custom` / `custom:<id>`，默认 `flat` |
+| `bands` | 10 段增益数组（31.5 / 63 / 125 / 250 / 500 / 1k / 2k / 4k / 8k / 16k Hz），每段 ±12 dB、0.5 dB 步进 |
+| `custom_presets` | 自定义预设列表，最多 20 条；每条 `{ id, name, bands }`，`name` 为 `null` 表示自动命名 |
+| `next_custom_id` | 下一个自定义预设编号，只增不减 |
+
+`preset` 是权威值：写成内置 id 或存在的 `custom:<id>` 时，`bands` 会按该预设曲线覆盖；
+想保留手改曲线，把 `preset` 写成 `"custom"`。手改坏 `eq`（非对象）只会丢掉 `eq`，
+不影响 Cookie 和设备身份；对象里的坏字段会被修复，好的自定义预设保留。登出、登录和
+换号都会保留 EQ。
+
 日志默认按 `INFO` 记录在本机。设置页「诊断 → 详细日志」可把六个话题全部提到 `DEBUG`，
 即时生效、重启保持；环境变量与这个开关是并集——两边都只能记更多，不存在谁覆盖谁。
 PipeWire 回退与输出设备日志属于 `audio` 话题；目前没有对应的 `SODAM_AUDIO_LOG` 环境变量，

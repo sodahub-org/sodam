@@ -76,6 +76,17 @@ pending_track（正在装载的新歌）
 实际生效值用 `audio_config::backend()` / `sample_rate()` 读取，环境变量不写回
 配置文件。音频线程读取归一后的全局配置，界面显示与实际开流保持同一口径。
 
+均衡器设置收在 `Settings.eq`（`enabled / preset / bands / custom_presets / next_custom_id`），
+默认关闭且平直。`eq` 只接受 JSON 对象：非对象由 `sanitize_config_value` 整段丢掉并记
+`config_fields_dropped=eq`，Cookie 与设备身份保留；对象内的坏字段由宽松反序列化修复，
+好的自定义预设保留。`normalize_eq` 在加载（`try_load_from` 的 Loaded / NotFound、
+`load_for_startup` 回退默认值、`load_from` 损坏回退、`load_settings_backup`）、每次写盘
+（`persisted_snapshot` 覆盖六条写盘入口）和登录写回（`apply_login_cookie_to`）时执行，
+保证 `preset` 与 `bands` 一致（内置 id 或存在的 `custom:<id>` 以预设曲线为准，`custom`
+或未知值保留手改曲线）；归一化改动不计入 `needs_write_back`，避免热重载写盘循环。
+热重载走 `try_load_from`，外部改 `eq` 同样归一后生效；启动加载（含备份恢复与默认值
+回退）也先归一，内存与后续写盘口径一致。
+
 ## 线程与异步
 
 libresoda 的 HTTP 和下载是阻塞的；GPUI 渲染不能阻塞。规则如下：

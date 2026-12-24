@@ -1,0 +1,1452 @@
+//! 均衡器（EQ）的纯模型、预设曲线、归一化与自动前级（#427）。
+//!
+//! 这里不碰 UI、不碰音频线程：只放可单测的纯函数与配置模型。
+
+use serde::de::Error as _;
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use serde_json::Value;
+use std::collections::HashSet;
+
+/// 频段数量：ISO 10 段。
+pub const BAND_COUNT: usize = 10;
+
+/// 代码 / 存储频点（Hz）：ISO 266 标称值。
+pub const BAND_FREQUENCIES_HZ: [f64; BAND_COUNT] = [
+    31.5, 63.0, 125.0, 250.0, 500.0, 1000.0, 2000.0, 4000.0, 8000.0, 16000.0,
+];
+
+/// UI 频率标签：32 / 64 对应 31.5 / 63 Hz。
+pub const BAND_LABELS: [&str; BAND_COUNT] = [
+    "32", "64", "125", "250", "500", "1k", "2k", "4k", "8k", "16k",
+];
+
+/// 全部频段都是 peaking，Q = √2。
+pub const EQ_Q: f64 = std::f64::consts::SQRT_2;
+
+/// 单段增益范围（dB）。
+pub const MAX_GAIN_DB: f32 = 12.0;
+
+/// 增益步进（dB）。
+pub const GAIN_STEP_DB: f32 = 0.5;
+
+/// 自定义预设上限。
+pub const MAX_CUSTOM_PRESETS: usize = 20;
+
+/// 自定义预设名称上限（Unicode 标量值）。
+pub const MAX_CUSTOM_NAME_CHARS: usize = 32;
+
+/// 自动前级对数网格点数。
+pub const PREAMP_GRID_POINTS: usize = 512;
+
+/// 自动前级网格下限（Hz）。
+pub const PREAMP_GRID_MIN_HZ: f64 = 20.0;
+
+/// 自动前级网格上限（Hz）；实际取 min(20 kHz, fs/2)。
+pub const PREAMP_GRID_MAX_HZ: f64 = 20000.0;
+
+/// 自动前级固定余量（dB）。
+pub const PREAMP_HEADROOM_DB: f64 = 1.0;
+
+/// 10 段增益（dB），序列化为 10 元素数组。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BandGains(pub [f32; BAND_COUNT]);
+
+impl Default for BandGains {
+    fn default() -> Self {
+        Self([0.0; BAND_COUNT])
+    }
+}
+
+impl BandGains {
+    /// 逐段清洗：非有限归 0、钳位 ±12、量化 0.5 dB、`-0.0` 归 `+0.0`。
+    pub fn sanitized(&self) -> Self {
+        let mut gains = [0.0f32; BAND_COUNT];
+        for (slot, gain) in gains.iter_mut().zip(self.0.iter()) {
+            *slot = sanitize_gain(f64::from(*gain));
+        }
+        Self(gains)
+    }
+
+    /// 10 段是否全为 0 dB。
+    pub fn is_all_zero(&self) -> bool {
+        self.0.iter().all(|gain| *gain == 0.0)
+    }
+
+    fn from_json_value(value: &Value) -> Self {
+        let mut gains = [0.0f32; BAND_COUNT];
+        if let Some(items) = value.as_array() {
+            for (slot, item) in gains.iter_mut().zip(items.iter()) {
+                *slot = sanitize_gain(item.as_f64().unwrap_or(0.0));
+            }
+        }
+        Self(gains)
+    }
+}
+
+impl std::ops::Index<usize> for BandGains {
+    type Output = f32;
+
+    fn index(&self, index: usize) -> &Self::Output {
+        &self.0[index]
+    }
+}
+
+impl std::ops::IndexMut<usize> for BandGains {
+    fn index_mut(&mut self, index: usize) -> &mut Self::Output {
+        &mut self.0[index]
+    }
+}
+
+impl Serialize for BandGains {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        self.0.serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for BandGains {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let value = Value::deserialize(deserializer)?;
+        Ok(Self::from_json_value(&value))
+    }
+}
+
+/// 单段增益清洗：反序列化与归一化共用同一实现。
+pub fn sanitize_gain(value: f64) -> f32 {
+    if !value.is_finite() {
+        return 0.0;
+    }
+    let limit = f64::from(MAX_GAIN_DB);
+    let clamped = value.clamp(-limit, limit);
+    let quantized = (clamped * 2.0).round() / 2.0;
+    if quantized == 0.0 {
+        0.0
+    } else {
+        quantized as f32
+    }
+}
+
+/// 自定义预设：`name = None` 表示自动命名（`自定义预设 {}`）。
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct CustomPreset {
+    pub id: u32,
+    pub name: Option<String>,
+    pub bands: BandGains,
+}
+
+impl CustomPreset {
+    fn from_json_value(value: &Value) -> Option<Self> {
+        let object = value.as_object()?;
+        let id = object
+            .get("id")?
+            .as_u64()
+            .and_then(|value| u32::try_from(value).ok())?;
+        let name = object
+            .get("name")
+            .and_then(Value::as_str)
+            .map(str::to_string);
+        let bands = object
+            .get("bands")
+            .map(BandGains::from_json_value)
+            .unwrap_or_default();
+        Some(Self { id, name, bands })
+    }
+}
+
+impl<'de> Deserialize<'de> for CustomPreset {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let value = Value::deserialize(deserializer)?;
+        Self::from_json_value(&value).ok_or_else(|| D::Error::custom("invalid custom preset"))
+    }
+}
+
+/// 均衡器设置：默认关闭且平直。
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct EqSettings {
+    pub enabled: bool,
+    pub preset: String,
+    pub bands: BandGains,
+    pub custom_presets: Vec<CustomPreset>,
+    pub next_custom_id: u32,
+}
+
+impl Default for EqSettings {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            preset: "flat".to_string(),
+            bands: BandGains::default(),
+            custom_presets: Vec::new(),
+            next_custom_id: 1,
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for EqSettings {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let value = Value::deserialize(deserializer)?;
+        let object = value
+            .as_object()
+            .ok_or_else(|| D::Error::custom("eq settings must be a JSON object"))?;
+        let enabled = object
+            .get("enabled")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let bands = object
+            .get("bands")
+            .map(BandGains::from_json_value)
+            .unwrap_or_default();
+        let preset = match object.get("preset") {
+            Some(value) => match value.as_str() {
+                Some(preset) => preset.to_string(),
+                None => "custom".to_string(),
+            },
+            None => {
+                if bands.is_all_zero() {
+                    "flat".to_string()
+                } else {
+                    "custom".to_string()
+                }
+            }
+        };
+        let custom_presets = match object.get("custom_presets") {
+            Some(Value::Array(items)) => items
+                .iter()
+                .filter_map(CustomPreset::from_json_value)
+                .collect(),
+            _ => Vec::new(),
+        };
+        let next_custom_id = object
+            .get("next_custom_id")
+            .and_then(Value::as_u64)
+            .and_then(|value| u32::try_from(value).ok())
+            .unwrap_or(1);
+        Ok(Self {
+            enabled,
+            preset,
+            bands,
+            custom_presets,
+            next_custom_id,
+        })
+    }
+}
+
+/// 内置预设：id、中文文案 key 与冻结曲线单一来源。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BuiltinPreset {
+    pub id: &'static str,
+    pub label_key: &'static str,
+    pub bands: BandGains,
+}
+
+/// 9 个冻结的内置预设。
+pub const BUILTIN_PRESETS: [BuiltinPreset; 9] = [
+    BuiltinPreset {
+        id: "flat",
+        label_key: "平直",
+        bands: BandGains([0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]),
+    },
+    BuiltinPreset {
+        id: "pop",
+        label_key: "流行",
+        bands: BandGains([1.0, 0.5, 0.0, -1.0, -1.5, -1.0, 0.0, 1.0, 1.5, 1.5]),
+    },
+    BuiltinPreset {
+        id: "rock",
+        label_key: "摇滚",
+        bands: BandGains([2.5, 2.0, 1.0, -0.5, -2.5, -3.0, -1.5, 0.5, 1.5, 2.0]),
+    },
+    BuiltinPreset {
+        id: "classical",
+        label_key: "古典",
+        bands: BandGains([2.0, 1.5, 1.0, 0.0, -2.0, -2.0, -1.0, 0.0, 1.0, 1.5]),
+    },
+    BuiltinPreset {
+        id: "bass_boost",
+        label_key: "低音增强",
+        bands: BandGains([4.5, 4.0, 2.5, 0.5, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]),
+    },
+    BuiltinPreset {
+        id: "vocal_boost",
+        label_key: "人声增强",
+        bands: BandGains([-2.0, -1.5, -0.5, 1.0, 2.5, 3.0, 2.5, 1.5, 0.0, -0.5]),
+    },
+    BuiltinPreset {
+        id: "jazz",
+        label_key: "爵士",
+        bands: BandGains([2.0, 1.5, 1.0, 1.0, -1.0, -1.0, 0.0, 0.5, 1.5, 2.0]),
+    },
+    BuiltinPreset {
+        id: "electronic",
+        label_key: "电子",
+        bands: BandGains([3.0, 2.5, 1.0, 0.0, -1.5, 0.5, 1.0, 1.5, 2.5, 3.0]),
+    },
+    BuiltinPreset {
+        id: "treble_boost",
+        label_key: "高音增强",
+        bands: BandGains([0.0, 0.0, 0.0, 0.0, 0.0, 0.5, 2.0, 3.5, 4.5, 5.5]),
+    },
+];
+
+/// 按 id 查内置预设。
+pub fn builtin_preset(id: &str) -> Option<&'static BuiltinPreset> {
+    BUILTIN_PRESETS.iter().find(|preset| preset.id == id)
+}
+
+/// 内置预设的中文文案 key（i18n 词典 key）。
+pub fn preset_label_key(id: &str) -> Option<&'static str> {
+    builtin_preset(id).map(|preset| preset.label_key)
+}
+
+fn normalize_custom_name(name: Option<String>) -> Option<String> {
+    let name = name?;
+    let truncated: String = name.trim().chars().take(MAX_CUSTOM_NAME_CHARS).collect();
+    let trimmed = truncated.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_string())
+    }
+}
+
+fn parse_custom_preset_id(preset: &str) -> Option<u32> {
+    let digits = preset.strip_prefix("custom:")?;
+    if digits.is_empty() || !digits.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    digits.parse::<u32>().ok()
+}
+
+/// 归一化 EQ 设置（幂等）：清洗增益、整理自定义预设、规范 preset 并按预设覆盖曲线。
+pub fn normalize_eq(eq: &mut EqSettings) {
+    eq.bands = eq.bands.sanitized();
+
+    let mut max_id = 0u32;
+    for preset in &mut eq.custom_presets {
+        preset.bands = preset.bands.sanitized();
+        preset.name = normalize_custom_name(preset.name.take());
+        max_id = max_id.max(preset.id);
+    }
+
+    let mut seen_ids = HashSet::new();
+    eq.custom_presets
+        .retain(|preset| seen_ids.insert(preset.id));
+
+    let mut seen_names = HashSet::new();
+    for preset in &mut eq.custom_presets {
+        let Some(name) = &preset.name else {
+            continue;
+        };
+        let key = name.to_lowercase();
+        if !seen_names.insert(key) {
+            preset.name = None;
+        }
+    }
+
+    eq.custom_presets.truncate(MAX_CUSTOM_PRESETS);
+    eq.next_custom_id = eq.next_custom_id.max(1).max(max_id.saturating_add(1));
+
+    let normalized = eq.preset.trim().to_ascii_lowercase();
+    if let Some(builtin) = builtin_preset(&normalized) {
+        eq.bands = builtin.bands;
+        eq.preset = builtin.id.to_string();
+    } else if normalized == "custom" {
+        eq.preset = "custom".to_string();
+    } else if let Some(id) = parse_custom_preset_id(&normalized) {
+        if let Some(preset) = eq.custom_presets.iter().find(|preset| preset.id == id) {
+            eq.bands = preset.bands;
+            eq.preset = format!("custom:{id}");
+        } else {
+            eq.preset = "custom".to_string();
+        }
+    } else {
+        eq.preset = "custom".to_string();
+    }
+}
+
+impl EqSettings {
+    pub fn set_enabled(&mut self, enabled: bool) {
+        self.enabled = enabled;
+    }
+
+    pub fn set_band(&mut self, index: usize, db: f32) {
+        if let Some(slot) = self.bands.0.get_mut(index) {
+            *slot = sanitize_gain(f64::from(db));
+            self.preset = "custom".to_string();
+        }
+    }
+
+    pub fn select_builtin(&mut self, id: &str) -> bool {
+        let Some(preset) = builtin_preset(id) else {
+            return false;
+        };
+        self.bands = preset.bands;
+        self.preset = preset.id.to_string();
+        true
+    }
+
+    pub fn select_custom(&mut self, id: u32) -> bool {
+        let Some(preset) = self.custom_presets.iter().find(|preset| preset.id == id) else {
+            return false;
+        };
+        self.bands = preset.bands;
+        self.preset = format!("custom:{id}");
+        true
+    }
+
+    pub fn save_custom(&mut self) -> Option<u32> {
+        if self.custom_presets.len() >= MAX_CUSTOM_PRESETS {
+            return None;
+        }
+        let id = self.allocate_custom_id()?;
+        self.custom_presets.push(CustomPreset {
+            id,
+            name: None,
+            bands: self.bands,
+        });
+        self.preset = format!("custom:{id}");
+        Some(id)
+    }
+
+    pub fn delete_custom(&mut self, id: u32) {
+        let Some(position) = self
+            .custom_presets
+            .iter()
+            .position(|preset| preset.id == id)
+        else {
+            return;
+        };
+        self.custom_presets.remove(position);
+        let current = self
+            .preset
+            .strip_prefix("custom:")
+            .filter(|digits| digits.bytes().all(|byte| byte.is_ascii_digit()))
+            .and_then(|digits| digits.parse::<u32>().ok());
+        if current == Some(id) {
+            self.preset = if self.bands.is_all_zero() {
+                "flat".to_string()
+            } else {
+                "custom".to_string()
+            };
+        }
+    }
+
+    pub fn reset_flat(&mut self) {
+        self.bands = BandGains::default();
+        self.preset = "flat".to_string();
+    }
+
+    pub fn allocate_custom_id(&mut self) -> Option<u32> {
+        let max_id = self
+            .custom_presets
+            .iter()
+            .map(|preset| preset.id)
+            .max()
+            .unwrap_or(0);
+        if max_id == u32::MAX && self.next_custom_id == u32::MAX {
+            return None;
+        }
+        let id = self.next_custom_id;
+        self.next_custom_id = id.checked_add(1).unwrap_or(u32::MAX);
+        Some(id)
+    }
+}
+
+/// 频段是否在当前采样率下生效：`f0 < 0.45·fs`。
+pub fn is_band_active(f0_hz: f64, sample_rate: u32) -> bool {
+    let fs = f64::from(sample_rate);
+    fs > 0.0 && f0_hz < 0.45 * fs
+}
+
+/// 单段 peaking 的闭式幅度响应（dB），TPT SVF 等价式。
+pub fn peaking_magnitude_db(f0_hz: f64, gain_db: f64, sample_rate: u32, freq_hz: f64) -> f64 {
+    let fs = f64::from(sample_rate);
+    if fs <= 0.0 || !is_band_active(f0_hz, sample_rate) || gain_db == 0.0 {
+        return 0.0;
+    }
+    if freq_hz <= 0.0 || freq_hz >= fs / 2.0 {
+        return 0.0;
+    }
+    let a = 10f64.powf(gain_db / 40.0);
+    let g = (std::f64::consts::PI * f0_hz / fs).tan();
+    let k = 1.0 / (EQ_Q * a);
+    let w = 2.0 * std::f64::consts::PI * freq_hz / fs;
+    let cos_w = w.cos();
+    let sin_w = w.sin();
+    let re = 2.0 * g * g * (1.0 + cos_w) - 2.0 * (1.0 - cos_w);
+    let im = 2.0 * g * k * sin_w;
+    let a2 = a * a;
+    let num = re * re + a2 * a2 * im * im;
+    let den = re * re + im * im;
+    10.0 * (num / den).log10()
+}
+
+/// 活跃频段在 512 点对数网格上的最大合成增益 M（dB），下限 0。
+pub fn peak_gain_db(bands: &BandGains, sample_rate: u32) -> f64 {
+    let fs = f64::from(sample_rate);
+    if fs <= 0.0 {
+        return 0.0;
+    }
+    let active: Vec<(f64, f64)> = BAND_FREQUENCIES_HZ
+        .iter()
+        .zip(bands.0.iter())
+        .filter(|(f0, gain)| is_band_active(**f0, sample_rate) && **gain != 0.0)
+        .map(|(f0, gain)| (*f0, f64::from(*gain)))
+        .collect();
+    if active.is_empty() {
+        return 0.0;
+    }
+    let max_freq = PREAMP_GRID_MAX_HZ.min(fs / 2.0);
+    if max_freq <= PREAMP_GRID_MIN_HZ {
+        return 0.0;
+    }
+    let steps = (PREAMP_GRID_POINTS - 1) as f64;
+    let mut peak = 0.0f64;
+    for index in 0..PREAMP_GRID_POINTS {
+        let t = index as f64 / steps;
+        let freq = PREAMP_GRID_MIN_HZ * (max_freq / PREAMP_GRID_MIN_HZ).powf(t);
+        let mut total = 0.0;
+        for &(f0, gain) in &active {
+            total += peaking_magnitude_db(f0, gain, sample_rate, freq);
+        }
+        peak = peak.max(total);
+    }
+    peak
+}
+
+/// 自动前级（dB）：`−(M + 1 dB)`，M 按 0.1 dB half-up 取整；平直 / 全旁路返回 0。
+pub fn auto_preamp_db(bands: &BandGains, sample_rate: u32) -> f32 {
+    let fs = f64::from(sample_rate);
+    if fs <= 0.0 {
+        return 0.0;
+    }
+    let has_active_gain = BAND_FREQUENCIES_HZ
+        .iter()
+        .zip(bands.0.iter())
+        .any(|(f0, gain)| is_band_active(*f0, sample_rate) && *gain != 0.0);
+    if !has_active_gain {
+        return 0.0;
+    }
+    let peak = peak_gain_db(bands, sample_rate);
+    let rounded = (peak * 10.0 + 0.5).floor() / 10.0;
+    (-(rounded + PREAMP_HEADROOM_DB)) as f32
+}
+
+/// 实际生效的自动前级：关闭（inactive）时返回 0。
+pub fn applied_preamp_db(enabled: bool, bands: &BandGains, sample_rate: u32) -> f32 {
+    if !enabled {
+        return 0.0;
+    }
+    auto_preamp_db(bands, sample_rate)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn approx(actual: f32, expected: f32) {
+        assert!(
+            (actual - expected).abs() < 1e-6,
+            "expected {expected}, got {actual}"
+        );
+    }
+
+    fn approx64(actual: f64, expected: f64, tolerance: f64) {
+        assert!(
+            (actual - expected).abs() <= tolerance,
+            "expected {expected} ± {tolerance}, got {actual}"
+        );
+    }
+
+    fn eq_with(preset: &str, bands: [f32; BAND_COUNT]) -> EqSettings {
+        EqSettings {
+            preset: preset.to_string(),
+            bands: BandGains(bands),
+            ..EqSettings::default()
+        }
+    }
+
+    fn rbj_peaking_db(f0: f64, gain_db: f64, fs: f64, freq: f64) -> f64 {
+        let a = 10f64.powf(gain_db / 40.0);
+        let w0 = 2.0 * std::f64::consts::PI * f0 / fs;
+        let alpha = w0.sin() / (2.0 * EQ_Q);
+        let cos_w0 = w0.cos();
+        let b0 = 1.0 + alpha * a;
+        let b1 = -2.0 * cos_w0;
+        let b2 = 1.0 - alpha * a;
+        let a0 = 1.0 + alpha / a;
+        let a1 = -2.0 * cos_w0;
+        let a2 = 1.0 - alpha / a;
+        let w = 2.0 * std::f64::consts::PI * freq / fs;
+        let (sin_w, cos_w) = w.sin_cos();
+        let (sin_2w, cos_2w) = (2.0 * w).sin_cos();
+        let num_re = b0 + b1 * cos_w + b2 * cos_2w;
+        let num_im = -(b1 * sin_w + b2 * sin_2w);
+        let den_re = a0 + a1 * cos_w + a2 * cos_2w;
+        let den_im = -(a1 * sin_w + a2 * sin_2w);
+        let num = num_re * num_re + num_im * num_im;
+        let den = den_re * den_re + den_im * den_im;
+        10.0 * (num / den).log10()
+    }
+
+    #[test]
+    fn default_eq_settings_is_off_and_flat() {
+        let eq = EqSettings::default();
+        assert!(!eq.enabled);
+        assert_eq!(eq.preset, "flat");
+        assert_eq!(eq.bands, BandGains::default());
+        assert!(eq.bands.is_all_zero());
+        assert!(eq.custom_presets.is_empty());
+        assert_eq!(eq.next_custom_id, 1);
+
+        let json = serde_json::to_string(&eq).unwrap();
+        assert!(json.contains(r#""enabled":false"#));
+        assert!(json.contains(r#""preset":"flat""#));
+        assert!(json.contains(r#""next_custom_id":1"#));
+        assert!(!json.contains("preamp_db"));
+        assert!(!json.contains("auto_headroom"));
+        assert!(!json.contains("version"));
+        let roundtrip: EqSettings = serde_json::from_str(&json).unwrap();
+        assert_eq!(roundtrip, eq);
+
+        let mut changed = eq.clone();
+        changed.enabled = true;
+        assert_ne!(changed, eq);
+    }
+
+    #[test]
+    fn eq_settings_only_accepts_json_object() {
+        for bad in ["null", "[]", "\"flat\"", "1", "true"] {
+            assert!(
+                serde_json::from_str::<EqSettings>(bad).is_err(),
+                "非对象应被拒绝：{bad}"
+            );
+        }
+        let empty: EqSettings = serde_json::from_str("{}").unwrap();
+        assert_eq!(empty, EqSettings::default());
+        let unknown: EqSettings = serde_json::from_str(r#"{"unknown":true}"#).unwrap();
+        assert_eq!(unknown, EqSettings::default());
+    }
+
+    #[test]
+    fn band_gains_deserialization_is_total() {
+        for bad in ["null", "\"x\"", "{}", "1", "true"] {
+            let bands: BandGains = serde_json::from_str(bad).unwrap();
+            assert_eq!(bands, BandGains::default(), "非数组应归零：{bad}");
+        }
+
+        let mixed: BandGains =
+            serde_json::from_str(r#"[1, "x", null, true, {}, [], 2.5]"#).unwrap();
+        assert_eq!(
+            mixed,
+            BandGains([1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 2.5, 0.0, 0.0, 0.0])
+        );
+
+        let empty: BandGains = serde_json::from_str("[]").unwrap();
+        assert_eq!(empty, BandGains::default());
+
+        let short: BandGains = serde_json::from_str("[1, 2, 3, 4, 5]").unwrap();
+        assert_eq!(
+            short,
+            BandGains([1.0, 2.0, 3.0, 4.0, 5.0, 0.0, 0.0, 0.0, 0.0, 0.0])
+        );
+
+        let exact: BandGains = serde_json::from_str("[1, 2, 3, 4, 5, 6, 7, 8, 9, 10]").unwrap();
+        assert_eq!(
+            exact,
+            BandGains([1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0])
+        );
+
+        let long: BandGains = serde_json::from_str("[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]").unwrap();
+        assert_eq!(
+            long,
+            BandGains([1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0])
+        );
+
+        let clamped: BandGains =
+            serde_json::from_str("[12.3, -12.3, 1e39, -1e39, 1e308, -1e308]").unwrap();
+        assert_eq!(
+            clamped,
+            BandGains([12.0, -12.0, 12.0, -12.0, 12.0, -12.0, 0.0, 0.0, 0.0, 0.0])
+        );
+
+        let quantized: BandGains = serde_json::from_str(
+            "[0.25, -0.25, 0.75, -0.75, 11.74, 11.9, -11.74, -11.9, 0.0, -0.0]",
+        )
+        .unwrap();
+        assert_eq!(
+            quantized,
+            BandGains([0.5, -0.5, 1.0, -1.0, 11.5, 12.0, -11.5, -12.0, 0.0, 0.0])
+        );
+        assert!(quantized[9].is_sign_positive(), "-0.0 应归一成 +0.0");
+
+        let serialized = serde_json::to_value(quantized).unwrap();
+        let array = serialized.as_array().expect("序列化为数组");
+        assert_eq!(array.len(), BAND_COUNT);
+    }
+
+    #[test]
+    fn eq_settings_deserialization_is_lenient_per_field() {
+        let eq: EqSettings = serde_json::from_str(
+            r#"{
+                "enabled": "yes",
+                "preset": 123,
+                "bands": "oops",
+                "custom_presets": [
+                    {"id": 7, "name": "Good", "bands": [1, 2]},
+                    {"id": "bad", "name": "skip"},
+                    {"id": 8, "name": 42, "bands": "oops"},
+                    "not-an-object"
+                ],
+                "next_custom_id": -1,
+                "unknown": true
+            }"#,
+        )
+        .unwrap();
+        assert!(!eq.enabled);
+        assert_eq!(eq.preset, "custom");
+        assert_eq!(eq.bands, BandGains::default());
+        assert_eq!(eq.custom_presets.len(), 2);
+        assert_eq!(eq.custom_presets[0].id, 7);
+        assert_eq!(eq.custom_presets[0].name.as_deref(), Some("Good"));
+        assert_eq!(
+            eq.custom_presets[0].bands,
+            BandGains([1.0, 2.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0])
+        );
+        assert_eq!(eq.custom_presets[1].id, 8);
+        assert_eq!(eq.custom_presets[1].name, None);
+        assert_eq!(eq.custom_presets[1].bands, BandGains::default());
+        assert_eq!(eq.next_custom_id, 1);
+
+        let missing_preset_flat: EqSettings =
+            serde_json::from_str(r#"{"bands":[0,0,0,0,0,0,0,0,0,0]}"#).unwrap();
+        assert_eq!(missing_preset_flat.preset, "flat");
+        let missing_preset_custom: EqSettings =
+            serde_json::from_str(r#"{"bands":[1,0,0,0,0,0,0,0,0,0]}"#).unwrap();
+        assert_eq!(missing_preset_custom.preset, "custom");
+
+        let non_array_presets: EqSettings =
+            serde_json::from_str(r#"{"custom_presets":{}}"#).unwrap();
+        assert!(non_array_presets.custom_presets.is_empty());
+
+        let valid_id: EqSettings =
+            serde_json::from_str(r#"{"next_custom_id":4294967295}"#).unwrap();
+        assert_eq!(valid_id.next_custom_id, u32::MAX);
+        let too_big: EqSettings = serde_json::from_str(r#"{"next_custom_id":4294967296}"#).unwrap();
+        assert_eq!(too_big.next_custom_id, 1);
+        let zero_id: EqSettings = serde_json::from_str(r#"{"next_custom_id":0}"#).unwrap();
+        assert_eq!(zero_id.next_custom_id, 0);
+    }
+
+    #[test]
+    fn builtin_presets_are_frozen() {
+        assert_eq!(BUILTIN_PRESETS.len(), 9);
+        let expected: [(&str, &str, [f32; BAND_COUNT]); 9] = [
+            (
+                "flat",
+                "平直",
+                [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+            ),
+            (
+                "pop",
+                "流行",
+                [1.0, 0.5, 0.0, -1.0, -1.5, -1.0, 0.0, 1.0, 1.5, 1.5],
+            ),
+            (
+                "rock",
+                "摇滚",
+                [2.5, 2.0, 1.0, -0.5, -2.5, -3.0, -1.5, 0.5, 1.5, 2.0],
+            ),
+            (
+                "classical",
+                "古典",
+                [2.0, 1.5, 1.0, 0.0, -2.0, -2.0, -1.0, 0.0, 1.0, 1.5],
+            ),
+            (
+                "bass_boost",
+                "低音增强",
+                [4.5, 4.0, 2.5, 0.5, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+            ),
+            (
+                "vocal_boost",
+                "人声增强",
+                [-2.0, -1.5, -0.5, 1.0, 2.5, 3.0, 2.5, 1.5, 0.0, -0.5],
+            ),
+            (
+                "jazz",
+                "爵士",
+                [2.0, 1.5, 1.0, 1.0, -1.0, -1.0, 0.0, 0.5, 1.5, 2.0],
+            ),
+            (
+                "electronic",
+                "电子",
+                [3.0, 2.5, 1.0, 0.0, -1.5, 0.5, 1.0, 1.5, 2.5, 3.0],
+            ),
+            (
+                "treble_boost",
+                "高音增强",
+                [0.0, 0.0, 0.0, 0.0, 0.0, 0.5, 2.0, 3.5, 4.5, 5.5],
+            ),
+        ];
+        for (preset, (id, label_key, bands)) in BUILTIN_PRESETS.iter().zip(expected.iter()) {
+            assert_eq!(preset.id, *id);
+            assert_eq!(preset.label_key, *label_key);
+            assert_eq!(preset.bands, BandGains(*bands));
+            assert_eq!(preset_label_key(preset.id), Some(preset.label_key));
+            let found = builtin_preset(preset.id).expect("内置预设应能查到");
+            assert_eq!(found.id, preset.id);
+            assert_eq!(found.label_key, preset.label_key);
+            assert_eq!(found.bands, preset.bands);
+        }
+        assert_eq!(builtin_preset("unknown"), None);
+        assert_eq!(preset_label_key("unknown"), None);
+
+        assert_eq!(
+            BAND_FREQUENCIES_HZ,
+            [31.5, 63.0, 125.0, 250.0, 500.0, 1000.0, 2000.0, 4000.0, 8000.0, 16000.0]
+        );
+        assert_eq!(
+            BAND_LABELS,
+            ["32", "64", "125", "250", "500", "1k", "2k", "4k", "8k", "16k"]
+        );
+        assert_eq!(BAND_LABELS[0], "32");
+        assert_eq!(BAND_FREQUENCIES_HZ[0], 31.5);
+        assert_eq!(BAND_LABELS[1], "64");
+        assert_eq!(BAND_FREQUENCIES_HZ[1], 63.0);
+    }
+
+    #[test]
+    fn normalize_eq_preset_forms_and_consistency() {
+        let rock = builtin_preset("rock").unwrap().bands;
+        let mut eq = eq_with(" ROCK ", [0.0; BAND_COUNT]);
+        normalize_eq(&mut eq);
+        assert_eq!(eq.preset, "rock");
+        assert_eq!(eq.bands, rock);
+
+        for preset in BUILTIN_PRESETS {
+            let mut eq = eq_with(&preset.id.to_ascii_uppercase(), [1.0; BAND_COUNT]);
+            normalize_eq(&mut eq);
+            assert_eq!(eq.preset, preset.id);
+            assert_eq!(eq.bands, preset.bands);
+        }
+
+        let custom_bands = BandGains([1.0, 2.0, 3.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]);
+        let mut eq = EqSettings {
+            preset: "custom:03".into(),
+            bands: BandGains::default(),
+            custom_presets: vec![CustomPreset {
+                id: 3,
+                name: None,
+                bands: custom_bands,
+            }],
+            ..EqSettings::default()
+        };
+        normalize_eq(&mut eq);
+        assert_eq!(eq.preset, "custom:3");
+        assert_eq!(eq.bands, custom_bands);
+
+        for invalid in [
+            "custom:+3",
+            "custom: 3",
+            "custom:",
+            "custom:abc",
+            "custom:-1",
+            "custom:4294967296",
+            "custom:99",
+            "unknown",
+            "",
+        ] {
+            let mut eq = eq_with(invalid, [1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]);
+            normalize_eq(&mut eq);
+            assert_eq!(
+                eq.preset, "custom",
+                "非法/未知 preset 应回 custom：{invalid}"
+            );
+            assert_eq!(
+                eq.bands,
+                BandGains([1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0])
+            );
+        }
+
+        let mut custom_zero = eq_with("custom", [0.0; BAND_COUNT]);
+        normalize_eq(&mut custom_zero);
+        assert_eq!(custom_zero.preset, "custom");
+        assert!(custom_zero.bands.is_all_zero());
+
+        let mut flat_zero = eq_with("flat", [0.0; BAND_COUNT]);
+        normalize_eq(&mut flat_zero);
+        assert_eq!(flat_zero.preset, "flat");
+
+        let mut flat_nonzero = eq_with("flat", [1.0; BAND_COUNT]);
+        normalize_eq(&mut flat_nonzero);
+        assert_eq!(flat_nonzero.preset, "flat");
+        assert!(flat_nonzero.bands.is_all_zero());
+
+        let mut enabled = eq_with("rock", [0.0; BAND_COUNT]);
+        enabled.enabled = true;
+        normalize_eq(&mut enabled);
+        assert!(enabled.enabled, "enabled 不变");
+    }
+
+    #[test]
+    fn normalize_eq_custom_presets_dedupe_truncate_and_ids() {
+        let presets: Vec<CustomPreset> = (1..=25)
+            .map(|id| CustomPreset {
+                id,
+                name: Some(format!("Preset {id}")),
+                bands: BandGains([id as f32 * 0.5, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]),
+            })
+            .collect();
+        let mut eq = EqSettings {
+            preset: "custom".into(),
+            custom_presets: presets,
+            next_custom_id: 1,
+            ..EqSettings::default()
+        };
+        normalize_eq(&mut eq);
+        assert_eq!(eq.custom_presets.len(), MAX_CUSTOM_PRESETS);
+        assert_eq!(eq.custom_presets[0].id, 1);
+        assert_eq!(eq.custom_presets[19].id, 20);
+        assert_eq!(
+            eq.next_custom_id, 26,
+            "截断掉的 id 25 也要计入 next_custom_id"
+        );
+
+        let mut eq = EqSettings {
+            custom_presets: vec![
+                CustomPreset {
+                    id: 1,
+                    name: Some("First".into()),
+                    bands: BandGains([1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]),
+                },
+                CustomPreset {
+                    id: 1,
+                    name: Some("Duplicate id".into()),
+                    bands: BandGains([2.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]),
+                },
+                CustomPreset {
+                    id: 2,
+                    name: Some("rock".into()),
+                    bands: BandGains([3.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]),
+                },
+                CustomPreset {
+                    id: 3,
+                    name: Some("ROCK".into()),
+                    bands: BandGains([4.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]),
+                },
+                CustomPreset {
+                    id: 4,
+                    name: None,
+                    bands: BandGains([5.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]),
+                },
+                CustomPreset {
+                    id: 5,
+                    name: Some("  spaced  ".into()),
+                    bands: BandGains([6.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]),
+                },
+            ],
+            ..EqSettings::default()
+        };
+        normalize_eq(&mut eq);
+        assert_eq!(eq.custom_presets.len(), 5);
+        assert_eq!(eq.custom_presets[0].id, 1);
+        assert_eq!(eq.custom_presets[0].name.as_deref(), Some("First"));
+        assert_eq!(eq.custom_presets[1].id, 2);
+        assert_eq!(eq.custom_presets[1].name.as_deref(), Some("rock"));
+        assert_eq!(eq.custom_presets[2].id, 3);
+        assert_eq!(
+            eq.custom_presets[2].name, None,
+            "大小写折叠重名保留曲线、名字清空"
+        );
+        assert_eq!(
+            eq.custom_presets[2].bands,
+            BandGains([4.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0])
+        );
+        assert_eq!(eq.custom_presets[3].id, 4);
+        assert_eq!(eq.custom_presets[3].name, None);
+        assert_eq!(eq.custom_presets[4].id, 5);
+        assert_eq!(eq.custom_presets[4].name.as_deref(), Some("spaced"));
+        assert_eq!(eq.next_custom_id, 6);
+    }
+
+    #[test]
+    fn normalize_eq_name_limits_and_id_zero() {
+        let chinese_32: String = "音".repeat(32);
+        let chinese_33: String = "音".repeat(33);
+        let emoji_32: String = "🎵".repeat(32);
+        let a31 = "a".repeat(31);
+        let mut eq = EqSettings {
+            preset: "custom:0".into(),
+            bands: BandGains([1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]),
+            custom_presets: vec![
+                CustomPreset {
+                    id: 0,
+                    name: Some(chinese_32.clone()),
+                    bands: BandGains([1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]),
+                },
+                CustomPreset {
+                    id: 1,
+                    name: Some(chinese_33.clone()),
+                    bands: BandGains::default(),
+                },
+                CustomPreset {
+                    id: 2,
+                    name: Some(emoji_32.clone()),
+                    bands: BandGains::default(),
+                },
+                CustomPreset {
+                    id: 3,
+                    name: Some("   ".into()),
+                    bands: BandGains::default(),
+                },
+                CustomPreset {
+                    id: 6,
+                    name: Some(String::new()),
+                    bands: BandGains::default(),
+                },
+                CustomPreset {
+                    id: 4,
+                    name: Some("  abc  ".into()),
+                    bands: BandGains::default(),
+                },
+                CustomPreset {
+                    id: 5,
+                    name: Some(format!("{a31}  tail")),
+                    bands: BandGains::default(),
+                },
+            ],
+            ..EqSettings::default()
+        };
+        normalize_eq(&mut eq);
+        assert_eq!(eq.preset, "custom:0");
+        assert_eq!(
+            eq.bands,
+            BandGains([1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0])
+        );
+        assert_eq!(
+            eq.custom_presets[0].name.as_deref(),
+            Some(chinese_32.as_str())
+        );
+        assert_eq!(
+            eq.custom_presets[1].name.as_deref(),
+            Some(chinese_32.as_str())
+        );
+        assert_eq!(
+            eq.custom_presets[2].name.as_deref(),
+            Some(emoji_32.as_str())
+        );
+        assert_eq!(eq.custom_presets[3].name, None);
+        assert_eq!(eq.custom_presets[4].name.as_deref(), Some("abc"));
+        assert_eq!(eq.custom_presets[5].name.as_deref(), Some(a31.as_str()));
+        assert_eq!(eq.custom_presets[6].name, None);
+    }
+
+    #[test]
+    fn normalize_eq_next_custom_id_monotonic_and_saturating() {
+        let cases = [
+            (0u32, 0u32, 1u32),
+            (0, 5, 6),
+            (10, 5, 10),
+            (5, 5, 6),
+            (u32::MAX, 5, u32::MAX),
+            (1, u32::MAX, u32::MAX),
+        ];
+        for (next, max_id, expected) in cases {
+            let mut eq = EqSettings {
+                custom_presets: vec![CustomPreset {
+                    id: max_id,
+                    name: None,
+                    bands: BandGains::default(),
+                }],
+                next_custom_id: next,
+                ..EqSettings::default()
+            };
+            normalize_eq(&mut eq);
+            assert_eq!(eq.next_custom_id, expected, "next={next}, max_id={max_id}");
+        }
+
+        let mut eq = EqSettings {
+            custom_presets: vec![CustomPreset {
+                id: 5,
+                name: None,
+                bands: BandGains::default(),
+            }],
+            next_custom_id: 6,
+            ..EqSettings::default()
+        };
+        eq.delete_custom(5);
+        assert_eq!(eq.next_custom_id, 6, "删除最高 id 不降 next_custom_id");
+    }
+
+    #[test]
+    fn allocate_custom_id_boundaries() {
+        let mut eq = EqSettings::default();
+        assert_eq!(eq.allocate_custom_id(), Some(1));
+        assert_eq!(eq.next_custom_id, 2);
+        assert_eq!(eq.allocate_custom_id(), Some(2));
+        assert_eq!(eq.next_custom_id, 3);
+
+        let mut eq = EqSettings {
+            next_custom_id: u32::MAX,
+            ..EqSettings::default()
+        };
+        assert_eq!(eq.allocate_custom_id(), Some(u32::MAX));
+        assert_eq!(eq.next_custom_id, u32::MAX);
+        eq.custom_presets.push(CustomPreset {
+            id: u32::MAX,
+            name: None,
+            bands: BandGains::default(),
+        });
+        assert_eq!(eq.allocate_custom_id(), None);
+
+        let mut eq = EqSettings {
+            custom_presets: vec![CustomPreset {
+                id: u32::MAX,
+                name: None,
+                bands: BandGains::default(),
+            }],
+            ..EqSettings::default()
+        };
+        normalize_eq(&mut eq);
+        assert_eq!(eq.next_custom_id, u32::MAX);
+        assert_eq!(eq.allocate_custom_id(), None);
+    }
+
+    #[test]
+    fn save_custom_limits_and_behavior() {
+        let mut eq = EqSettings::default();
+        eq.enabled = true;
+        eq.bands = BandGains([1.0, 0.5, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]);
+        let id = eq.save_custom().expect("应能保存");
+        assert_eq!(id, 1);
+        assert_eq!(eq.preset, "custom:1");
+        assert!(eq.enabled, "保存不改开关");
+        assert_eq!(eq.custom_presets.len(), 1);
+        assert_eq!(eq.custom_presets[0].id, 1);
+        assert_eq!(eq.custom_presets[0].name, None);
+        assert_eq!(eq.custom_presets[0].bands, eq.bands);
+
+        let second = eq.save_custom().expect("应能再保存");
+        assert_eq!(second, 2);
+        assert_eq!(eq.custom_presets.len(), 2);
+        assert_eq!(eq.preset, "custom:2");
+
+        eq.bands = BandGains::default();
+        let flat_id = eq.save_custom().expect("平直曲线也能保存");
+        assert_eq!(flat_id, 3);
+        assert_eq!(eq.custom_presets[2].bands, BandGains::default());
+
+        let mut full = EqSettings::default();
+        for _ in 0..MAX_CUSTOM_PRESETS {
+            assert!(full.save_custom().is_some());
+        }
+        assert_eq!(full.custom_presets.len(), MAX_CUSTOM_PRESETS);
+        let next_before = full.next_custom_id;
+        assert_eq!(full.save_custom(), None);
+        assert_eq!(full.next_custom_id, next_before, "满 20 条不消耗编号");
+
+        let mut exhausted = EqSettings {
+            next_custom_id: u32::MAX,
+            ..EqSettings::default()
+        };
+        assert_eq!(exhausted.save_custom(), Some(u32::MAX));
+        assert_eq!(exhausted.save_custom(), None);
+        assert_eq!(exhausted.custom_presets.len(), 1);
+    }
+
+    #[test]
+    fn model_methods_set_band_select_and_reset() {
+        let mut eq = EqSettings::default();
+        eq.set_enabled(true);
+        assert!(eq.enabled);
+        eq.set_enabled(false);
+        assert!(!eq.enabled);
+
+        eq.set_band(0, 3.26);
+        assert_eq!(eq.bands[0], 3.5);
+        assert_eq!(eq.preset, "custom");
+        eq.set_band(1, -0.25);
+        assert_eq!(eq.bands[1], -0.5);
+        eq.set_band(2, f32::NAN);
+        assert_eq!(eq.bands[2], 0.0);
+        eq.set_band(3, -0.0);
+        assert_eq!(eq.bands[3], 0.0);
+        assert!(eq.bands[3].is_sign_positive());
+        eq.set_band(99, 6.0);
+        assert_eq!(eq.preset, "custom");
+
+        let mut eq = EqSettings::default();
+        assert!(eq.select_builtin("rock"));
+        assert_eq!(eq.preset, "rock");
+        assert_eq!(eq.bands, builtin_preset("rock").unwrap().bands);
+        assert!(!eq.select_builtin("nope"));
+        assert_eq!(eq.preset, "rock");
+
+        let custom_bands = BandGains([1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]);
+        eq.custom_presets.push(CustomPreset {
+            id: 7,
+            name: None,
+            bands: custom_bands,
+        });
+        assert!(eq.select_custom(7));
+        assert_eq!(eq.preset, "custom:7");
+        assert_eq!(eq.bands, custom_bands);
+        assert!(!eq.select_custom(99));
+        assert_eq!(eq.preset, "custom:7");
+
+        eq.enabled = true;
+        eq.reset_flat();
+        assert_eq!(eq.preset, "flat");
+        assert!(eq.bands.is_all_zero());
+        assert!(eq.enabled, "恢复平直保留开关");
+        assert_eq!(eq.custom_presets.len(), 1, "恢复平直保留自定义预设");
+    }
+
+    #[test]
+    fn delete_custom_fallback() {
+        let zero = BandGains::default();
+        let nonzero = BandGains([1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]);
+
+        let mut eq = EqSettings {
+            enabled: true,
+            preset: "custom:1".into(),
+            bands: zero,
+            custom_presets: vec![
+                CustomPreset {
+                    id: 1,
+                    name: None,
+                    bands: zero,
+                },
+                CustomPreset {
+                    id: 2,
+                    name: None,
+                    bands: nonzero,
+                },
+            ],
+            next_custom_id: 3,
+        };
+        eq.delete_custom(1);
+        assert_eq!(eq.preset, "flat", "当前自定义预设全零，删除后回平直");
+        assert!(eq.bands.is_all_zero(), "保留曲线");
+        assert!(eq.enabled, "保留开关");
+        assert_eq!(eq.custom_presets.len(), 1);
+        assert_eq!(eq.next_custom_id, 3, "next_custom_id 不降");
+
+        let mut eq = EqSettings {
+            enabled: true,
+            preset: "custom:2".into(),
+            bands: nonzero,
+            custom_presets: vec![
+                CustomPreset {
+                    id: 1,
+                    name: None,
+                    bands: zero,
+                },
+                CustomPreset {
+                    id: 2,
+                    name: None,
+                    bands: nonzero,
+                },
+            ],
+            next_custom_id: 3,
+        };
+        eq.delete_custom(2);
+        assert_eq!(eq.preset, "custom", "当前自定义预设非全零，删除后回自定义");
+        assert_eq!(eq.bands, nonzero);
+        assert_eq!(eq.custom_presets.len(), 1);
+
+        let mut eq = EqSettings {
+            preset: "custom:1".into(),
+            bands: nonzero,
+            custom_presets: vec![
+                CustomPreset {
+                    id: 1,
+                    name: None,
+                    bands: nonzero,
+                },
+                CustomPreset {
+                    id: 2,
+                    name: None,
+                    bands: zero,
+                },
+            ],
+            next_custom_id: 3,
+            ..EqSettings::default()
+        };
+        eq.delete_custom(2);
+        assert_eq!(eq.preset, "custom:1", "删非当前不改 preset");
+        assert_eq!(eq.custom_presets.len(), 1);
+
+        eq.delete_custom(99);
+        assert_eq!(eq.preset, "custom:1", "删不存在无操作");
+        assert_eq!(eq.custom_presets.len(), 1);
+    }
+
+    #[test]
+    fn normalize_eq_is_idempotent_and_roundtrips() {
+        let mut eq = EqSettings {
+            enabled: true,
+            preset: " CUSTOM:03 ".into(),
+            bands: BandGains([0.3, 99.0, -99.0, 0.25, -0.25, 0.0, 0.0, 0.0, 0.0, 0.0]),
+            custom_presets: vec![
+                CustomPreset {
+                    id: 3,
+                    name: Some("  My Curve  ".into()),
+                    bands: BandGains([1.2, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]),
+                },
+                CustomPreset {
+                    id: 3,
+                    name: Some("dup".into()),
+                    bands: BandGains([2.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]),
+                },
+                CustomPreset {
+                    id: 4,
+                    name: Some("my curve".into()),
+                    bands: BandGains([3.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]),
+                },
+            ],
+            next_custom_id: 0,
+        };
+        normalize_eq(&mut eq);
+        let once = eq.clone();
+        normalize_eq(&mut eq);
+        assert_eq!(eq, once, "normalize_eq 应幂等");
+
+        let json = serde_json::to_string(&eq).unwrap();
+        let mut roundtrip: EqSettings = serde_json::from_str(&json).unwrap();
+        normalize_eq(&mut roundtrip);
+        assert_eq!(roundtrip, eq, "序列化往返后归一化结果一致");
+
+        let custom = CustomPreset {
+            id: 9,
+            name: None,
+            bands: BandGains::default(),
+        };
+        let custom_json = serde_json::to_string(&custom).unwrap();
+        assert!(custom_json.contains(r#""name":null"#));
+        let custom_roundtrip: CustomPreset = serde_json::from_str(&custom_json).unwrap();
+        assert_eq!(custom_roundtrip, custom);
+    }
+
+    #[test]
+    fn svf_magnitude_matches_rbj() {
+        let sample_rates = [8000u32, 16000, 24000, 32000, 44100, 48000, 96000, 192000];
+        let gains: Vec<f64> = (-24..=24).map(|step| f64::from(step) * 0.5).collect();
+        for sample_rate in sample_rates {
+            let fs = f64::from(sample_rate);
+            let freqs = [20.0, 100.0, 1000.0, 5000.0, 20000.0f64.min(fs / 2.0 * 0.99)];
+            for (index, f0) in BAND_FREQUENCIES_HZ.iter().enumerate() {
+                if !is_band_active(*f0, sample_rate) {
+                    continue;
+                }
+                for &gain in &gains {
+                    for &freq in &freqs {
+                        let svf = peaking_magnitude_db(*f0, gain, sample_rate, freq);
+                        let rbj = rbj_peaking_db(*f0, gain, fs, freq);
+                        assert!(
+                            (svf - rbj).abs() <= 1e-6,
+                            "fs={sample_rate} band={index} f0={f0} gain={gain} freq={freq}: svf={svf} rbj={rbj}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn single_band_plus_six_center_is_six_db() {
+        for sample_rate in [44100u32, 48000, 96000, 192000] {
+            let db = peaking_magnitude_db(1000.0, 6.0, sample_rate, 1000.0);
+            assert!(
+                (db - 6.0).abs() < 1e-9,
+                "fs={sample_rate}: 中心增益应为 6.000 dB，实际 {db}"
+            );
+        }
+    }
+
+    #[test]
+    fn auto_preamp_expected_values() {
+        let expected_48k = [
+            ("flat", 0.0f32),
+            ("pop", -2.7),
+            ("rock", -3.9),
+            ("classical", -3.3),
+            ("bass_boost", -6.4),
+            ("vocal_boost", -5.0),
+            ("jazz", -3.3),
+            ("electronic", -4.5),
+            ("treble_boost", -6.9),
+        ];
+        for (id, expected) in expected_48k {
+            let bands = builtin_preset(id).unwrap().bands;
+            approx(auto_preamp_db(&bands, 48000), expected);
+        }
+
+        let single_six = BandGains([0.0, 0.0, 0.0, 0.0, 0.0, 6.0, 0.0, 0.0, 0.0, 0.0]);
+        approx(auto_preamp_db(&single_six, 48000), -7.0);
+
+        let ten_twelve = BandGains([12.0; BAND_COUNT]);
+        approx(auto_preamp_db(&ten_twelve, 48000), -19.4);
+        approx64(peak_gain_db(&ten_twelve, 48000), 18.406, 0.01);
+
+        let treble = builtin_preset("treble_boost").unwrap().bands;
+        approx(auto_preamp_db(&treble, 8000), -3.1);
+        approx(auto_preamp_db(&treble, 16000), -4.7);
+        approx(auto_preamp_db(&treble, 24000), -5.8);
+        approx(auto_preamp_db(&treble, 32000), -5.9);
+
+        let pop = builtin_preset("pop").unwrap().bands;
+        approx(auto_preamp_db(&pop, 8000), -2.1);
+        approx(auto_preamp_db(&pop, 16000), -2.1);
+
+        let vocal = builtin_preset("vocal_boost").unwrap().bands;
+        approx(auto_preamp_db(&vocal, 8000), -4.7);
+
+        let bass = builtin_preset("bass_boost").unwrap().bands;
+        approx(auto_preamp_db(&bass, 8000), -6.4);
+
+        approx64(peak_gain_db(&treble, 8000), 2.056, 0.01);
+        approx64(peak_gain_db(&treble, 16000), 3.731, 0.01);
+        approx64(peak_gain_db(&treble, 24000), 4.754, 0.01);
+        approx64(peak_gain_db(&treble, 32000), 4.948, 0.01);
+        approx64(peak_gain_db(&pop, 8000), 1.081, 0.01);
+        approx64(peak_gain_db(&pop, 16000), 1.081, 0.01);
+        approx64(peak_gain_db(&vocal, 8000), 3.715, 0.01);
+
+        let all_cut = BandGains([-6.0; BAND_COUNT]);
+        approx(auto_preamp_db(&all_cut, 48000), -1.0);
+
+        let all_bypass = BandGains([0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 8.0, 6.0]);
+        approx(auto_preamp_db(&all_bypass, 8000), 0.0);
+
+        approx(
+            applied_preamp_db(false, &builtin_preset("rock").unwrap().bands, 48000),
+            0.0,
+        );
+        approx(
+            applied_preamp_db(true, &builtin_preset("rock").unwrap().bands, 48000),
+            -3.9,
+        );
+        approx(auto_preamp_db(&BandGains::default(), 48000), 0.0);
+    }
+
+    #[test]
+    fn peaking_magnitude_bypass_and_zero_gain() {
+        assert_eq!(peaking_magnitude_db(16000.0, 6.0, 8000, 1000.0), 0.0);
+        assert_eq!(peaking_magnitude_db(1000.0, 0.0, 48000, 1000.0), 0.0);
+        assert_eq!(peaking_magnitude_db(1000.0, 6.0, 0, 1000.0), 0.0);
+        assert_eq!(peaking_magnitude_db(1000.0, 6.0, 48000, 0.0), 0.0);
+        assert_eq!(peaking_magnitude_db(1000.0, 6.0, 48000, 24000.0), 0.0);
+    }
+}

@@ -933,6 +933,36 @@ mod tests {
     }
 
     #[test]
+    fn sign_out_preserves_eq() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        let mut settings = Settings {
+            cookie: "sessionid_ss=old".into(),
+            ..Settings::default()
+        };
+        settings.eq.enabled = true;
+        settings.eq.preset = "rock".into();
+        settings.eq.bands = crate::eq::builtin_preset("rock").unwrap().bands;
+        settings.eq.custom_presets.push(crate::eq::CustomPreset {
+            id: 1,
+            name: Some("My Curve".into()),
+            bands: crate::eq::BandGains([1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]),
+        });
+        settings.eq.next_custom_id = 2;
+        settings.save_to(&path).unwrap();
+
+        let writer = SettingsWriter::new(path.clone());
+        assert_eq!(
+            block_on(writer.sign_out(settings.clone(), "sessionid_ss=old".into())),
+            Ok(SignOut::Done)
+        );
+        let reloaded: Settings =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(reloaded.cookie, "");
+        assert_eq!(reloaded.eq, settings.eq, "登出只摘 Cookie，EQ 保留");
+    }
+
+    #[test]
     fn sign_out_failure_keeps_the_reason() {
         let (writer, _log) = writer_with(recording(true));
         let outcome = block_on(writer.sign_out(Settings::default(), "old-cookie".into()));

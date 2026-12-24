@@ -20,6 +20,7 @@ crates/sodam-core/src/   领域层：配置 / 会话 / 队列 / 音乐库 / 播�
   cover.rs               封面缩略图 / 原图状态（纯状态机，不碰磁盘）
   deadline.rs            ureq 请求的 DNS 级时限：DeadlineResolver + 可限时的阻塞辅助线程
   decode.rs              远端字节的解码闸门：宽高 4096 / 输出缓冲预算（尽力而为）256 MiB / SVG 尺寸上限
+  eq.rs                  EQ 模型、预设曲线、归一化与自动前级（纯函数）
   session.rs             配置 → libresoda Soda（Cookie、签名器、音质）
   library.rs             推荐、听歌模式、搜索、歌单、收藏、艺人/专辑数据
   models.rs              TrackItem / PlaylistItem / ArtistItem / AlbumItem / SceneItem
