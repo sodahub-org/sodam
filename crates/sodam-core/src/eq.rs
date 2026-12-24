@@ -1369,10 +1369,11 @@ where
             if inner_len == Some(0) {
                 return Some(pending);
             }
-            if let Some(frame_len) = self.frame_span_len {
-                if frame_len > 0 && inner_len != Some(frame_len) {
-                    return Some(frame_len);
-                }
+            if let Some(frame_len) = self
+                .frame_span_len
+                .filter(|len| *len > 0 && inner_len != Some(*len))
+            {
+                return Some(frame_len);
             }
             return inner_len.or(Some(pending));
         }
@@ -2633,9 +2634,11 @@ mod tests {
     fn eq_source_rock_net_gain_at_1k() {
         let rock = builtin_preset("rock").unwrap().bands;
         let control = Arc::new(EqControl::new());
-        let mut eq = EqSettings::default();
-        eq.enabled = true;
-        eq.bands = rock;
+        let eq = EqSettings {
+            enabled: true,
+            bands: rock,
+            ..EqSettings::default()
+        };
         control.set_eq(&eq);
         let rate = 48_000u32;
         let frames = rate as usize;
@@ -3318,7 +3321,7 @@ mod tests {
         let expected: [f64; BAND_COUNT] = [12.0, -12.0, 0.5, -0.5, 1.0, -1.0, 0.0, 0.0, 0.0, 12.0];
         for (index, value) in expected.iter().enumerate() {
             assert!(
-                (gains[index] - f64::from(*value)).abs() < 1e-12,
+                (gains[index] - *value).abs() < 1e-12,
                 "band {index}: {}",
                 gains[index]
             );
@@ -3364,9 +3367,11 @@ mod tests {
     #[test]
     fn eq_control_generation_prevents_stale_readback() {
         let control = Arc::new(EqControl::new());
-        let mut rock = EqSettings::default();
-        rock.enabled = true;
-        rock.bands = builtin_preset("rock").unwrap().bands;
+        let rock = EqSettings {
+            enabled: true,
+            bands: builtin_preset("rock").unwrap().bands,
+            ..EqSettings::default()
+        };
         control.set_eq(&rock);
         let source1 = EqSource::new(samples_source(vec![0.0; 64], 1, 48_000), control.clone());
         let gen1 = source1.generation;
@@ -3374,9 +3379,11 @@ mod tests {
         assert_eq!(snap1.decoder_sample_rate, 48_000);
         assert!((snap1.applied_preamp_db + 3.9).abs() < 1e-6);
 
-        let mut pop = EqSettings::default();
-        pop.enabled = true;
-        pop.bands = builtin_preset("pop").unwrap().bands;
+        let pop = EqSettings {
+            enabled: true,
+            bands: builtin_preset("pop").unwrap().bands,
+            ..EqSettings::default()
+        };
         control.set_eq(&pop);
         let source2 = EqSource::new(samples_source(vec![0.0; 64], 1, 44_100), control.clone());
         let gen2 = source2.generation;
