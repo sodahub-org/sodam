@@ -1352,13 +1352,11 @@ impl Root {
     pub fn select_eq_builtin(&mut self, id: &str, cx: &mut Context<Self>) {
         let was_enabled = self.settings.eq.enabled;
         let was_custom = self.settings.eq.preset == "custom";
-        if !self.settings.eq.select_builtin(id) {
+        let Some(preset) = self.settings.eq.select_builtin(id) else {
             return;
-        }
+        };
         self.settings.eq.set_enabled(true);
-        let label = sodam_core::eq::preset_label_key(id)
-            .map(|key| self.tr(key).to_string())
-            .unwrap_or_else(|| id.to_string());
+        let label = self.tr(preset.label_key).to_string();
         let message = match (was_enabled, was_custom) {
             (true, false) => self.localized("已切换到预设：{}", &[label]),
             (true, true) => self.localized("已切换到预设：{}（未保存的修改已丢弃）", &[label]),
@@ -6333,6 +6331,7 @@ impl Root {
     ///   不断，下一次取流/搜索/上报用新值；Cookie 变更视为换身份；
     /// * 其余（搜索历史、titlebar 等）——随 `settings` 整体替换自然生效。
     fn apply_external_settings(&mut self, mut incoming: Settings, cx: &mut Context<Self>) {
+        // 热重载的 Loaded 分支已在 try_load_from 归一；这里再归一一次，防直接调用或未来新入口传入未归一数据。
         sodam_core::eq::normalize_eq(&mut incoming.eq);
         let old = self.settings.clone();
 
@@ -9176,21 +9175,6 @@ mod queue_switch_callback_tests {
         }
     }
 
-    /// 引擎控制块里的 EQ 参数是否已经跟上 `root.settings.eq`。
-    fn engine_eq_follows_settings(root: &Root) -> bool {
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
-        loop {
-            let (enabled, gains) = root.engine.eq_control_params();
-            if enabled == root.settings.eq.enabled && gains == root.settings.eq.bands.0 {
-                return true;
-            }
-            if std::time::Instant::now() >= deadline {
-                return false;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(5));
-        }
-    }
-
     fn status_text(root: &Root) -> Option<String> {
         root.status_line
             .visible(std::time::Instant::now())
@@ -9199,7 +9183,7 @@ mod queue_switch_callback_tests {
 
     fn rock_eq() -> sodam_core::eq::EqSettings {
         let mut eq = sodam_core::eq::EqSettings::default();
-        assert!(eq.select_builtin("rock"));
+        assert!(eq.select_builtin("rock").is_some());
         eq
     }
 
@@ -9218,7 +9202,10 @@ mod queue_switch_callback_tests {
                 root.settings.eq.bands,
                 sodam_core::eq::builtin_preset("rock").unwrap().bands
             );
-            assert!(engine_eq_follows_settings(root));
+            assert_eq!(
+                root.engine.eq_control_params(),
+                (root.settings.eq.enabled, root.settings.eq.bands.0)
+            );
             assert_eq!(status_text(root).as_deref(), Some("已开启均衡器"));
 
             root.set_eq_enabled(false, cx);
@@ -9229,7 +9216,10 @@ mod queue_switch_callback_tests {
                 sodam_core::eq::builtin_preset("rock").unwrap().bands,
                 "关闭只改开关，保留曲线"
             );
-            assert!(engine_eq_follows_settings(root));
+            assert_eq!(
+                root.engine.eq_control_params(),
+                (root.settings.eq.enabled, root.settings.eq.bands.0)
+            );
             assert_eq!(
                 status_text(root).as_deref(),
                 Some("已关闭均衡器（曲线保留）")
@@ -9247,7 +9237,10 @@ mod queue_switch_callback_tests {
             assert!(root.settings.eq.enabled, "平直 chip 也要自动开启");
             assert_eq!(root.settings.eq.preset, "flat");
             assert!(root.settings.eq.bands.is_all_zero());
-            assert!(engine_eq_follows_settings(root));
+            assert_eq!(
+                root.engine.eq_control_params(),
+                (root.settings.eq.enabled, root.settings.eq.bands.0)
+            );
             assert_eq!(
                 status_text(root).as_deref(),
                 Some("已开启均衡器并切换到预设：平直")
@@ -9261,7 +9254,10 @@ mod queue_switch_callback_tests {
                 root.settings.eq.bands,
                 sodam_core::eq::builtin_preset("rock").unwrap().bands
             );
-            assert!(engine_eq_follows_settings(root));
+            assert_eq!(
+                root.engine.eq_control_params(),
+                (root.settings.eq.enabled, root.settings.eq.bands.0)
+            );
             assert_eq!(
                 status_text(root).as_deref(),
                 Some("已开启均衡器并切换到预设：摇滚")
@@ -9317,7 +9313,10 @@ mod queue_switch_callback_tests {
                 vec![custom],
                 "恢复平直保留自定义预设"
             );
-            assert!(engine_eq_follows_settings(root));
+            assert_eq!(
+                root.engine.eq_control_params(),
+                (root.settings.eq.enabled, root.settings.eq.bands.0)
+            );
             assert_eq!(status_text(root).as_deref(), Some("已恢复平直"));
 
             root.reset_eq_flat(cx);
@@ -9355,7 +9354,10 @@ mod queue_switch_callback_tests {
                 sodam_core::eq::builtin_preset("rock").unwrap().bands
             );
             assert!(root.settings.eq.enabled);
-            assert!(engine_eq_follows_settings(root));
+            assert_eq!(
+                root.engine.eq_control_params(),
+                (root.settings.eq.enabled, root.settings.eq.bands.0)
+            );
         });
     }
 
@@ -9376,9 +9378,8 @@ mod queue_switch_callback_tests {
             r#"{"eq":{"enabled":true,"preset":"rock","bands":[0,0,0,0,0,0,0,0,0,0]}}"#,
         )
         .unwrap();
-        let root = cx.new(|cx| {
-            Root::build_with_path(cx, path, sodam_core::audio::PlaybackEngine::with_no_device)
-        });
+        let root =
+            cx.new(|cx| Root::build(cx, path, sodam_core::audio::PlaybackEngine::with_no_device));
         theme::set_theme(ThemeKind::Dark);
         cx.update_entity(&root, |root, _cx| {
             let (enabled, gains) = root.engine.eq_control_params();
@@ -9390,6 +9391,7 @@ mod queue_switch_callback_tests {
             );
             assert_eq!(root.settings.eq.preset, "rock");
         });
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// 一次性弹窗焦点标记：打开置位、取消/关闭复位；漏一处就会出现「弹窗开着但 Esc 收不到」。

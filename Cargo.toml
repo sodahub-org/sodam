@@ -17,6 +17,7 @@ authors = ["sodahub-org"]
 disallowed_methods = "deny"
 
 [workspace.dependencies]
+sodam-core = { path = "crates/sodam-core" }
 # sodahub-org/gpui：fork 自 sonorahq/gpui（Zed gpui 新代码库），
 # sonora 的丝滑滚动（Glide + Scroller + 自绘滚动条）就建立在它之上。
 gpui = { git = "https://github.com/sodahub-org/gpui", rev = "d9a82ba", default-features = false, features = ["font-kit", "wayland", "x11"] }

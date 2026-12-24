@@ -394,13 +394,11 @@ impl EqSettings {
         }
     }
 
-    pub fn select_builtin(&mut self, id: &str) -> bool {
-        let Some(preset) = builtin_preset(id) else {
-            return false;
-        };
+    pub fn select_builtin(&mut self, id: &str) -> Option<&'static BuiltinPreset> {
+        let preset = builtin_preset(id)?;
         self.bands = preset.bands;
         self.preset = preset.id.to_string();
-        true
+        Some(preset)
     }
 
     pub fn select_custom(&mut self, id: u32) -> bool {
@@ -690,12 +688,17 @@ impl EqControl {
 
     #[cfg(test)]
     fn load_params(&self) -> (bool, [f64; BAND_COUNT]) {
-        Self::decode_params(self.load_packed())
+        let (enabled, gains) = self.control_params();
+        let mut out = [0.0f64; BAND_COUNT];
+        for (slot, gain) in out.iter_mut().zip(gains.iter()) {
+            *slot = f64::from(*gain);
+        }
+        (enabled, out)
     }
 
     /// 读回控制块里的 `enabled` 与 10 段增益；测试专用，不参与音频链路。
     #[cfg(any(test, feature = "test-support"))]
-    pub fn control_params(&self) -> (bool, [f32; BAND_COUNT]) {
+    pub(crate) fn control_params(&self) -> (bool, [f32; BAND_COUNT]) {
         let (enabled, gains) = Self::decode_params(self.load_packed());
         let mut out = [0.0f32; BAND_COUNT];
         for (slot, gain) in out.iter_mut().zip(gains.iter()) {
@@ -2082,14 +2085,14 @@ mod tests {
         assert!(eq.bands[3].is_sign_positive());
 
         let mut eq = EqSettings::default();
-        assert!(eq.select_builtin("rock"));
+        assert!(eq.select_builtin("rock").is_some());
         assert_eq!(eq.preset, "rock");
         assert_eq!(eq.bands, builtin_preset("rock").unwrap().bands);
         let rock_bands = eq.bands;
         eq.set_band(99, 6.0);
         assert_eq!(eq.preset, "rock", "越界不改 preset");
         assert_eq!(eq.bands, rock_bands, "越界不改曲线");
-        assert!(!eq.select_builtin("nope"));
+        assert!(eq.select_builtin("nope").is_none());
         assert_eq!(eq.preset, "rock");
 
         let custom_bands = BandGains([1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]);

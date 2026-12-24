@@ -18,7 +18,7 @@ workspace = true
 
 [dependencies]
 # 应用需要 Linux 原生 PipeWire 输出；库 crate 保持零系统依赖默认。
-sodam-core = { path = "../sodam-core", features = ["pipewire"] }
+sodam-core = { workspace = true, features = ["pipewire"] }
 anyhow.workspace = true
 sys-locale.workspace = true
 gpui.workspace = true
@@ -54,7 +54,7 @@ raw-window-handle = "0.6"
 [dev-dependencies]
 gpui = { workspace = true, features = ["test-support"] }
 # 测试读回 EQ 控制块：确认启动 / 热重载把配置推给了引擎。
-sodam-core = { path = "../sodam-core", features = ["test-support"] }
+sodam-core = { workspace = true, features = ["test-support"] }
 # 与 gpui 依赖树同版本（lockfile 已锁），测试进程加载时先把环境指进沙箱。
 ctor = "1.0.13"
 

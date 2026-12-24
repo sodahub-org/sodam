@@ -1,21 +1,11 @@
 //! 设置页「音效」分区：均衡器开关、9 个内置预设 chips、180px 响应曲线与自动前级显示。
 //!
-//! 本刀只做壳子与非拖动交互（开关 / 预设 / 恢复平直）；canvas 拖动与自定义预设
-//! 分别在后续刀接入。
+//! 当前只提供开关、内置预设与恢复平直；canvas 拖动与自定义预设尚未接入。
 
-use super::settings::small_button;
+use super::settings::{cache_hint_line, small_button};
 use super::*;
 use crate::ui::eq::{band_opacity, bypassed_bands, canvas_box, preamp_display};
 use sodam_core::eq::{BAND_COUNT, BAND_LABELS, BUILTIN_PRESETS};
-
-fn hint_line(text: impl Into<String>) -> AnyElement {
-    let text: String = text.into();
-    div()
-        .text_size(theme::Text::Tiny.size())
-        .text_color(theme::text_faint())
-        .child(text)
-        .into_any_element()
-}
 
 fn chip_base(selected: bool) -> gpui::Div {
     div()
@@ -40,7 +30,7 @@ fn chip_base(selected: bool) -> gpui::Div {
 
 pub(crate) fn section(root: &mut Root, cx: &mut Context<Root>) -> AnyElement {
     let bands = root.settings.eq.bands;
-    let snapshot = root.engine.snapshot();
+    let (track_id, _) = root.engine.quality_state();
     let eq_snapshot = root.engine.eq_snapshot();
     let curve = root
         .eq_curve_cache
@@ -54,16 +44,14 @@ pub(crate) fn section(root: &mut Root, cx: &mut Context<Root>) -> AnyElement {
         .filter(|(_, dim)| **dim)
         .map(|(index, _)| BAND_LABELS[index])
         .collect();
-    let preamp = preamp_display(eq, &snapshot, eq_snapshot, root.pending_track.is_some());
-    let disabled_hint = (!enabled).then(|| root.tr("均衡器已关闭；开启后可调节曲线").to_string());
+    let preamp = preamp_display(eq, &track_id, eq_snapshot, root.pending_track.is_some());
+    let disabled_hint = (!enabled).then(|| root.tr("均衡器已关闭"));
     let bypass_hint = (!bypass_labels.is_empty())
         .then(|| root.localized("当前采样率下 {} 段不生效", &[bypass_labels.join(" / ")]));
     let reference_hint = curve
         .reference_rate
-        .then(|| root.tr("曲线按 48 kHz 参考采样率示意").to_string());
-    let clipped_hint = curve
-        .clipped
-        .then(|| root.tr("曲线超出 ±12 dB 显示范围").to_string());
+        .then(|| root.tr("曲线按 48 kHz 参考采样率示意"));
+    let clipped_hint = curve.clipped.then(|| root.tr("曲线超出 ±12 dB 显示范围"));
 
     let reset_button = small_button("eq-reset-flat", root.tr("恢复平直").to_string()).on_click(
         cx.listener(|root, _event: &ClickEvent, _window, cx| {
@@ -179,7 +167,7 @@ pub(crate) fn section(root: &mut Root, cx: &mut Context<Root>) -> AnyElement {
                                 .child(switch),
                         ),
                 )
-                .child(hint_line(
+                .child(cache_hint_line(
                     root.tr("只把当前 10 段归零，保留开关状态和自定义预设"),
                 )),
         )
@@ -207,7 +195,7 @@ pub(crate) fn section(root: &mut Root, cx: &mut Context<Root>) -> AnyElement {
                         .text_color(theme::text_muted())
                         .child(root.localized("当前曲目自动前级 {}", &[preamp])),
                 )
-                .child(hint_line(
+                .child(cache_hint_line(
                     root.tr("自动前级按当前曲线峰值预留 1 dB 余量，降低削波风险"),
                 )),
         )
@@ -218,13 +206,11 @@ pub(crate) fn section(root: &mut Root, cx: &mut Context<Root>) -> AnyElement {
                 .gap(px(theme::space::XS))
                 .child(canvas_box(bands, curve, enabled, bypassed))
                 .child(div().flex().flex_row().w_full().children(labels))
-                .children(disabled_hint.map(hint_line))
-                .children(bypass_hint.map(hint_line))
-                .children(reference_hint.map(hint_line))
-                .children(clipped_hint.map(hint_line))
-                .child(hint_line(
-                    root.tr("竖条是各段增益，曲线是合成频响；拖动竖条调节"),
-                )),
+                .children(disabled_hint.map(cache_hint_line))
+                .children(bypass_hint.map(cache_hint_line))
+                .children(reference_hint.map(cache_hint_line))
+                .children(clipped_hint.map(cache_hint_line))
+                .child(cache_hint_line(root.tr("竖条是各段增益，曲线是合成频响"))),
         )
         .into_any_element()
 }

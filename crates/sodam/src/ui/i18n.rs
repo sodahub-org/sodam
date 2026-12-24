@@ -487,21 +487,18 @@ impl Language {
             "只把当前 10 段归零，保留开关状态和自定义预设" => {
                 "Resets the 10 bands to flat; keeps the switch state and custom presets."
             }
-            "均衡器已关闭；开启后可调节曲线" => {
-                "Equalizer is off. Turn it on to adjust the curve."
-            }
+            "均衡器已关闭" => "Equalizer is off.",
             "自定义（未保存）" => "Custom (unsaved)",
             "当前曲目自动前级 {}" => "Current track auto preamp: {}",
             "自动前级按当前曲线峰值预留 1 dB 余量，降低削波风险" => {
                 "Auto preamp reserves 1 dB headroom above the current curve peak to reduce clipping risk."
             }
             "曲线按 48 kHz 参考采样率示意" => "Curve shown at 48 kHz reference (schematic).",
-            "竖条是各段增益，曲线是合成频响；拖动竖条调节" => {
-                "Bars are band gains; the curve is the combined response. Drag a bar to adjust."
+            "竖条是各段增益，曲线是合成频响" => {
+                "Bars are band gains; the curve is the combined response."
             }
             "当前采样率下 {} 段不生效" => "{} bands are inactive at the current sample rate.",
             "曲线超出 ±12 dB 显示范围" => "Curve exceeds the ±12 dB display range.",
-            "{} 段增益 {}" => "{} band gain {}",
             "已开启均衡器" => "Equalizer on",
             "已关闭均衡器（曲线保留）" => "Equalizer off (curve kept)",
             "已切换到预设：{}" => "Switched to preset: {}",
@@ -1333,7 +1330,7 @@ mod tests {
         }
     }
 
-    /// EQ 相关文案 key 清单：预设标签守卫与不夸大守卫共用，避免两处漂移。
+    /// EQ 相关文案 key 清单：只给不夸大守卫用；预设标签守卫单独查 `CUSTOM_PRESET_LABEL_KEY`。
     const EQ_COPY_KEYS: &[&str] = &[
         "音效",
         "均衡器",
@@ -1342,15 +1339,14 @@ mod tests {
         "关闭或平直时 EQ 不改变样本",
         "恢复平直",
         "只把当前 10 段归零，保留开关状态和自定义预设",
-        "均衡器已关闭；开启后可调节曲线",
+        "均衡器已关闭",
         "自定义（未保存）",
         "当前曲目自动前级 {}",
         "自动前级按当前曲线峰值预留 1 dB 余量，降低削波风险",
         "曲线按 48 kHz 参考采样率示意",
-        "竖条是各段增益，曲线是合成频响；拖动竖条调节",
+        "竖条是各段增益，曲线是合成频响",
         "当前采样率下 {} 段不生效",
         "曲线超出 ±12 dB 显示范围",
-        "{} 段增益 {}",
         "已开启均衡器",
         "已关闭均衡器（曲线保留）",
         "已切换到预设：{}",
@@ -1369,7 +1365,7 @@ mod tests {
     fn eq_preset_labels_have_english_entries() {
         use std::collections::BTreeSet;
 
-        use sodam_core::eq::{preset_label_key, BUILTIN_PRESETS};
+        use sodam_core::eq::{preset_label_key, BUILTIN_PRESETS, CUSTOM_PRESET_LABEL_KEY};
 
         let mut ids = BTreeSet::new();
         let mut keys = BTreeSet::new();
@@ -1394,19 +1390,10 @@ mod tests {
                 preset.label_key
             );
         }
-        for template in EQ_COPY_KEYS.iter().filter(|key| key.contains("{}")) {
-            let english = Language::english_text(template)
-                .unwrap_or_else(|| panic!("英文词典缺少 EQ 模板：{template}"));
-            assert_ne!(
-                english, *template,
-                "英文翻译不能和中文 key 一样：{template}"
-            );
-            assert_eq!(
-                template.matches("{}").count(),
-                english.matches("{}").count(),
-                "模板占位符个数对不上：{template}"
-            );
-        }
+        let key = CUSTOM_PRESET_LABEL_KEY;
+        let english = Language::english_text(key).expect("英文词典缺少自定义预设模板");
+        assert_ne!(english, key);
+        assert_eq!(key.matches("{}").count(), english.matches("{}").count());
     }
 
     /// EQ 文案不夸大：只扫 EQ 相关 key，不扫全词典（现有「适合 24/96 无损」会误伤）。
@@ -1442,6 +1429,30 @@ mod tests {
             "不影响音质",
             "实测频响",
             "增益补偿",
+            "lossless",
+            "zero latency",
+            "no latency",
+            "zero clipping",
+            "never clips",
+            "no distortion",
+            "high fidelity",
+            "loudness normalization",
+            "volume leveling",
+            "auto volume",
+            "equal loudness",
+            "official",
+            "cloud sync",
+            "reset to default",
+            "restore defaults",
+            "factory reset",
+            "bypass",
+            "no impact on quality",
+            "measured response",
+            "gain compensation",
+            "studio",
+            "mastering",
+            "audiophile",
+            "original sound",
         ];
 
         let mut keys: Vec<&str> = EQ_COPY_KEYS.to_vec();

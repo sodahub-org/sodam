@@ -2,7 +2,7 @@
 //!
 //! 纯函数（`band_at_x` / `gain_at_y` / 量化 / 曲线点 / 自动前级文案）可直接单测；
 //! 曲线点按 `(bands, sample_rate)` 缓存在 `Root::eq_curve_cache`，避免每帧重算
-//! `tan` / `pow`。本刀 canvas 只画不拖，拖动接线在后续刀。
+//! `tan` / `pow`。canvas 目前只负责绘制，拖动交互尚未接入。
 
 use std::sync::Arc;
 
@@ -11,16 +11,15 @@ use gpui::{
     canvas, div, fill, point, px, size, AnyElement, Bounds, Corners, Edges, IntoElement, Path,
     PathBuilder, Pixels, Rgba, Window,
 };
-use sodam_core::audio::PlaybackSnapshot;
 use sodam_core::audio_config::DEFAULT_SAMPLE_RATE;
 use sodam_core::eq::{
-    is_band_active, peaking_magnitude_db, BandGains, EqSettings, EqSnapshot, BAND_COUNT,
-    BAND_FREQUENCIES_HZ, MAX_GAIN_DB, PREAMP_GRID_MAX_HZ, PREAMP_GRID_MIN_HZ,
+    is_band_active, peaking_magnitude_db, sanitize_gain, BandGains, EqSettings, EqSnapshot,
+    BAND_COUNT, BAND_FREQUENCIES_HZ, MAX_GAIN_DB, PREAMP_GRID_MAX_HZ, PREAMP_GRID_MIN_HZ,
 };
 
 use crate::ui::theme;
 
-/// canvas 高度（#426 第 5 节钉死 180px）。
+/// canvas 高度 180px，0 dB 贴中线。
 pub(crate) const CANVAS_HEIGHT: f32 = 180.0;
 /// canvas 上下各留 10px，0 dB 在中线。
 pub(crate) const CANVAS_PAD_Y: f32 = 10.0;
@@ -34,7 +33,7 @@ const THUMB_SIZE: f32 = 10.0;
 const CURVE_STROKE: f32 = 1.5;
 
 /// 指针 x 落在哪一段：10 等宽列，x 出画布返回 `None`。
-#[allow(dead_code)] // 3b 拖动接线时使用；先在这里定死几何换算
+#[cfg(test)]
 pub(crate) fn band_at_x(x: f32, left: f32, width: f32) -> Option<usize> {
     if width <= 0.0 || x < left || x > left + width {
         return None;
@@ -46,7 +45,7 @@ pub(crate) fn band_at_x(x: f32, left: f32, width: f32) -> Option<usize> {
 
 /// 指针 y 换算成增益（dB）：±12 dB、上下各 10px padding、0 dB 在中线，
 /// 钳位后按 0.5 dB 量化（half away from zero，`-0.0 → 0.0`）。
-#[allow(dead_code)] // 3b 拖动接线时使用；先在这里定死几何换算
+#[cfg(test)]
 pub(crate) fn gain_at_y(y: f32, top: f32, height: f32) -> f32 {
     let usable = (height - CANVAS_PAD_Y * 2.0).max(1.0);
     let center = top + height / 2.0;
@@ -63,18 +62,14 @@ pub(crate) fn y_for_gain(db: f32, top: f32, height: f32) -> f32 {
 }
 
 /// 量化到 0.5 dB（half away from zero），钳位 ±12 dB，`-0.0 → 0.0`。
-#[allow(dead_code)] // 3b 拖动接线时使用；先在这里定死量化规则
+#[cfg(test)]
 pub(crate) fn quantize_gain(db: f32) -> f32 {
-    if !db.is_finite() {
-        return 0.0;
-    }
-    let clamped = db.clamp(-MAX_GAIN_DB, MAX_GAIN_DB);
-    normalize_zero((clamped * 2.0).round() / 2.0)
+    sanitize_gain(f64::from(db))
 }
 
 /// 量化后的新增益与当前值不同才调用 `set_band`；同值返回 `false`，
 /// 避免点一下没动就把内置预设切成 `custom`。
-#[allow(dead_code)] // 3b 拖动接线时使用；先定死同值不切 preset 的语义
+#[cfg(test)]
 pub(crate) fn apply_band_gain(eq: &mut EqSettings, band: usize, db: f32) -> bool {
     let Some(current) = eq.bands.0.get(band).copied() else {
         return false;
@@ -114,12 +109,12 @@ pub(crate) fn bypassed_bands(sample_rate: u32) -> [bool; BAND_COUNT] {
 /// 否则显示引擎回读的 `applied_preamp_db`（0.1 dB 取整、U+2212）。
 pub(crate) fn preamp_display(
     eq: &EqSettings,
-    snapshot: &PlaybackSnapshot,
+    track_id: &str,
     eq_snapshot: EqSnapshot,
     loading: bool,
 ) -> String {
     let rate = eq_snapshot.decoder_sample_rate;
-    if snapshot.track_id.is_empty() || loading || rate == 0 {
+    if track_id.is_empty() || loading || rate == 0 {
         return "—".to_string();
     }
     let active =
@@ -133,19 +128,16 @@ pub(crate) fn preamp_display(
     format_db(eq_snapshot.applied_preamp_db)
 }
 
-fn normalize_zero(value: f32) -> f32 {
-    if value == 0.0 {
-        0.0
-    } else {
-        value
-    }
-}
-
 fn round_tenth(value: f32) -> f32 {
     if !value.is_finite() {
         return 0.0;
     }
-    normalize_zero((value * 10.0).round() / 10.0)
+    let rounded = (value * 10.0).round() / 10.0;
+    if rounded == 0.0 {
+        0.0
+    } else {
+        rounded
+    }
 }
 
 /// 自动前级 / 读数格式：0.1 dB 取整，负数用 U+2212，`-0.0 → 0.0`。
@@ -439,7 +431,7 @@ fn paint_canvas(
     }
 }
 
-/// 180px 高的 canvas：网格 + 10 根竖条 + 真实合成响应曲线；本刀只画不拖。
+/// 180px 高的 canvas：网格 + 10 根竖条 + 真实合成响应曲线；目前只负责绘制。
 pub(crate) fn eq_canvas(
     bands: BandGains,
     curve: EqCurve,
@@ -478,7 +470,7 @@ mod tests {
 
     fn eq_with(preset: &str) -> EqSettings {
         let mut eq = EqSettings::default();
-        assert!(eq.select_builtin(preset));
+        assert!(eq.select_builtin(preset).is_some());
         eq
     }
 
@@ -666,7 +658,7 @@ mod tests {
     }
 
     #[test]
-    fn curve_path_skips_bad_points_without_panicking() {
+    fn curve_path_is_none_when_any_point_is_not_finite() {
         let bounds = Bounds {
             origin: point(px(0.0), px(0.0)),
             size: size(px(300.0), px(180.0)),
@@ -682,21 +674,18 @@ mod tests {
         let mut eq = eq_with("rock");
         eq.enabled = true;
         let rock_bands = eq.bands;
-        let mut snapshot = PlaybackSnapshot::default();
-        snapshot.track_id = "track".to_string();
         let active = EqSnapshot {
             applied_preamp_db: -3.9,
             decoder_sample_rate: 48_000,
         };
-        assert_eq!(preamp_display(&eq, &snapshot, active, false), "−3.9 dB");
+        assert_eq!(preamp_display(&eq, "track", active, false), "−3.9 dB");
 
-        let no_track = PlaybackSnapshot::default();
-        assert_eq!(preamp_display(&eq, &no_track, active, false), "—");
-        assert_eq!(preamp_display(&eq, &snapshot, active, true), "—");
+        assert_eq!(preamp_display(&eq, "", active, false), "—");
+        assert_eq!(preamp_display(&eq, "track", active, true), "—");
         assert_eq!(
             preamp_display(
                 &eq,
-                &snapshot,
+                "track",
                 EqSnapshot {
                     applied_preamp_db: -3.9,
                     decoder_sample_rate: 0,
@@ -707,30 +696,30 @@ mod tests {
         );
 
         eq.enabled = false;
-        assert_eq!(preamp_display(&eq, &snapshot, active, false), "0.0 dB");
+        assert_eq!(preamp_display(&eq, "track", active, false), "0.0 dB");
 
         eq.enabled = true;
         eq.bands = BandGains::default();
-        assert_eq!(preamp_display(&eq, &snapshot, active, false), "0.0 dB");
+        assert_eq!(preamp_display(&eq, "track", active, false), "0.0 dB");
 
         eq.bands = BandGains([0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 6.0]);
         let at_8k = EqSnapshot {
             applied_preamp_db: -3.1,
             decoder_sample_rate: 8_000,
         };
-        assert_eq!(preamp_display(&eq, &snapshot, at_8k, false), "0.0 dB");
+        assert_eq!(preamp_display(&eq, "track", at_8k, false), "0.0 dB");
 
         eq.bands = rock_bands;
         let rounded = EqSnapshot {
             applied_preamp_db: -3.25,
             decoder_sample_rate: 48_000,
         };
-        assert_eq!(preamp_display(&eq, &snapshot, rounded, false), "−3.3 dB");
+        assert_eq!(preamp_display(&eq, "track", rounded, false), "−3.3 dB");
         let tiny = EqSnapshot {
             applied_preamp_db: -0.04,
             decoder_sample_rate: 48_000,
         };
-        assert_eq!(preamp_display(&eq, &snapshot, tiny, false), "0.0 dB");
+        assert_eq!(preamp_display(&eq, "track", tiny, false), "0.0 dB");
     }
 
     #[test]

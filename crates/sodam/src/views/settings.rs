@@ -142,7 +142,7 @@ fn cache_blocked_hint(
 }
 
 /// 设置页的浅色小字提示：解释数字、原因或删不动的那几句共用一层样式。
-fn cache_hint_line(text: impl IntoElement) -> impl IntoElement {
+pub(crate) fn cache_hint_line(text: impl IntoElement) -> impl IntoElement {
     div()
         .text_size(theme::Text::Tiny.size())
         .text_color(theme::text_faint())

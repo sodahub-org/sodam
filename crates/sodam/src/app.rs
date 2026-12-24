@@ -908,7 +908,7 @@ impl ConfigPollRequest {
 impl Root {
     /// 构造根视图：加载配置、建立会话、恢复播放模式并起心跳。
     pub fn new(cx: &mut Context<Self>) -> Self {
-        Self::build(cx, PlaybackEngine::with_volume)
+        Self::build(cx, Settings::config_path(), PlaybackEngine::with_volume)
     }
 
     /// 测试用构造：不接真实音频设备。
@@ -919,24 +919,11 @@ impl Root {
     /// 应用层测试用它。
     #[cfg(test)]
     pub fn new_without_audio(cx: &mut Context<Self>) -> Self {
-        Self::build(cx, PlaybackEngine::with_no_device)
+        Self::build(cx, Settings::config_path(), PlaybackEngine::with_no_device)
     }
 
-    fn build(cx: &mut Context<Self>, make_engine: impl FnOnce(f32) -> PlaybackEngine) -> Self {
-        Self::build_with_config_path(cx, Settings::config_path(), make_engine)
-    }
-
-    /// 测试专用构造：注入沙箱配置路径，不新增生产 API。
-    #[cfg(test)]
-    pub(crate) fn build_with_path(
-        cx: &mut Context<Self>,
-        config_path: PathBuf,
-        make_engine: impl FnOnce(f32) -> PlaybackEngine,
-    ) -> Self {
-        Self::build_with_config_path(cx, config_path, make_engine)
-    }
-
-    fn build_with_config_path(
+    /// 构造根视图：加载配置、建立会话、恢复播放模式并起心跳。
+    pub(crate) fn build(
         cx: &mut Context<Self>,
         config_path: PathBuf,
         make_engine: impl FnOnce(f32) -> PlaybackEngine,

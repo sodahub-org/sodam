@@ -422,6 +422,7 @@ impl PlaybackEngine {
 
     /// 测试专用：读回控制块里的 `enabled` 与 10 段增益，确认 `set_eq` 已推入。
     #[cfg(any(test, feature = "test-support"))]
+    #[doc(hidden)]
     pub fn eq_control_params(&self) -> (bool, [f32; crate::eq::BAND_COUNT]) {
         self.eq.control_params()
     }
