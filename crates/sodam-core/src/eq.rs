@@ -1234,10 +1234,14 @@ where
         for channel in 0..count {
             let dry = f64::from(self.frame[channel]);
             let processed = self.work[channel];
-            let mixed = dry * (1.0 - wet) + processed * wet;
-            // 削波量随 wet 缩放：wet=0 时保住旁路 bit-exact，淡出末端也不会从削波值跳回干声。
-            let clipped = soft_clip(mixed);
-            let out = mixed + wet * (clipped - mixed);
+            let out = if wet <= 0.0 {
+                dry
+            } else {
+                let mixed = dry * (1.0 - wet) + processed * wet;
+                // 削波量随 wet 缩放：淡出末端不会从削波值跳回干声；wet=0 由上面的短路保住旁路 bit-exact。
+                let clipped = soft_clip(mixed);
+                mixed + wet * (clipped - mixed)
+            };
             let out = if out.is_finite() {
                 if out.abs() < 1e-25 {
                     0.0
@@ -2832,6 +2836,21 @@ mod tests {
             (previous - expected_level).abs() < 0.01,
             "淡入后应回到处理电平：{previous}"
         );
+    }
+
+    #[test]
+    fn eq_source_wet_zero_keeps_dry_when_processed_non_finite() {
+        let control = control_with(true, [0.0, 0.0, 0.0, 0.0, 0.0, 6.0, 0.0, 0.0, 0.0, 0.0]);
+        let mut source = EqSource::new(samples_source(vec![0.5f32; 64], 1, 48_000), control);
+        source.active = true;
+        source.wet = 0.0;
+        source.wet_target = 0.0;
+        source.filters.fill(f64::NAN);
+        source.frame = vec![0.5];
+        source.frame_len = 1;
+        source.frame_pos = 0;
+        source.process_frame(1);
+        assert_eq!(source.frame[0], 0.5, "wet=0 时不应让非有限处理值污染干声");
     }
 
     #[test]
