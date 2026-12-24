@@ -483,6 +483,15 @@ fn band_coefficients(f0_hz: f64, gain_db: f64, sample_rate: u32) -> (f64, f64, f
     (a, g, k)
 }
 
+fn peaking_magnitude_db_from_trig(a: f64, g: f64, k: f64, cos_w: f64, sin_w: f64) -> f64 {
+    let re = 2.0 * g * g * (1.0 + cos_w) - 2.0 * (1.0 - cos_w);
+    let im = 2.0 * g * k * sin_w;
+    let a2 = a * a;
+    let num = re * re + a2 * a2 * im * im;
+    let den = re * re + im * im;
+    10.0 * (num / den).log10()
+}
+
 /// 单段 peaking 的闭式幅度响应（dB），TPT SVF 等价式。
 pub fn peaking_magnitude_db(f0_hz: f64, gain_db: f64, sample_rate: u32, freq_hz: f64) -> f64 {
     let fs = f64::from(sample_rate);
@@ -494,14 +503,7 @@ pub fn peaking_magnitude_db(f0_hz: f64, gain_db: f64, sample_rate: u32, freq_hz:
     }
     let (a, g, k) = band_coefficients(f0_hz, gain_db, sample_rate);
     let w = 2.0 * std::f64::consts::PI * freq_hz / fs;
-    let cos_w = w.cos();
-    let sin_w = w.sin();
-    let re = 2.0 * g * g * (1.0 + cos_w) - 2.0 * (1.0 - cos_w);
-    let im = 2.0 * g * k * sin_w;
-    let a2 = a * a;
-    let num = re * re + a2 * a2 * im * im;
-    let den = re * re + im * im;
-    10.0 * (num / den).log10()
+    peaking_magnitude_db_from_trig(a, g, k, w.cos(), w.sin())
 }
 
 fn has_active_band(bands: &BandGains, sample_rate: u32) -> bool {
@@ -517,16 +519,33 @@ fn peak_gain_from_bands(bands: &BandGains, sample_rate: u32) -> f64 {
     if max_freq <= PREAMP_GRID_MIN_HZ {
         return 0.0;
     }
+    // 每个活跃频段的系数只算一次；512 点网格里只做三角与 log10，
+    // 避免控制块变化时在音频线程重复 5120 次 tan / pow。
+    let mut coeffs = [(0.0f64, 0.0f64, 0.0f64); BAND_COUNT];
+    let mut active = 0usize;
+    for (f0, gain) in BAND_FREQUENCIES_HZ.iter().zip(bands.0.iter()) {
+        if is_band_active(*f0, sample_rate) && *gain != 0.0 {
+            coeffs[active] = band_coefficients(*f0, f64::from(*gain), sample_rate);
+            active += 1;
+        }
+    }
+    if active == 0 {
+        return 0.0;
+    }
     let steps = (PREAMP_GRID_POINTS - 1) as f64;
     let mut peak = 0.0f64;
     for index in 0..PREAMP_GRID_POINTS {
         let t = index as f64 / steps;
         let freq = PREAMP_GRID_MIN_HZ * (max_freq / PREAMP_GRID_MIN_HZ).powf(t);
+        if freq >= fs / 2.0 {
+            continue;
+        }
+        let w = 2.0 * std::f64::consts::PI * freq / fs;
+        let cos_w = w.cos();
+        let sin_w = w.sin();
         let mut total = 0.0;
-        for (f0, gain) in BAND_FREQUENCIES_HZ.iter().zip(bands.0.iter()) {
-            if is_band_active(*f0, sample_rate) && *gain != 0.0 {
-                total += peaking_magnitude_db(*f0, f64::from(*gain), sample_rate, freq);
-            }
+        for &(a, g, k) in &coeffs[..active] {
+            total += peaking_magnitude_db_from_trig(a, g, k, cos_w, sin_w);
         }
         peak = peak.max(total);
     }
