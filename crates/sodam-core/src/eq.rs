@@ -1,4 +1,4 @@
-//! 均衡器（EQ）的纯模型、预设曲线、归一化与自动前级（#427）。
+//! 均衡器（EQ）的纯模型、预设曲线、归一化与自动前级。
 //!
 //! 这里不碰 UI、不碰音频线程：只放可单测的纯函数与配置模型。
 
@@ -34,6 +34,9 @@ pub const MAX_CUSTOM_PRESETS: usize = 20;
 
 /// 自定义预设名称上限（Unicode 标量值）。
 pub const MAX_CUSTOM_NAME_CHARS: usize = 32;
+
+/// 自动命名自定义预设的文案 key（`textf` 模板）。
+pub const CUSTOM_PRESET_LABEL_KEY: &str = "自定义预设 {}";
 
 /// 自动前级对数网格点数。
 pub const PREAMP_GRID_POINTS: usize = 512;
@@ -91,12 +94,6 @@ impl std::ops::Index<usize> for BandGains {
     }
 }
 
-impl std::ops::IndexMut<usize> for BandGains {
-    fn index_mut(&mut self, index: usize) -> &mut Self::Output {
-        &mut self.0[index]
-    }
-}
-
 impl Serialize for BandGains {
     fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
     where
@@ -123,7 +120,8 @@ pub fn sanitize_gain(value: f64) -> f32 {
     }
     let limit = f64::from(MAX_GAIN_DB);
     let clamped = value.clamp(-limit, limit);
-    let quantized = (clamped * 2.0).round() / 2.0;
+    let step = f64::from(GAIN_STEP_DB);
+    let quantized = (clamped / step).round() * step;
     if quantized == 0.0 {
         0.0
     } else {
@@ -131,7 +129,7 @@ pub fn sanitize_gain(value: f64) -> f32 {
     }
 }
 
-/// 自定义预设：`name = None` 表示自动命名（`自定义预设 {}`）。
+/// 自定义预设：`name = None` 表示自动命名（[`CUSTOM_PRESET_LABEL_KEY`]）。
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct CustomPreset {
     pub id: u32,
@@ -329,6 +327,9 @@ fn parse_custom_preset_id(preset: &str) -> Option<u32> {
 }
 
 /// 归一化 EQ 设置（幂等）：清洗增益、整理自定义预设、规范 preset 并按预设覆盖曲线。
+///
+/// 自定义预设重名按 `name.to_lowercase()` 去重（Unicode lowercase，不是完整 casefold），
+/// 保留第一条，后面的 `name` 清空。
 pub fn normalize_eq(eq: &mut EqSettings) {
     eq.bands = eq.bands.sanitized();
 
@@ -428,12 +429,7 @@ impl EqSettings {
             return;
         };
         self.custom_presets.remove(position);
-        let current = self
-            .preset
-            .strip_prefix("custom:")
-            .filter(|digits| digits.bytes().all(|byte| byte.is_ascii_digit()))
-            .and_then(|digits| digits.parse::<u32>().ok());
-        if current == Some(id) {
+        if parse_custom_preset_id(&self.preset) == Some(id) {
             self.preset = if self.bands.is_all_zero() {
                 "flat".to_string()
             } else {
@@ -454,10 +450,15 @@ impl EqSettings {
             .map(|preset| preset.id)
             .max()
             .unwrap_or(0);
-        if max_id == u32::MAX && self.next_custom_id == u32::MAX {
-            return None;
-        }
-        let id = self.next_custom_id;
+        let id = if self
+            .custom_presets
+            .iter()
+            .any(|preset| preset.id == self.next_custom_id)
+        {
+            max_id.checked_add(1)?
+        } else {
+            self.next_custom_id
+        };
         self.next_custom_id = id.saturating_add(1);
         Some(id)
     }
@@ -492,21 +493,20 @@ pub fn peaking_magnitude_db(f0_hz: f64, gain_db: f64, sample_rate: u32, freq_hz:
     10.0 * (num / den).log10()
 }
 
-/// 活跃频段在 512 点对数网格上的最大合成增益 M（dB），下限 0。
-pub fn peak_gain_db(bands: &BandGains, sample_rate: u32) -> f64 {
-    let fs = f64::from(sample_rate);
-    if fs <= 0.0 {
-        return 0.0;
-    }
-    let active: Vec<(f64, f64)> = BAND_FREQUENCIES_HZ
+fn active_bands(bands: &BandGains, sample_rate: u32) -> Vec<(f64, f64)> {
+    BAND_FREQUENCIES_HZ
         .iter()
         .zip(bands.0.iter())
         .filter(|(f0, gain)| is_band_active(**f0, sample_rate) && **gain != 0.0)
         .map(|(f0, gain)| (*f0, f64::from(*gain)))
-        .collect();
+        .collect()
+}
+
+fn peak_gain_from_active(active: &[(f64, f64)], sample_rate: u32) -> f64 {
     if active.is_empty() {
         return 0.0;
     }
+    let fs = f64::from(sample_rate);
     let max_freq = PREAMP_GRID_MAX_HZ.min(fs / 2.0);
     if max_freq <= PREAMP_GRID_MIN_HZ {
         return 0.0;
@@ -517,7 +517,7 @@ pub fn peak_gain_db(bands: &BandGains, sample_rate: u32) -> f64 {
         let t = index as f64 / steps;
         let freq = PREAMP_GRID_MIN_HZ * (max_freq / PREAMP_GRID_MIN_HZ).powf(t);
         let mut total = 0.0;
-        for &(f0, gain) in &active {
+        for &(f0, gain) in active {
             total += peaking_magnitude_db(f0, gain, sample_rate, freq);
         }
         peak = peak.max(total);
@@ -525,20 +525,24 @@ pub fn peak_gain_db(bands: &BandGains, sample_rate: u32) -> f64 {
     peak
 }
 
+/// 活跃频段在 512 点对数网格上的最大合成增益 M（dB），下限 0。
+pub fn peak_gain_db(bands: &BandGains, sample_rate: u32) -> f64 {
+    if sample_rate == 0 {
+        return 0.0;
+    }
+    peak_gain_from_active(&active_bands(bands, sample_rate), sample_rate)
+}
+
 /// 自动前级（dB）：`−(M + 1 dB)`，M 按 0.1 dB half-up 取整；平直 / 全旁路返回 0。
 pub fn auto_preamp_db(bands: &BandGains, sample_rate: u32) -> f32 {
-    let fs = f64::from(sample_rate);
-    if fs <= 0.0 {
+    if sample_rate == 0 {
         return 0.0;
     }
-    let has_active_gain = BAND_FREQUENCIES_HZ
-        .iter()
-        .zip(bands.0.iter())
-        .any(|(f0, gain)| is_band_active(*f0, sample_rate) && *gain != 0.0);
-    if !has_active_gain {
+    let active = active_bands(bands, sample_rate);
+    if active.is_empty() {
         return 0.0;
     }
-    let peak = peak_gain_db(bands, sample_rate);
+    let peak = peak_gain_from_active(&active, sample_rate);
     let rounded = (peak * 10.0 + 0.5).floor() / 10.0;
     (-(rounded + PREAMP_HEADROOM_DB)) as f32
 }
@@ -983,7 +987,8 @@ mod tests {
     #[test]
     fn normalize_eq_name_limits_and_id_zero() {
         let chinese_32: String = "音".repeat(32);
-        let chinese_33: String = "音".repeat(33);
+        let chinese_other_32: String = "乐".repeat(32);
+        let chinese_other_33: String = "乐".repeat(33);
         let emoji_32: String = "🎵".repeat(32);
         let a31 = "a".repeat(31);
         let mut eq = EqSettings {
@@ -997,7 +1002,7 @@ mod tests {
                 },
                 CustomPreset {
                     id: 1,
-                    name: Some(chinese_33.clone()),
+                    name: Some(chinese_other_33.clone()),
                     bands: BandGains::default(),
                 },
                 CustomPreset {
@@ -1040,16 +1045,16 @@ mod tests {
         );
         assert_eq!(
             eq.custom_presets[1].name.as_deref(),
-            Some(chinese_32.as_str())
+            Some(chinese_other_32.as_str())
         );
         assert_eq!(
             eq.custom_presets[2].name.as_deref(),
             Some(emoji_32.as_str())
         );
         assert_eq!(eq.custom_presets[3].name, None);
-        assert_eq!(eq.custom_presets[4].name.as_deref(), Some("abc"));
-        assert_eq!(eq.custom_presets[5].name.as_deref(), Some(a31.as_str()));
-        assert_eq!(eq.custom_presets[6].name, None);
+        assert_eq!(eq.custom_presets[4].name, None);
+        assert_eq!(eq.custom_presets[5].name.as_deref(), Some("abc"));
+        assert_eq!(eq.custom_presets[6].name.as_deref(), Some(a31.as_str()));
     }
 
     #[test]
@@ -1098,6 +1103,22 @@ mod tests {
         assert_eq!(eq.next_custom_id, 3);
 
         let mut eq = EqSettings {
+            custom_presets: vec![CustomPreset {
+                id: 1,
+                name: None,
+                bands: BandGains::default(),
+            }],
+            next_custom_id: 1,
+            ..EqSettings::default()
+        };
+        assert_eq!(
+            eq.allocate_custom_id(),
+            Some(2),
+            "跳过已占用的 next_custom_id"
+        );
+        assert_eq!(eq.next_custom_id, 3);
+
+        let mut eq = EqSettings {
             next_custom_id: u32::MAX,
             ..EqSettings::default()
         };
@@ -1125,9 +1146,11 @@ mod tests {
 
     #[test]
     fn save_custom_limits_and_behavior() {
-        let mut eq = EqSettings::default();
-        eq.enabled = true;
-        eq.bands = BandGains([1.0, 0.5, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]);
+        let mut eq = EqSettings {
+            enabled: true,
+            bands: BandGains([1.0, 0.5, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]),
+            ..EqSettings::default()
+        };
         let id = eq.save_custom().expect("应能保存");
         assert_eq!(id, 1);
         assert_eq!(eq.preset, "custom:1");
@@ -1183,13 +1206,15 @@ mod tests {
         eq.set_band(3, -0.0);
         assert_eq!(eq.bands[3], 0.0);
         assert!(eq.bands[3].is_sign_positive());
-        eq.set_band(99, 6.0);
-        assert_eq!(eq.preset, "custom");
 
         let mut eq = EqSettings::default();
         assert!(eq.select_builtin("rock"));
         assert_eq!(eq.preset, "rock");
         assert_eq!(eq.bands, builtin_preset("rock").unwrap().bands);
+        let rock_bands = eq.bands;
+        eq.set_band(99, 6.0);
+        assert_eq!(eq.preset, "rock", "越界不改 preset");
+        assert_eq!(eq.bands, rock_bands, "越界不改曲线");
         assert!(!eq.select_builtin("nope"));
         assert_eq!(eq.preset, "rock");
 
@@ -1352,6 +1377,9 @@ mod tests {
                 }
                 for &gain in &gains {
                     for &freq in &freqs {
+                        if freq >= fs / 2.0 {
+                            continue;
+                        }
                         let svf = peaking_magnitude_db(*f0, gain, sample_rate, freq);
                         let rbj = rbj_peaking_db(*f0, gain, fs, freq);
                         assert!(

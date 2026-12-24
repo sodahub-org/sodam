@@ -232,7 +232,7 @@ pub struct Settings {
     /// 与环境变量是并集关系——两边都只能「记更多」，不存在谁覆盖谁。
     #[serde(default)]
     pub detailed_logs: bool,
-    /// 均衡器设置（#427）：默认关闭且平直；归一化见 [`Self::normalize_eq`]。
+    /// 均衡器设置：默认关闭且平直；归一化见 [`Self::normalize_eq`]。
     #[serde(default)]
     pub eq: crate::eq::EqSettings,
 }
@@ -709,10 +709,10 @@ fn sanitize_config_value(value: &mut serde_json::Value) -> Vec<String> {
         drop_unless(key, &is_bool);
     }
     drop_unless("search_history", &is_string_array);
-    // 均衡器设置（#427）：只接受 JSON 对象；非对象整段丢掉，对象内的坏字段
+    // 均衡器设置：只接受 JSON 对象；非对象整段丢掉，对象内的坏字段
     // 由 `EqSettings` 自己的宽松反序列化修复，好自定义预设保留。
     let is_eq = |value: &serde_json::Value| {
-        value.is_object() && serde_json::from_value::<crate::eq::EqSettings>(value.clone()).is_ok()
+        serde_json::from_value::<crate::eq::EqSettings>(value.clone()).is_ok()
     };
     drop_unless("eq", &is_eq);
     dropped
@@ -1579,7 +1579,7 @@ impl Settings {
         self.audio_cache_limit_mb = self.audio_cache_limit_mb.clamp(1024, 1024 * 1024);
     }
 
-    /// 均衡器设置归一化（#427）：幂等；改动不计入 `needs_write_back`。
+    /// 均衡器设置归一化：幂等；改动不计入 `needs_write_back`。
     pub fn normalize_eq(&mut self) {
         crate::eq::normalize_eq(&mut self.eq);
     }
@@ -2360,6 +2360,7 @@ impl Settings {
         // 这枚是真登录来的，不是环境变量补的：摘掉标记，否则落盘前归一化会把它
         // 当成 env 凭据清掉，用户下次开程序又得重新登录。
         next.cookie_from_env = false;
+        // 内存里的 next 也要归一（save_to 落盘时会经 persisted_snapshot 再归一一次）。
         next.normalize_eq();
         next.save_to(path).context("保存登录 Cookie 失败")?;
         *self = next;

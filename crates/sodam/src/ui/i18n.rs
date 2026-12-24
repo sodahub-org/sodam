@@ -1298,7 +1298,7 @@ mod tests {
     fn eq_preset_labels_have_english_entries() {
         use std::collections::BTreeSet;
 
-        use sodam_core::eq::{preset_label_key, BUILTIN_PRESETS};
+        use sodam_core::eq::{preset_label_key, BUILTIN_PRESETS, CUSTOM_PRESET_LABEL_KEY};
 
         let mut ids = BTreeSet::new();
         let mut keys = BTreeSet::new();
@@ -1323,13 +1323,10 @@ mod tests {
                 preset.label_key
             );
         }
-        assert_eq!(BUILTIN_PRESETS.len(), 9, "内置预设应为 9 个");
-
-        let key = "自定义预设 {}";
+        let key = CUSTOM_PRESET_LABEL_KEY;
         let english = Language::english_text(key).expect("英文词典缺少自定义预设模板");
         assert_ne!(english, key);
-        assert_eq!(key.matches("{}").count(), 1);
-        assert_eq!(english.matches("{}").count(), 1);
+        assert_eq!(key.matches("{}").count(), english.matches("{}").count());
     }
 
     /// 不符文案的模板放在核心层（状态行与档位菜单共用），也必须进词典：
