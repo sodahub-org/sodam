@@ -148,11 +148,11 @@ TrackItem + cache path
 `Command::Load` 与 `rebuild_player_at` 统一走 `wrap_decoder`；`Load` 先 `Player::new()`、`append`
 再 `mixer.add(source)`，让 mixer 首次拿到的 span 就是 decoder 的声道与采样率（不再按队列默认格式
 转换）。参数通过 `Arc<EqControl>` 原子块直写（10 段 6 bit 增益 + `enabled`），不走命令通道、
-不进 `PlaybackSnapshot`；回读 `EqSnapshot { applied_preamp_db, decoder_sample_rate }` 单独原子发布，
-generation 校验旧 source 回读（回读只用于显示，不在音频回调自旋等锁）；停止或播完后 decoder 采样率清零。自动前级按
+不进 `PlaybackSnapshot`；回读 `EqSnapshot { applied_preamp_db, decoder_sample_rate }` 单独发布，
+generation 与采样率打包在回读原子、自动前级单独一个原子，发布/清零走 compare_exchange（回读只用于显示，不在音频回调自旋等锁）；停止或播完后 decoder 采样率清零。自动前级按
 decoder 采样率在 512 点对数网格上取最大合成增益 M、衰减 `-(M + 1 dB)`；`f0 >= 0.45·fs` 的频段
 逐段旁路；限幅 ceiling −1 dBFS（瞬时 attack、15 ms hold、100 ms release），软削波 D5 在干湿混合
-之后（限幅输出 ≤ −1 dBFS，软削波主要保护交叉淡化时的干声混合）；10 ms 干湿交叉淡化、
+之后、削波量随 wet 缩放（限幅输出 ≤ −1 dBFS，软削波主要保护交叉淡化时的干声混合）；10 ms 干湿交叉淡化、
 30 ms 增益 ramp、前级下降 1.5 ms / 上升 30 ms；没有 look-ahead。换 EQ 只改原子块，
 不重建 Player、不重开输出；同一套 DSP 跨 PipeWire / cpal 与 macOS / Windows 后端，按 decoder
 采样率计算，snapshot 不含 EQ。`EqControl` 跨 `reconfigure_audio`、设备重连与

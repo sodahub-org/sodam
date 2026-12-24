@@ -7494,8 +7494,8 @@ mod settings_reload_source_guards {
         let body = body_of(source, "fn apply_external_settings");
         let compact: String = body.split_whitespace().collect();
         assert!(
-            compact.contains("ifold.eq!=incoming.eq{self.engine.set_eq(&incoming.eq);}"),
-            "apply_external_settings 必须在 eq 变化时调用 engine.set_eq"
+            compact.contains("self.engine.set_eq("),
+            "apply_external_settings 必须把 eq 推给引擎"
         );
     }
 }

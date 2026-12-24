@@ -72,13 +72,19 @@ impl Source for SpanSource {
     }
 }
 
-pub(crate) fn rms(samples: &[f32]) -> f64 {
-    if samples.is_empty() {
-        return 0.0;
+pub(crate) fn rms<I>(samples: I) -> f64
+where
+    I: IntoIterator<Item = f64>,
+{
+    let mut sum = 0.0f64;
+    let mut count = 0usize;
+    for sample in samples {
+        sum += sample * sample;
+        count += 1;
     }
-    let sum: f64 = samples
-        .iter()
-        .map(|sample| f64::from(*sample) * f64::from(*sample))
-        .sum();
-    (sum / samples.len() as f64).sqrt()
+    if count == 0 {
+        0.0
+    } else {
+        (sum / count as f64).sqrt()
+    }
 }

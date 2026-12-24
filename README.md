@@ -245,7 +245,7 @@ DSP 只认 `enabled` 与 `bands`，`preset` 只用于界面与配置。处理按
 （不是输出采样率）进行，`f0 >= 0.45·fs` 的频段
 自动旁路（例如 8 kHz 下 4k/8k/16k 段不生效）。自动前级在 512 点对数网格上取最大合成增益 M，
 衰减 `-(M + 1 dB)`；限幅 ceiling −1 dBFS（瞬时 attack、15 ms hold、100 ms release），
-干湿混合后软削波降低削波风险，没有 look-ahead。自动前级与 decoder 采样率通过 `EqSnapshot`
+干湿混合后按 wet 缩放软削波量，没有 look-ahead。自动前级与 decoder 采样率通过 `EqSnapshot`
 单独回读，不写进 `PlaybackSnapshot`；停止或播完后 decoder 采样率清零。性能基准：
 `cargo run --release -p sodam-core --example eq_bench`（输出单核占比；目标 48k ≤ 0.5%、
 192k ≤ 2%，未作为 CI 门禁）。

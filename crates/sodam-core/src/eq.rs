@@ -9,7 +9,7 @@ use serde::de::Error as _;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::Value;
 use std::collections::HashSet;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -606,6 +606,15 @@ fn decode_gain(steps: u64) -> f64 {
     (steps as f64 - 24.0) * f64::from(GAIN_STEP_DB)
 }
 
+fn next_readback_generation(packed: u64) -> u64 {
+    let next = ((packed >> 32) + 1) & 0xffff_ffff;
+    if next == 0 {
+        1
+    } else {
+        next
+    }
+}
+
 fn pack_control(enabled: bool, gains: &[f32; BAND_COUNT]) -> u64 {
     let mut packed = 0u64;
     for (index, gain) in gains.iter().enumerate() {
@@ -617,18 +626,17 @@ fn pack_control(enabled: bool, gains: &[f32; BAND_COUNT]) -> u64 {
     packed
 }
 
-/// 实时 EQ 参数块：控制原子 + 回读原子 + generation。
+/// 实时 EQ 参数块：控制原子 + 回读原子 + 自动前级原子。
 ///
 /// 控制原子一次 `store(Release)` / `load(Acquire)` 打包 10 段 6 bit 增益（0.5 dB 步进）
-/// 与 1 bit `enabled`；回读原子打包 `applied_preamp_db` f32 高 32 位与
-/// `decoder_sample_rate` u32 低 32 位。generation 是单调递增的代数：音频线程每次创建
-/// 新 `EqSource` 递增代数，旧 source 发布回读前校验代数，通常能挡住旧 source 覆盖新回读。
-/// 回读只用于显示，不参与音频链路；极端竞态下旧 source 可能短暂覆盖新回读，下一次控制块
-/// 变化或新 source 发布会刷新，因此不在音频回调里自旋等锁。
+/// 与 1 bit `enabled`；回读原子高 32 位是 generation、低 32 位是 `decoder_sample_rate`，
+/// 自动前级单独放在 `preamp` 原子。音频线程每次创建新 `EqSource` 递增 generation；
+/// 发布回读和停止清零都用 compare_exchange 更新回读原子，旧 source 不会在清零后把旧采样率
+/// 写回来。回读只用于显示，不参与音频链路，因此音频回调里不做自旋等锁。
 pub struct EqControl {
     control: AtomicU64,
     readback: AtomicU64,
-    generation: AtomicU64,
+    preamp: AtomicU32,
 }
 
 impl Default for EqControl {
@@ -642,7 +650,7 @@ impl EqControl {
         Self {
             control: AtomicU64::new(pack_control(false, &[0.0; BAND_COUNT])),
             readback: AtomicU64::new(0),
-            generation: AtomicU64::new(0),
+            preamp: AtomicU32::new(0),
         }
     }
 
@@ -659,7 +667,7 @@ impl EqControl {
     pub fn snapshot(&self) -> EqSnapshot {
         let packed = self.readback.load(Ordering::Acquire);
         EqSnapshot {
-            applied_preamp_db: f32::from_bits((packed >> 32) as u32),
+            applied_preamp_db: f32::from_bits(self.preamp.load(Ordering::Acquire)),
             decoder_sample_rate: packed as u32,
         }
     }
@@ -684,23 +692,52 @@ impl EqControl {
     }
 
     fn next_generation(&self) -> u64 {
-        self.generation.fetch_add(1, Ordering::AcqRel) + 1
+        loop {
+            let current = self.readback.load(Ordering::Acquire);
+            let generation = next_readback_generation(current);
+            let next = generation << 32;
+            if self
+                .readback
+                .compare_exchange(current, next, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                return generation;
+            }
+        }
     }
 
     fn publish_readback(&self, generation: u64, preamp_db: f32, sample_rate: u32) {
-        if self.generation.load(Ordering::Acquire) != generation {
-            return;
+        let packed = (generation << 32) | u64::from(sample_rate);
+        loop {
+            let current = self.readback.load(Ordering::Acquire);
+            if (current >> 32) != generation {
+                return;
+            }
+            if self
+                .readback
+                .compare_exchange(current, packed, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                self.preamp.store(preamp_db.to_bits(), Ordering::Release);
+                return;
+            }
         }
-        let packed = (u64::from(preamp_db.to_bits()) << 32) | u64::from(sample_rate);
-        self.readback.store(packed, Ordering::Release);
     }
 
     /// 停止或播完后清掉 decoder 采样率，保留由参数推导的自动前级。
     pub(crate) fn clear_decoder_rate(&self) {
-        self.generation.fetch_add(1, Ordering::AcqRel);
-        let packed = self.readback.load(Ordering::Acquire);
-        self.readback
-            .store(packed & 0xffff_ffff_0000_0000, Ordering::Release);
+        loop {
+            let current = self.readback.load(Ordering::Acquire);
+            let generation = next_readback_generation(current);
+            let next = generation << 32;
+            if self
+                .readback
+                .compare_exchange(current, next, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                return;
+            }
+        }
     }
 }
 
@@ -1213,7 +1250,14 @@ where
             } else {
                 dry * (1.0 - wet) + processed * wet
             };
-            let out = if wet > 0.0 { soft_clip(mixed) } else { mixed };
+            let out = if wet <= 0.0 {
+                mixed
+            } else if wet >= 1.0 {
+                soft_clip(mixed)
+            } else {
+                let clipped = soft_clip(mixed);
+                mixed + wet * (clipped - mixed)
+            };
             let out = if out.is_finite() {
                 if out.abs() < 1e-25 {
                     0.0
@@ -2344,30 +2388,11 @@ mod tests {
         vec![value; frames * channels as usize]
     }
 
-    fn rms_f64(samples: &[f64]) -> f64 {
-        if samples.is_empty() {
-            return 0.0;
-        }
-        let sum: f64 = samples.iter().map(|sample| sample * sample).sum();
-        (sum / samples.len() as f64).sqrt()
-    }
-
     fn channel_rms(samples: &[f32], channels: usize, channel: usize, skip_frames: usize) -> f64 {
-        let mut sum = 0.0f64;
-        let mut count = 0usize;
-        for (frame, chunk) in samples.chunks_exact(channels).enumerate() {
-            if frame < skip_frames {
-                continue;
-            }
-            let value = f64::from(chunk[channel]);
-            sum += value * value;
-            count += 1;
-        }
-        if count == 0 {
-            0.0
-        } else {
-            (sum / count as f64).sqrt()
-        }
+        rms(samples
+            .chunks_exact(channels)
+            .skip(skip_frames)
+            .map(|chunk| f64::from(chunk[channel])))
     }
 
     fn channel_peak(samples: &[f32], channels: usize, channel: usize) -> f32 {
@@ -2433,7 +2458,9 @@ mod tests {
                 output.push(process_band(&coeff, &mut state, x));
             }
             let skip = frames / 2;
-            let measured = 20.0 * (rms_f64(&output[skip..]) / rms_f64(&input[skip..])).log10();
+            let measured = 20.0
+                * (rms(output[skip..].iter().copied()) / rms(input[skip..].iter().copied()))
+                    .log10();
             let expected = peaking_magnitude_db(f0, gain_db, rate, freq);
             assert!(
                 (measured - expected).abs() < 0.05,
@@ -2457,7 +2484,9 @@ mod tests {
                 output.push(process_band(&coeff, &mut state, x));
             }
             let skip = frames / 2;
-            let measured = 20.0 * (rms_f64(&output[skip..]) / rms_f64(&input[skip..])).log10();
+            let measured = 20.0
+                * (rms(output[skip..].iter().copied()) / rms(input[skip..].iter().copied()))
+                    .log10();
             assert!(
                 (measured - 6.0).abs() < 0.001,
                 "fs={rate}: 时域中心增益应为 6.000 dB，实际 {measured}"
@@ -2502,7 +2531,10 @@ mod tests {
         let mut source = EqSource::new(samples_source(input.clone(), 1, rate), control.clone());
         let output: Vec<f32> = source.by_ref().collect();
         let skip = frames / 2;
-        let measured = 20.0 * (rms(&output[skip..]) / rms(&input[skip..])).log10();
+        let measured = 20.0
+            * (rms(output[skip..].iter().map(|sample| f64::from(*sample)))
+                / rms(input[skip..].iter().map(|sample| f64::from(*sample))))
+            .log10();
         assert!(
             (measured + 1.0).abs() < 0.1,
             "单段 +6 dB 含自动前级 -7 dB，净增益应约 -1.0 dB，实际 {measured}"
@@ -2528,7 +2560,10 @@ mod tests {
         let mut source = EqSource::new(samples_source(input.clone(), 1, rate), control.clone());
         let output: Vec<f32> = source.by_ref().collect();
         let skip = frames / 2;
-        let measured = 20.0 * (rms(&output[skip..]) / rms(&input[skip..])).log10();
+        let measured = 20.0
+            * (rms(output[skip..].iter().map(|sample| f64::from(*sample)))
+                / rms(input[skip..].iter().map(|sample| f64::from(*sample))))
+            .log10();
         assert!(
             (measured + 7.6).abs() < 0.2,
             "Rock 1 kHz 净增益应约 -7.6 dB，实际 {measured}"
@@ -2824,6 +2859,32 @@ mod tests {
     }
 
     #[test]
+    fn eq_source_fade_out_with_loud_dry_has_no_step() {
+        let rate = 48_000u32;
+        let bands = [-6.0; BAND_COUNT];
+        let control = control_with(true, bands);
+        let frames = rate as usize;
+        let input = constant_buffer(1.2, 1, frames);
+        let mut source = EqSource::new(samples_source(input, 1, rate), control.clone());
+        let settled: Vec<f32> = source.by_ref().take(24_000).collect();
+        let processed_level = *settled.last().unwrap();
+        assert!(
+            processed_level < 0.98,
+            "处理支路应被限幅在 0.98 以下：{processed_level}"
+        );
+        control.set_params(false, &BandGains(bands));
+        let fade: Vec<f32> = source.by_ref().take(1_200).collect();
+        let mut max_step = 0.0f32;
+        let mut previous = processed_level;
+        for sample in &fade {
+            max_step = max_step.max((sample - previous).abs());
+            previous = *sample;
+        }
+        assert!(max_step < 0.01, "淡出不应有 click：max_step={max_step}");
+        assert_eq!(previous, 1.2f32, "淡出后应逐位回到干声 1.2");
+    }
+
+    #[test]
     fn eq_source_bypass_fade_resets_filter_state() {
         let control = control_with(true, [0.0, 0.0, 0.0, 0.0, 0.0, 6.0, 0.0, 0.0, 0.0, 0.0]);
         let input = sine_buffer(48_000, 1, 4_800, 1000.0, 0.1);
@@ -2987,7 +3048,7 @@ mod tests {
         assert_eq!(snap.decoder_sample_rate, 48_000);
         assert!((snap.applied_preamp_db + 1.0).abs() < 1e-6);
         let after: Vec<f32> = source.by_ref().take(2_400).collect();
-        let measured = rms(&after[480..]);
+        let measured = rms(after[480..].iter().map(|sample| f64::from(*sample)));
         let expected = 0.1 / 2.0f64.sqrt() * 10f64.powf(-13.0 / 20.0);
         assert!(
             (measured - expected).abs() < 0.005,
@@ -3276,6 +3337,17 @@ mod tests {
 
         control.publish_readback(gen1, -99.0, 8_000);
         assert_eq!(control.snapshot(), snap2, "旧 generation 不得覆盖新回读");
+
+        control.clear_decoder_rate();
+        let cleared = control.snapshot();
+        assert_eq!(cleared.decoder_sample_rate, 0);
+        assert_eq!(cleared.applied_preamp_db, snap2.applied_preamp_db);
+        control.publish_readback(gen2, -99.0, 8_000);
+        assert_eq!(
+            control.snapshot(),
+            cleared,
+            "清零后旧 generation 不得把采样率写回来"
+        );
         drop(source1);
         drop(source2);
     }
@@ -3326,7 +3398,7 @@ mod tests {
             "切到 -6 dB 后自动前级应为 -1.0"
         );
         let tail = &transition[transition.len() - 480..];
-        let tail_rms = rms(tail);
+        let tail_rms = rms(tail.iter().map(|sample| f64::from(*sample)));
         let expected = 0.05 / 2.0f64.sqrt() * 10f64.powf(-7.0 / 20.0);
         assert!(
             (tail_rms - expected).abs() < 0.005,

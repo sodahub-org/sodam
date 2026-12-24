@@ -34,8 +34,9 @@ impl LoopSource {
             let value = (10.0
                 * (2.0 * std::f64::consts::PI * 440.0 * frame as f64 / f64::from(sample_rate))
                     .sin()) as f32;
-            data.push(value);
-            data.push(-value);
+            for channel in 0..CHANNELS {
+                data.push(if channel % 2 == 0 { value } else { -value });
+            }
         }
         Self {
             data,
@@ -64,7 +65,7 @@ impl Source for LoopSource {
     }
 
     fn channels(&self) -> ChannelCount {
-        ChannelCount::new(CHANNELS).expect("2 channels")
+        ChannelCount::new(CHANNELS).expect("channels")
     }
 
     fn sample_rate(&self) -> SampleRate {
