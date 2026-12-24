@@ -458,7 +458,7 @@ impl EqSettings {
             return None;
         }
         let id = self.next_custom_id;
-        self.next_custom_id = id.checked_add(1).unwrap_or(u32::MAX);
+        self.next_custom_id = id.saturating_add(1);
         Some(id)
     }
 }
