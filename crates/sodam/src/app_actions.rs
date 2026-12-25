@@ -1342,8 +1342,13 @@ impl Root {
     }
 
     /// 切换预设（内置 / 自定义）后的状态行：按切换前开关与未保存状态拼后缀。
-    fn eq_switch_message(&self, label: String, was_enabled: bool, was_custom: bool) -> String {
-        match (was_enabled, was_custom) {
+    fn eq_switch_message(
+        &self,
+        label: String,
+        was_enabled: bool,
+        was_unsaved_custom: bool,
+    ) -> String {
+        match (was_enabled, was_unsaved_custom) {
             (true, false) => self.localized("已切换到预设：{}", &[label]),
             (true, true) => self.localized("已切换到预设：{}（未保存的修改已丢弃）", &[label]),
             (false, false) => self.localized("已开启均衡器并切换到预设：{}", &[label]),
@@ -1359,11 +1364,11 @@ impl Root {
         &mut self,
         label: String,
         was_enabled: bool,
-        was_custom: bool,
+        was_unsaved_custom: bool,
         cx: &mut Context<Self>,
     ) {
         self.settings.eq.set_enabled(true);
-        let message = self.eq_switch_message(label, was_enabled, was_custom);
+        let message = self.eq_switch_message(label, was_enabled, was_unsaved_custom);
         self.commit_eq_change(message, cx);
     }
 
@@ -1381,41 +1386,48 @@ impl Root {
     /// 设置页内置预设 chip：复制预设曲线、自动开启均衡器并落盘。
     pub fn select_eq_builtin(&mut self, id: &str, cx: &mut Context<Self>) {
         let was_enabled = self.settings.eq.enabled;
-        let was_custom = self.settings.eq.preset == "custom";
+        let was_unsaved_custom = crate::ui::eq::shows_unsaved_custom_pill(&self.settings.eq);
         let Some(preset) = self.settings.eq.select_builtin(id) else {
             return;
         };
         let label = self.tr(preset.label_key).to_string();
-        self.commit_eq_preset_switch(label, was_enabled, was_custom, cx);
+        self.commit_eq_preset_switch(label, was_enabled, was_unsaved_custom, cx);
     }
 
     /// 设置页自定义预设「设为当前」：复制曲线、自动开启均衡器并落盘。
     pub fn select_eq_custom(&mut self, id: u32, cx: &mut Context<Self>) {
         let was_enabled = self.settings.eq.enabled;
-        let was_custom = self.settings.eq.preset == "custom";
-        let Some(preset) = self
+        let was_unsaved_custom = crate::ui::eq::shows_unsaved_custom_pill(&self.settings.eq);
+        let Some(label) = self
             .settings
             .eq
             .custom_presets
             .iter()
             .find(|preset| preset.id == id)
-            .cloned()
+            .map(|preset| crate::ui::eq::custom_preset_display_name(self.language, preset))
         else {
             return;
         };
         if !self.settings.eq.select_custom(id) {
             return;
         }
-        let label = crate::ui::eq::custom_preset_display_name(self.language, &preset);
-        self.commit_eq_preset_switch(label, was_enabled, was_custom, cx);
+        self.commit_eq_preset_switch(label, was_enabled, was_unsaved_custom, cx);
     }
 
     /// 设置页「保存为自定义预设」/「另存为新预设」：每次保存新建一条，不改开关。
     pub fn save_eq_custom(&mut self, cx: &mut Context<Self>) {
-        if self.settings.eq.custom_presets.len() >= sodam_core::eq::MAX_CUSTOM_PRESETS {
-            self.set_status_text(self.tr("最多保存 20 个自定义预设；删掉一个再保存"));
-            cx.notify();
-            return;
+        match crate::ui::eq::custom_save_block(&self.settings.eq) {
+            Some(crate::ui::eq::CustomSaveBlock::Limit) => {
+                self.set_status_text(self.tr("最多保存 20 个自定义预设；删掉一个再保存"));
+                cx.notify();
+                return;
+            }
+            Some(crate::ui::eq::CustomSaveBlock::IdsExhausted) => {
+                self.set_status_text(self.tr("自定义预设编号已用尽，无法再保存"));
+                cx.notify();
+                return;
+            }
+            None => {}
         }
         let was_saved_custom = self.settings.eq.preset_custom_id().is_some();
         let Some(id) = self.settings.eq.save_custom() else {
@@ -1434,23 +1446,21 @@ impl Root {
 
     /// 设置页自定义预设「删除」：不弹窗、立即删；删当前保留曲线并回退。
     pub fn delete_eq_custom(&mut self, id: u32, cx: &mut Context<Self>) {
-        let Some(preset) = self
+        let Some(label) = self
             .settings
             .eq
             .custom_presets
             .iter()
             .find(|preset| preset.id == id)
-            .cloned()
+            .map(|preset| crate::ui::eq::custom_preset_display_name(self.language, preset))
         else {
             return;
         };
-        let label = crate::ui::eq::custom_preset_display_name(self.language, &preset);
         let was_current = self.settings.eq.preset_custom_id() == Some(id);
-        let was_flat = self.settings.eq.bands.sanitized().is_all_zero();
         self.settings.eq.delete_custom(id);
         let message = if !was_current {
             self.localized("已删除自定义预设：{}", &[label])
-        } else if was_flat {
+        } else if self.settings.eq.preset == "flat" {
             self.localized("已删除自定义预设：{}；已恢复平直", &[label])
         } else {
             self.localized("已删除自定义预设：{}；曲线保留", &[label])

@@ -2185,10 +2185,23 @@ fn row_note(text: String) -> AnyElement {
 
 /// 面板/列表行内小按钮（签名服务的测速 / 切换 / 删除 / 添加、EQ 恢复平直等）。
 /// 样式跟随旧版式的小按钮语言（surface_elevated 底、Tiny 文本）。
-///
-/// `blocked` 是「置灰但仍可点」的禁用态：文字 `text_faint`、去掉 hover，光标仍保持
-/// 手型，因为调用方仍绑 `on_click`，点击只写状态行说明为什么现在不能点。
 pub(crate) fn small_button(
+    id: impl Into<gpui::ElementId>,
+    label: String,
+) -> gpui::Stateful<gpui::Div> {
+    small_button_inner(id, label, false)
+}
+
+/// 置灰但仍可点的小按钮：文字 `text_faint`、去掉 hover，光标仍保持手型，
+/// 因为调用方仍绑 `on_click`，点击只写状态行说明为什么现在不能点。
+pub(crate) fn small_button_blocked(
+    id: impl Into<gpui::ElementId>,
+    label: String,
+) -> gpui::Stateful<gpui::Div> {
+    small_button_inner(id, label, true)
+}
+
+fn small_button_inner(
     id: impl Into<gpui::ElementId>,
     label: String,
     blocked: bool,
@@ -2247,7 +2260,7 @@ fn signers_panel(root: &mut Root, window: &Window, cx: &mut Context<Root>) -> An
                     .child(root.tr("测速中…"))
                     .into_any_element()
             } else {
-                small_button("signer-test-all", root.tr("全部测速").to_string(), false)
+                small_button("signer-test-all", root.tr("全部测速").to_string())
                     .on_click(cx.listener(|root, _event: &ClickEvent, _window, cx| {
                         root.measure_all_signers(cx);
                     }))
@@ -2364,22 +2377,17 @@ fn signers_panel(root: &mut Root, window: &Window, cx: &mut Context<Root>) -> An
         }
         if !is_active {
             row = row.child(
-                small_button(
-                    ("signer-activate", index),
-                    root.tr("设为当前").to_string(),
-                    false,
-                )
-                .on_click(cx.listener(
-                    move |root, _event: &ClickEvent, _window, cx| {
+                small_button(("signer-activate", index), root.tr("设为当前").to_string()).on_click(
+                    cx.listener(move |root, _event: &ClickEvent, _window, cx| {
                         // 点击时按地址解析（PR #348 二轮审查）：不捕获渲染时下标，
                         // 配置在两次绘制之间被外部重载也不会点错服务。
                         root.set_active_signer(url_for_activate.clone(), cx);
-                    },
-                )),
+                    }),
+                ),
             );
         }
         row = row.child(
-            small_button(("signer-test", index), root.tr("测速").to_string(), false).on_click(
+            small_button(("signer-test", index), root.tr("测速").to_string()).on_click(
                 cx.listener(move |root, _event: &ClickEvent, _window, cx| {
                     root.measure_signer_latency(service.url.clone(), cx);
                 }),
@@ -2387,10 +2395,11 @@ fn signers_panel(root: &mut Root, window: &Window, cx: &mut Context<Root>) -> An
         );
         if !is_builtin {
             row = row.child(
-                small_button(("signer-remove", index), root.tr("删除").to_string(), false)
-                    .on_click(cx.listener(move |root, _event: &ClickEvent, _window, cx| {
+                small_button(("signer-remove", index), root.tr("删除").to_string()).on_click(
+                    cx.listener(move |root, _event: &ClickEvent, _window, cx| {
                         root.remove_signer(url_for_remove.clone(), cx);
-                    })),
+                    }),
+                ),
             );
         }
         panel = panel.child(row);
@@ -2425,17 +2434,16 @@ fn signers_panel(root: &mut Root, window: &Window, cx: &mut Context<Root>) -> An
                 .flex_wrap()
                 .gap(px(theme::space::SM))
                 .child(
-                    small_button("signer-add", root.tr("添加").to_string(), false).on_click(
-                        cx.listener(|root, _event: &ClickEvent, _window, cx| {
+                    small_button("signer-add", root.tr("添加").to_string()).on_click(cx.listener(
+                        |root, _event: &ClickEvent, _window, cx| {
                             root.submit_signer_form(cx);
-                        }),
-                    ),
+                        },
+                    )),
                 )
                 .child(
                     small_button(
                         "signer-restore-builtin",
                         root.tr("恢复内置公共签名").to_string(),
-                        false,
                     )
                     .on_click(cx.listener(
                         |root, _event: &ClickEvent, _window, cx| {

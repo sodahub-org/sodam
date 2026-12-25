@@ -241,9 +241,27 @@ pub(crate) fn visible_custom_presets(
     ordered
 }
 
-/// 保存按钮是否该置灰：先看 20 条上限，再看编号是否耗尽（都不消耗编号）。
+/// 保存自定义预设被拦的原因：先看 20 条上限，再看编号是否耗尽。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CustomSaveBlock {
+    Limit,
+    IdsExhausted,
+}
+
+/// 保存自定义预设被拦的原因；`None` 表示可以保存（都不消耗编号）。
+pub(crate) fn custom_save_block(eq: &EqSettings) -> Option<CustomSaveBlock> {
+    if eq.custom_presets.len() >= MAX_CUSTOM_PRESETS {
+        Some(CustomSaveBlock::Limit)
+    } else if eq.custom_ids_exhausted() {
+        Some(CustomSaveBlock::IdsExhausted)
+    } else {
+        None
+    }
+}
+
+/// 保存按钮是否该置灰。
 pub(crate) fn custom_save_blocked(eq: &EqSettings) -> bool {
-    eq.custom_presets.len() >= MAX_CUSTOM_PRESETS || eq.custom_ids_exhausted()
+    custom_save_block(eq).is_some()
 }
 
 /// 自动前级 / 读数格式：0.1 dB 取整，负数用 U+2212，`-0.0 → 0.0`。
@@ -1039,18 +1057,37 @@ mod tests {
     #[test]
     fn custom_save_blocked_checks_count_then_exhausted_ids() {
         let mut eq = EqSettings::default();
+        assert_eq!(custom_save_block(&eq), None);
         assert!(!custom_save_blocked(&eq));
         for _ in 0..MAX_CUSTOM_PRESETS {
             assert!(eq.save_custom().is_some());
         }
+        assert_eq!(custom_save_block(&eq), Some(CustomSaveBlock::Limit));
         assert!(custom_save_blocked(&eq), "满 20 条置灰");
 
         let mut exhausted = EqSettings {
             next_custom_id: u32::MAX,
             ..EqSettings::default()
         };
+        assert_eq!(custom_save_block(&exhausted), None);
         assert!(!custom_save_blocked(&exhausted), "还能分配一次 u32::MAX");
         assert_eq!(exhausted.save_custom(), Some(u32::MAX));
+        assert_eq!(
+            custom_save_block(&exhausted),
+            Some(CustomSaveBlock::IdsExhausted)
+        );
         assert!(custom_save_blocked(&exhausted), "编号耗尽置灰");
+
+        let mut both = EqSettings::default();
+        for _ in 0..MAX_CUSTOM_PRESETS {
+            assert!(both.save_custom().is_some());
+        }
+        both.next_custom_id = u32::MAX;
+        both.custom_presets[0].id = u32::MAX;
+        assert_eq!(
+            custom_save_block(&both),
+            Some(CustomSaveBlock::Limit),
+            "先检查 20 条上限，再检查编号耗尽"
+        );
     }
 }
