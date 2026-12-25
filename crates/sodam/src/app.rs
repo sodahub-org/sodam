@@ -169,6 +169,56 @@ pub enum Nav {
     Lyrics,
 }
 
+/// 设置页顶部六个分类；只构建当前选中的一栏。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SettingsTab {
+    #[default]
+    General,
+    Playback,
+    Storage,
+    Shortcuts,
+    Advanced,
+    About,
+}
+
+impl SettingsTab {
+    /// 顶部分类的固定顺序。
+    pub const ALL: [Self; 6] = [
+        Self::General,
+        Self::Playback,
+        Self::Storage,
+        Self::Shortcuts,
+        Self::Advanced,
+        Self::About,
+    ];
+
+    /// 分类名（也是 i18n key）。
+    pub fn label_key(self) -> &'static str {
+        match self {
+            Self::General => "常规",
+            Self::Playback => "播放",
+            Self::Storage => "存储",
+            Self::Shortcuts => "快捷键",
+            Self::Advanced => "高级",
+            Self::About => "关于",
+        }
+    }
+}
+
+/// 设置页里当前展开的内联选择行；同一时间最多展开一组。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SettingsSelect {
+    Theme,
+    Language,
+    CloseAction,
+    #[cfg(target_os = "linux")]
+    WindowControls,
+    Quality,
+    AudioRate,
+    #[cfg(target_os = "linux")]
+    AudioBackend,
+}
+
 impl Root {
     /// 侧栏/页面标题用的导航名；听歌模式跟随当前队列来源动态变化。
     pub fn nav_display_label(&self, nav: Nav) -> String {
@@ -830,6 +880,14 @@ pub struct Root {
     /// 该不该拉由 `ContributorsState::should_fetch` 一处判定；独立缓存，
     /// 不参与歌曲封面统计。
     pub contributors: ContributorsState<Arc<Image>>,
+    /// 设置页当前顶部分类；只构建这一栏的内容。
+    pub settings_tab: SettingsTab,
+    /// 设置页里展开中的内联选择行（一次只展开一组）。
+    pub(crate) settings_select: Option<SettingsSelect>,
+    /// 设置页均衡器编辑器是否展开（不持久化）。
+    pub(crate) settings_eq_expanded: bool,
+    /// 设置页右上「更多」菜单的弹出位置（None = 关着）。
+    pub(crate) settings_more_menu: Option<gpui::Point<gpui::Pixels>>,
     /// 签名服务面板展开态（#321）：行默认收起，点「签名服务」行展开。
     pub(crate) settings_signers_open: bool,
     /// 「全部测速」进行中（#321）：期间「全部测速」按钮换成「测速中…」，
@@ -1092,6 +1150,10 @@ impl Root {
             lyrics_demo_position: None,
             lyrics_resume_pending: false,
             settings_scroll: gpui::ScrollHandle::new(),
+            settings_tab: SettingsTab::General,
+            settings_select: None,
+            settings_eq_expanded: false,
+            settings_more_menu: None,
             search_groups_scroll: gpui::ScrollHandle::new(),
             search_tracks_scroll: gpui::UniformListScrollHandle::new(),
             search_artists_scroll: gpui::ScrollHandle::new(),
@@ -1584,13 +1646,18 @@ impl Root {
                 // 设置页签名服务面板（#321）：展开即可截图核对列表与表单。
                 // `signers-test` 额外触发一次「全部测速」（分波限并发、错峰
                 // 发起，开发自查用），仅在显式设置环境变量时生效。
-                "signers" => root.settings_signers_open = true,
+                "signers" => {
+                    root.settings_tab = SettingsTab::Advanced;
+                    root.settings_signers_open = true;
+                }
                 "signers-test" => {
+                    root.settings_tab = SettingsTab::Advanced;
                     root.settings_signers_open = true;
                     root.measure_all_signers(cx);
                 }
                 // 「恢复内置」后的自查（#321）：展开面板、重置内置项、再全部测一次延时。
                 "signers-restore" => {
+                    root.settings_tab = SettingsTab::Advanced;
                     root.settings_signers_open = true;
                     root.restore_builtin_signer(cx);
                     root.measure_all_signers(cx);
@@ -2052,10 +2119,13 @@ impl Root {
         self.set_status_text(self.localized(key, args));
     }
 
-    /// 是否有弹层开着（右键菜单或档位菜单）。遮罩与关闭逻辑只看这一处，
+    /// 是否有弹层开着（右键菜单、档位菜单或设置页「更多」菜单）。遮罩与关闭逻辑只看这一处，
     /// 加第四个菜单时不必再改两个地方。
     pub(crate) fn any_menu_open(&self) -> bool {
-        self.queue_menu.is_some() || self.track_menu.is_some() || self.quality_menu.is_some()
+        self.queue_menu.is_some()
+            || self.track_menu.is_some()
+            || self.quality_menu.is_some()
+            || self.settings_more_menu.is_some()
     }
 
     /// 普通操作反馈：只进入底部状态行，不触发全局 message。
@@ -2454,7 +2524,11 @@ impl Render for Root {
             if std::mem::take(&mut self.modal_focus_pending) || window.focused(cx).is_none() {
                 window.focus(&self.modal_focus, cx);
             }
-        } else if window.focused(cx).is_none() || self.modal_focus.is_focused(window) {
+        } else if window.focused(cx).is_none()
+            || self.modal_focus.is_focused(window)
+            || (self.nav != Nav::Settings
+                && (self.shortcut_focus.is_focused(window) || self.signer_input_focused(window)))
+        {
             // 没有元素聚焦时把焦点收回根元素；刚关掉弹窗时也一样收回来。
             window.focus(&self.workspace_focus, cx);
         }
@@ -2750,6 +2824,7 @@ impl Render for Root {
                                         root.queue_menu = None;
                                         root.track_menu = None;
                                         root.quality_menu = None;
+                                        root.settings_more_menu = None;
                                         cx.notify();
                                     }
                                 }),

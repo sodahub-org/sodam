@@ -1,6 +1,7 @@
 //! 右侧内容区路由与共享列表组件。
 
 use super::*;
+use crate::app::{SettingsSelect, SettingsTab};
 use crate::ui::i18n::Language;
 use crate::ui::text_field::TextField;
 use sodam_core::cache::{CacheUsageSummary, MaintenanceMark};
@@ -300,59 +301,267 @@ fn account_section(root: &Root, cx: &mut Context<Root>) -> AnyElement {
         .into_any_element()
 }
 
-/// 设置页里的一行「单选」：标题 + 说明 + 选中勾。
-///
-/// 音频输出、窗口按钮与关闭行为共用；`enabled = false` 时置灰且不可点。
-fn choice_row(
-    id: String,
-    title: &'static str,
-    hint: &'static str,
-    chosen: bool,
-    enabled: bool,
-    on_click: impl Fn(&ClickEvent, &mut Window, &mut gpui::App) + 'static,
-) -> AnyElement {
-    let row = div()
-        .id(gpui::ElementId::Name(id.into()))
+/// 设置页扁平列表一行的最小高度：控件高 + 一点上下呼吸。
+const SETTINGS_ROW_H: f32 = theme::size::CONTROL + theme::space::SM;
+
+/// 设置页内容区的一个分区标题。
+pub(crate) fn section_caption(title: impl Into<String>) -> impl IntoElement {
+    div()
+        .pt(px(theme::space::SM))
+        .pb(px(theme::space::XS))
+        .text_size(theme::Text::Body.size())
+        .font_weight(gpui::FontWeight::SEMIBOLD)
+        .text_color(theme::text())
+        .child(title.into())
+}
+
+/// 一个完整的设置分区：标题 + 子项，子项之间不加间距（行内自带分隔线）。
+pub(crate) fn settings_section(title: impl Into<String>, children: Vec<AnyElement>) -> AnyElement {
+    div()
+        .flex()
+        .flex_col()
+        .child(section_caption(title))
+        .children(children)
+        .into_any_element()
+}
+
+/// 与行左缘对齐的浅色小字提示。
+fn inset_hint(text: impl IntoElement) -> AnyElement {
+    div()
+        .px(px(theme::space::SM))
+        .pb(px(theme::space::XS))
+        .child(hint_line(text))
+        .into_any_element()
+}
+
+/// 扁平列表的一行：左侧标签、右侧控件；底部细分隔线。
+fn flat_row(id: &'static str, label: impl IntoElement, control: impl IntoElement) -> AnyElement {
+    div()
+        .id(id)
         .flex()
         .flex_row()
         .items_center()
         .justify_between()
         .gap(px(theme::space::LG))
-        .px(px(theme::space::MD))
-        .py(px(theme::space::SM))
-        .rounded(px(theme::radius::ROW))
-        .when(chosen, |this| this.bg(theme::surface_selected()))
-        .when(!enabled, |this| this.opacity(0.45))
+        .min_h(px(SETTINGS_ROW_H))
+        .px(px(theme::space::SM))
+        .border_b_1()
+        .border_color(theme::border())
+        .child(div().flex_1().min_w(px(0.0)).child(label))
         .child(
             div()
                 .flex()
-                .flex_col()
-                .gap(px(theme::space::XS))
+                .flex_row()
+                .items_center()
+                .justify_end()
+                .gap(px(theme::space::SM))
+                .flex_none()
+                .child(control),
+        )
+        .into_any_element()
+}
+
+/// 内联选择行的值文案：次级小字，超宽截断。
+fn select_value(text: String) -> AnyElement {
+    div()
+        .min_w(px(0.0))
+        .truncate()
+        .text_size(theme::Text::Small.size())
+        .text_color(theme::text_muted())
+        .child(text)
+        .into_any_element()
+}
+
+/// 内联选择行的标题：点一下展开/收起选项列表，右侧显示当前值和箭头。
+fn select_header(
+    root: &Root,
+    cx: &mut Context<Root>,
+    id: &'static str,
+    select: SettingsSelect,
+    label: &'static str,
+    value: impl IntoElement,
+) -> AnyElement {
+    let open = root.settings_select == Some(select);
+    div()
+        .id(id)
+        .flex()
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .gap(px(theme::space::LG))
+        .min_h(px(SETTINGS_ROW_H))
+        .px(px(theme::space::SM))
+        .rounded(px(theme::radius::ROW))
+        .cursor_pointer()
+        .hover(|style| style.bg(theme::surface_hover()))
+        .on_click(cx.listener(move |root, _event: &ClickEvent, _window, cx| {
+            root.settings_select = if root.settings_select == Some(select) {
+                None
+            } else {
+                Some(select)
+            };
+            cx.notify();
+        }))
+        .child(
+            div()
+                .flex_none()
+                .text_size(theme::Text::Body.size())
+                .text_color(theme::text())
+                .child(root.tr(label)),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_end()
+                .gap(px(theme::space::SM))
+                .min_w(px(0.0))
+                .child(value)
                 .child(
-                    div()
-                        .text_size(theme::Text::Body.size())
-                        .text_color(if chosen {
-                            theme::text()
-                        } else {
-                            theme::text_muted()
-                        })
-                        .child(title),
-                )
-                .child(
-                    div()
-                        .text_size(theme::Text::Small.size())
-                        .text_color(theme::text_muted())
-                        .child(hint),
+                    svg()
+                        .path(icons::path("chevron-right"))
+                        .size(px(theme::ICON_SM))
+                        .flex_none()
+                        .text_color(theme::text_faint())
+                        .with_transformation(gpui::Transformation::rotate(gpui::percentage(
+                            if open { 0.25 } else { 0.0 },
+                        ))),
                 ),
         )
-        .when(chosen, |this| {
-            this.child(
-                svg()
-                    .path(icons::path("check"))
-                    .size(px(theme::ICON))
-                    .text_color(theme::accent()),
+        .into_any_element()
+}
+
+/// 可点开整行展开/收起的链接行（签名服务等「点开详情」入口）。
+fn link_row(
+    id: &'static str,
+    label: impl IntoElement,
+    value: impl IntoElement,
+    open: bool,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut gpui::App) + 'static,
+) -> AnyElement {
+    div()
+        .id(id)
+        .flex()
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .gap(px(theme::space::LG))
+        .min_h(px(SETTINGS_ROW_H))
+        .px(px(theme::space::SM))
+        .rounded(px(theme::radius::ROW))
+        .cursor_pointer()
+        .hover(|style| style.bg(theme::surface_hover()))
+        .on_click(on_click)
+        .child(div().flex_none().child(label))
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_end()
+                .gap(px(theme::space::SM))
+                .min_w(px(0.0))
+                .child(value)
+                .child(
+                    svg()
+                        .path(icons::path("chevron-right"))
+                        .size(px(theme::ICON_SM))
+                        .flex_none()
+                        .text_color(theme::text_faint())
+                        .with_transformation(gpui::Transformation::rotate(gpui::percentage(
+                            if open { 0.25 } else { 0.0 },
+                        ))),
+                ),
+        )
+        .into_any_element()
+}
+
+/// 展开后的内联选项列表：缩进一层，选项彼此留小间距。
+fn option_group(options: Vec<AnyElement>) -> AnyElement {
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(theme::space::XS))
+        .px(px(theme::space::SM))
+        .pb(px(theme::space::SM))
+        .children(options)
+        .into_any_element()
+}
+
+/// 内联选项行：标题 + 可选说明 + 可选徽章 + 选中勾；`enabled = false` 时置灰不可点。
+#[allow(clippy::too_many_arguments)]
+fn option_row(
+    id: String,
+    title: String,
+    hint: Option<String>,
+    badge: Option<String>,
+    chosen: bool,
+    enabled: bool,
+    leading: Option<AnyElement>,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut gpui::App) + 'static,
+) -> AnyElement {
+    let mut row = div()
+        .id(gpui::ElementId::Name(id.into()))
+        .flex()
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .gap(px(theme::space::MD))
+        .min_h(px(theme::size::CONTROL))
+        .px(px(theme::space::MD))
+        .py(px(theme::space::XS))
+        .rounded(px(theme::radius::ROW))
+        .when(chosen, |this| this.bg(theme::surface_selected()))
+        .when(!enabled, |this| this.opacity(0.45));
+    if let Some(leading) = leading {
+        row = row.child(leading);
+    }
+    row = row.child(
+        div()
+            .flex()
+            .flex_col()
+            .min_w(px(0.0))
+            .flex_1()
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(theme::space::SM))
+                    .min_w(px(0.0))
+                    .child(
+                        div()
+                            .min_w(px(0.0))
+                            .truncate()
+                            .text_size(theme::Text::Body.size())
+                            .text_color(if chosen {
+                                theme::text()
+                            } else {
+                                theme::text_muted()
+                            })
+                            .child(title),
+                    )
+                    .when_some(badge, |this, badge| this.child(badge_pill(badge))),
             )
-        });
+            .when_some(hint, |this, hint| {
+                this.child(
+                    div()
+                        .text_size(theme::Text::Tiny.size())
+                        .text_color(theme::text_faint())
+                        .child(hint),
+                )
+            }),
+    );
+    if chosen {
+        row = row.child(
+            svg()
+                .path(icons::path("check"))
+                .size(px(theme::ICON))
+                .flex_none()
+                .text_color(theme::accent()),
+        );
+    }
     if enabled {
         row.cursor_pointer()
             .hover(|style| style.bg(theme::surface_hover()))
@@ -413,132 +622,142 @@ const AUDIO_RATE_OPTIONS: [(u32, &str, &str); 4] = [
 /// 音频输出设置：采样率全平台可用，输出方式仅 Linux 有意义。
 ///
 /// 改动立即落盘，并向音频线程发重建命令；新流打开后再停旧流并从原位置续播。
-fn audio_output_section(root: &Root, cx: &mut Context<Root>) -> Vec<AnyElement> {
+fn audio_output_settings(root: &Root, cx: &mut Context<Root>) -> Vec<AnyElement> {
+    let mut rows = Vec::new();
+    #[cfg(target_os = "linux")]
+    rows.push(audio_backend_setting(root, cx));
+    rows.push(audio_rate_setting(root, cx));
     let rate_env = sodam_core::audio_config::env_rate_override().is_some();
+    let env_override = rate_env
+        || (cfg!(target_os = "linux")
+            && sodam_core::audio_config::env_backend_override().is_some());
+    if env_override {
+        rows.push(inset_hint(
+            root.tr("环境变量已设置，对应音频选择置灰且不生效")
+                .to_string(),
+        ));
+    }
+    rows
+}
+
+#[cfg(target_os = "linux")]
+fn audio_backend_setting(root: &Root, cx: &mut Context<Root>) -> AnyElement {
+    use sodam_core::audio_config::BackendChoice;
+
     let backend_env = sodam_core::audio_config::env_backend_override().is_some();
-    let env_override = rate_env || (cfg!(target_os = "linux") && backend_env);
-    let mut rows = vec![div()
+    let backend = sodam_core::audio_config::backend();
+    let choices = [
+        (
+            BackendChoice::Auto,
+            root.tr(AUDIO_BACKEND_LABEL_KEYS[0]),
+            root.tr(AUDIO_BACKEND_LABEL_KEYS[1]),
+        ),
+        (
+            BackendChoice::PipeWire,
+            root.tr(AUDIO_BACKEND_LABEL_KEYS[2]),
+            root.tr(AUDIO_BACKEND_LABEL_KEYS[3]),
+        ),
+        (
+            BackendChoice::Alsa,
+            root.tr(AUDIO_BACKEND_LABEL_KEYS[4]),
+            root.tr(AUDIO_BACKEND_LABEL_KEYS[5]),
+        ),
+    ];
+    let selected = match choices.iter().find(|(value, _, _)| *value == backend) {
+        Some((_, title, _)) => *title,
+        None => root.tr(AUDIO_BACKEND_LABEL_KEYS[0]),
+    };
+    let mut children = vec![
+        select_header(
+            root,
+            cx,
+            "settings-backend-select",
+            SettingsSelect::AudioBackend,
+            "音频输出",
+            select_value(selected.to_string()),
+        ),
+        inset_hint(
+            root.tr("选择播放输出方式；切换后会从原位置续播")
+                .to_string(),
+        ),
+    ];
+    if root.settings_select == Some(SettingsSelect::AudioBackend) {
+        let rows = choices
+            .into_iter()
+            .map(|(value, title, hint)| {
+                let key = value.as_key();
+                option_row(
+                    format!("audio-backend-{key}"),
+                    title.to_string(),
+                    Some(hint.to_string()),
+                    None,
+                    value == backend,
+                    !backend_env,
+                    None,
+                    cx.listener(move |root, _event: &ClickEvent, _window, cx| {
+                        root.settings_select = None;
+                        root.set_audio_backend(key, cx);
+                    }),
+                )
+            })
+            .collect();
+        children.push(option_group(rows));
+    }
+    div()
         .flex()
         .flex_col()
-        .gap(px(theme::space::XS))
-        .child(
-            div()
-                .text_size(theme::Text::Large.size())
-                .font_weight(gpui::FontWeight::SEMIBOLD)
-                .text_color(theme::text())
-                .child(root.tr("音频输出")),
-        )
-        .child(
-            div()
-                .text_size(theme::Text::Small.size())
-                .text_color(theme::text_muted())
-                .child(if cfg!(target_os = "linux") {
-                    root.tr("选择播放输出方式；切换后会从原位置续播")
-                } else {
-                    root.tr("使用系统默认输出设备；切换后会从原位置续播")
-                }),
-        )
-        .when(env_override, |this| {
-            this.child(
-                div()
-                    .text_size(theme::Text::Tiny.size())
-                    .text_color(theme::text_faint())
-                    .child(root.tr("环境变量已设置，对应音频选择置灰且不生效")),
-            )
-        })
-        .into_any_element()];
+        .children(children)
+        .into_any_element()
+}
 
-    #[cfg(target_os = "linux")]
-    {
-        use sodam_core::audio_config::BackendChoice;
-
-        let backend = sodam_core::audio_config::backend();
-        let backend_rows = [
-            (
-                BackendChoice::Auto,
-                AUDIO_BACKEND_LABEL_KEYS[0],
-                AUDIO_BACKEND_LABEL_KEYS[1],
-            ),
-            (
-                BackendChoice::PipeWire,
-                AUDIO_BACKEND_LABEL_KEYS[2],
-                AUDIO_BACKEND_LABEL_KEYS[3],
-            ),
-            (
-                BackendChoice::Alsa,
-                AUDIO_BACKEND_LABEL_KEYS[4],
-                AUDIO_BACKEND_LABEL_KEYS[5],
-            ),
-        ]
-        .into_iter()
-        .map(|(value, title, hint)| {
-            let key = value.as_key();
-            choice_row(
-                format!("audio-backend-{key}"),
-                root.tr(title),
-                root.tr(hint),
-                value == backend,
-                !backend_env,
-                cx.listener(move |root, _event: &ClickEvent, _window, cx| {
-                    root.set_audio_backend(key, cx);
-                }),
-            )
-        })
-        .collect::<Vec<_>>();
-        rows.push(
-            div()
-                .flex()
-                .flex_col()
-                .gap(px(theme::space::XS))
-                .children(backend_rows)
-                .into_any_element(),
-        );
+fn audio_rate_setting(root: &Root, cx: &mut Context<Root>) -> AnyElement {
+    let rate_env = sodam_core::audio_config::env_rate_override().is_some();
+    let current_rate = sodam_core::audio_config::sample_rate();
+    let current_label = AUDIO_RATE_OPTIONS
+        .iter()
+        .find(|(value, _, _)| *value == current_rate)
+        .map(|(_, title, _)| root.tr(title).to_string())
+        .unwrap_or_else(|| format!("{current_rate} Hz"));
+    let mut children = vec![
+        select_header(
+            root,
+            cx,
+            "settings-rate-select",
+            SettingsSelect::AudioRate,
+            "输出采样率",
+            select_value(current_label),
+        ),
+        inset_hint(
+            root.tr("默认 48 kHz；更高采样率需要音频设备支持")
+                .to_string(),
+        ),
+    ];
+    if root.settings_select == Some(SettingsSelect::AudioRate) {
+        let rows = AUDIO_RATE_OPTIONS
+            .into_iter()
+            .map(|(value, title, hint)| {
+                option_row(
+                    format!("audio-rate-{value}"),
+                    root.tr(title).to_string(),
+                    Some(root.tr(hint).to_string()),
+                    None,
+                    value == current_rate,
+                    !rate_env,
+                    None,
+                    cx.listener(move |root, _event: &ClickEvent, _window, cx| {
+                        root.settings_select = None;
+                        root.set_audio_sample_rate(value, cx);
+                    }),
+                )
+            })
+            .collect();
+        children.push(option_group(rows));
     }
-
-    let rate_rows = AUDIO_RATE_OPTIONS
-        .into_iter()
-        .map(|(value, title, hint)| {
-            choice_row(
-                format!("audio-rate-{value}"),
-                root.tr(title),
-                root.tr(hint),
-                value == sodam_core::audio_config::sample_rate(),
-                !rate_env,
-                cx.listener(move |root, _event: &ClickEvent, _window, cx| {
-                    root.set_audio_sample_rate(value, cx);
-                }),
-            )
-        })
-        .collect::<Vec<_>>();
-    rows.push(
-        div()
-            .flex()
-            .flex_col()
-            .gap(px(theme::space::XS))
-            .child(
-                div()
-                    .text_size(theme::Text::Body.size())
-                    .font_weight(gpui::FontWeight::MEDIUM)
-                    .text_color(theme::text())
-                    .child(root.tr("输出采样率")),
-            )
-            .child(
-                div()
-                    .text_size(theme::Text::Small.size())
-                    .text_color(theme::text_muted())
-                    .child(root.tr("默认 48 kHz；更高采样率需要音频设备支持")),
-            )
-            .into_any_element(),
-    );
-    rows.push(
-        div()
-            .flex()
-            .flex_col()
-            .gap(px(theme::space::XS))
-            .children(rate_rows)
-            .into_any_element(),
-    );
-    rows
+    div()
+        .flex()
+        .flex_col()
+        .children(children)
+        .into_any_element()
 }
 
 /// Linux 专属：窗口控制按钮的显示策略。
@@ -546,9 +765,9 @@ fn audio_output_section(root: &Root, cx: &mut Context<Root>) -> Vec<AnyElement> 
 /// 只有 Linux 需要这个开关：Windows 一定会去掉系统标题栏、macOS 用系统红绿灯，
 /// 其它平台直接返回空，不占布局。
 #[cfg(target_os = "linux")]
-fn window_controls_section(root: &Root, cx: &mut Context<Root>) -> Option<AnyElement> {
+fn window_controls_setting(root: &Root, cx: &mut Context<Root>) -> Option<AnyElement> {
     let current = TitlebarMode::from_key(&root.settings.titlebar);
-    let rows: Vec<AnyElement> = [
+    let choices = [
         (
             TitlebarMode::Auto,
             root.tr("自动（跟随桌面）"),
@@ -564,75 +783,79 @@ fn window_controls_section(root: &Root, cx: &mut Context<Root>) -> Option<AnyEle
             root.tr("不显示"),
             root.tr("完全交给桌面管理窗口，不画任何按钮"),
         ),
-    ]
-    .into_iter()
-    .map(|(mode, title, hint)| {
-        choice_row(
-            format!("titlebar-set-{}", mode.key()),
-            title,
-            hint,
-            mode == current,
-            true,
-            cx.listener(move |root, _event: &ClickEvent, _window, cx| {
-                root.settings.titlebar = mode.key().to_string();
-                root.save_settings();
-                let status = match mode {
-                    TitlebarMode::Auto => root.tr("窗口按钮：自动（跟随桌面）").to_string(),
-                    TitlebarMode::Always => root.tr("窗口按钮：总是显示").to_string(),
-                    TitlebarMode::Never => root.tr("窗口按钮：不显示").to_string(),
-                };
-                root.set_status_text(status);
-                cx.notify();
-            }),
-        )
-    })
-    .collect();
-
+    ];
+    let selected = match choices.iter().find(|(mode, _, _)| *mode == current) {
+        Some((_, title, _)) => *title,
+        None => root.tr("自动（跟随桌面）"),
+    };
+    let mut children = vec![
+        select_header(
+            root,
+            cx,
+            "settings-window-controls-select",
+            SettingsSelect::WindowControls,
+            "窗口按钮",
+            select_value(selected.to_string()),
+        ),
+        inset_hint(
+            root.tr("Linux 下是否自绘最小化 / 最大化 / 关闭按钮")
+                .to_string(),
+        ),
+    ];
+    if root.settings_select == Some(SettingsSelect::WindowControls) {
+        let rows = choices
+            .into_iter()
+            .map(|(mode, title, hint)| {
+                option_row(
+                    format!("titlebar-set-{}", mode.key()),
+                    title.to_string(),
+                    Some(hint.to_string()),
+                    None,
+                    mode == current,
+                    true,
+                    None,
+                    cx.listener(move |root, _event: &ClickEvent, _window, cx| {
+                        root.settings_select = None;
+                        root.settings.titlebar = mode.key().to_string();
+                        root.save_settings();
+                        let status = match mode {
+                            TitlebarMode::Auto => root.tr("窗口按钮：自动（跟随桌面）").to_string(),
+                            TitlebarMode::Always => root.tr("窗口按钮：总是显示").to_string(),
+                            TitlebarMode::Never => root.tr("窗口按钮：不显示").to_string(),
+                        };
+                        root.set_status_text(status);
+                        cx.notify();
+                    }),
+                )
+            })
+            .collect();
+        children.push(option_group(rows));
+    }
     Some(
         div()
             .flex()
             .flex_col()
-            .gap(px(theme::space::XS))
-            .child(
-                div()
-                    .text_size(theme::Text::Large.size())
-                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                    .text_color(theme::text())
-                    .child(root.tr("窗口")),
-            )
-            .child(
-                div()
-                    .text_size(theme::Text::Small.size())
-                    .text_color(theme::text_muted())
-                    .child(root.tr("Linux 下是否自绘最小化 / 最大化 / 关闭按钮")),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(theme::space::XS))
-                    .children(rows),
-            )
+            .children(children)
             .into_any_element(),
     )
 }
 
 #[cfg(not(target_os = "linux"))]
-fn window_controls_section(_root: &Root, _cx: &mut Context<Root>) -> Option<AnyElement> {
+fn window_controls_setting(_root: &Root, _cx: &mut Context<Root>) -> Option<AnyElement> {
     None
 }
 
 /// 关闭主窗口时的行为：退出 / 收进托盘 / 每次询问。
 ///
 /// 三端共用。没有托盘宿主时「隐藏到托盘」置灰：藏起来就找不回来了。
-fn close_behavior_section(root: &Root, cx: &mut Context<Root>) -> AnyElement {
+fn close_action_setting(root: &Root, cx: &mut Context<Root>) -> AnyElement {
     let tray_available = root.tray_available_now();
     let stored = CloseAction::from_key(&root.settings.close_action);
     let effective = CloseAction::decide_from(stored, tray_available);
     // 选中态画用户存下来的那个；只有没选过时才画这次实际会怎么走。
     // 存了「隐藏」但桌面没托盘时，那一行仍然带勾并置灰——说明它还在，只是暂时不可用。
     let chosen = stored.unwrap_or(effective);
-    let rows: Vec<AnyElement> = [
+    let choices = [
         (
             CloseAction::Quit,
             root.tr("退出应用"),
@@ -655,118 +878,104 @@ fn close_behavior_section(root: &Root, cx: &mut Context<Root>) -> AnyElement {
             root.tr("每次关闭都弹窗让你选"),
             true,
         ),
-    ]
-    .into_iter()
-    .map(|(action, title, hint, enabled)| {
-        choice_row(
-            format!("close-action-{}", action.key()),
-            title,
-            hint,
-            chosen == action,
-            enabled,
-            cx.listener(move |root, _event: &ClickEvent, _window, cx| {
-                root.settings.close_action = action.key().to_string();
-                root.save_settings();
-                let status = match action {
-                    CloseAction::Quit => root.tr("关闭按钮：退出应用").to_string(),
-                    CloseAction::Hide => root.tr("关闭按钮：隐藏到托盘").to_string(),
-                    CloseAction::Ask => root.tr("关闭按钮：每次询问").to_string(),
-                };
-                root.set_status_text(status);
-                cx.notify();
-            }),
-        )
-    })
-    .collect();
-
+    ];
+    let selected = match choices.iter().find(|(action, _, _, _)| *action == chosen) {
+        Some((_, title, _, _)) => *title,
+        None => root.tr("每次询问"),
+    };
+    let mut children = vec![
+        select_header(
+            root,
+            cx,
+            "settings-close-select",
+            SettingsSelect::CloseAction,
+            "点击关闭按钮时",
+            select_value(selected.to_string()),
+        ),
+        inset_hint(
+            match (tray_available, effective) {
+                (true, _) => root.tr("点关闭按钮时怎么处理；托盘菜单里也能退出应用"),
+                (false, CloseAction::Ask) => {
+                    root.tr("当前桌面没有系统托盘，弹窗里只会给「退出应用」")
+                }
+                (false, _) => root.tr("当前桌面没有系统托盘，关闭窗口会直接退出应用"),
+            }
+            .to_string(),
+        ),
+    ];
+    if root.settings_select == Some(SettingsSelect::CloseAction) {
+        let rows = choices
+            .into_iter()
+            .map(|(action, title, hint, enabled)| {
+                option_row(
+                    format!("close-action-{}", action.key()),
+                    title.to_string(),
+                    Some(hint.to_string()),
+                    None,
+                    chosen == action,
+                    enabled,
+                    None,
+                    cx.listener(move |root, _event: &ClickEvent, _window, cx| {
+                        root.settings_select = None;
+                        root.settings.close_action = action.key().to_string();
+                        root.save_settings();
+                        let status = match action {
+                            CloseAction::Quit => root.tr("关闭按钮：退出应用").to_string(),
+                            CloseAction::Hide => root.tr("关闭按钮：隐藏到托盘").to_string(),
+                            CloseAction::Ask => root.tr("关闭按钮：每次询问").to_string(),
+                        };
+                        root.set_status_text(status);
+                        cx.notify();
+                    }),
+                )
+            })
+            .collect();
+        children.push(option_group(rows));
+    }
     div()
         .flex()
         .flex_col()
-        .gap(px(theme::space::XS))
-        .child(
-            div()
-                .text_size(theme::Text::Large.size())
-                .font_weight(gpui::FontWeight::SEMIBOLD)
-                .text_color(theme::text())
-                .child(root.tr("关闭主窗口时")),
-        )
-        .child(
-            div()
-                .text_size(theme::Text::Small.size())
-                .text_color(theme::text_muted())
-                .child(match (tray_available, effective) {
-                    (true, _) => root.tr("点关闭按钮时怎么处理；托盘菜单里也能退出应用"),
-                    (false, CloseAction::Ask) => {
-                        root.tr("当前桌面没有系统托盘，弹窗里只会给「退出应用」")
-                    }
-                    (false, _) => root.tr("当前桌面没有系统托盘，关闭窗口会直接退出应用"),
-                }),
-        )
-        .child(
-            div()
-                .flex()
-                .flex_col()
-                .gap(px(theme::space::XS))
-                .children(rows),
-        )
+        .children(children)
         .into_any_element()
 }
 
-fn search_history_section(root: &Root, cx: &mut Context<Root>) -> AnyElement {
+fn search_history_setting(root: &Root, cx: &mut Context<Root>) -> AnyElement {
     let enabled = root.settings.search_history_is_enabled();
     let count = root.settings.search_history.len();
-    let mut section = div()
-        .flex()
-        .flex_col()
-        .gap(px(theme::space::XS))
-        .child(
+    let switch = crate::ui::switch::render(
+        "search-history-toggle",
+        enabled,
+        |root, _window, cx| root.toggle_search_history(cx),
+        cx,
+    );
+    let mut children = vec![
+        flat_row(
+            "settings-search-history-row",
             div()
-                .text_size(theme::Text::Large.size())
-                .font_weight(gpui::FontWeight::SEMIBOLD)
+                .text_size(theme::Text::Body.size())
                 .text_color(theme::text())
-                .child(root.tr("搜索历史")),
-        )
-        .child(
-            div()
-                .text_size(theme::Text::Small.size())
-                .text_color(theme::text_muted())
-                .child(root.tr("仅保存在本机，最多保留 10 条；关闭后会清空记录")),
-        )
-        .child(
-            div()
-                .flex()
-                .flex_row()
-                .items_center()
-                .justify_between()
-                .gap(px(theme::space::LG))
-                .px(px(theme::space::MD))
-                .py(px(theme::space::SM))
-                .rounded(px(theme::radius::ROW))
-                .bg(theme::surface())
-                .child(
-                    div()
-                        .text_size(theme::Text::Body.size())
-                        .text_color(theme::text())
-                        .child(root.tr("保存搜索历史")),
-                )
-                .child(crate::ui::switch::render(
-                    "search-history-toggle",
-                    enabled,
-                    |root, _window, cx| root.toggle_search_history(cx),
-                    cx,
-                )),
-        );
-
+                .child(root.tr("保存搜索历史")),
+            switch,
+        ),
+        inset_hint(
+            root.tr("仅保存在本机，最多保留 10 条；关闭后会清空记录")
+                .to_string(),
+        ),
+    ];
     if count > 0 {
-        section = section.child(
+        children.push(
             div()
                 .flex()
                 .flex_row()
                 .items_center()
                 .justify_between()
                 .gap(px(theme::space::MD))
+                .min_h(px(theme::size::CONTROL))
+                .px(px(theme::space::SM))
                 .child(
                     div()
+                        .min_w(px(0.0))
+                        .truncate()
                         .text_size(theme::Text::Small.size())
                         .text_color(theme::text_muted())
                         .child(root.localized("已保存 {} 条搜索历史", &[count.to_string()])),
@@ -774,6 +983,7 @@ fn search_history_section(root: &Root, cx: &mut Context<Root>) -> AnyElement {
                 .child(
                     div()
                         .id("settings-search-history-clear")
+                        .flex_none()
                         .cursor_pointer()
                         .text_size(theme::Text::Small.size())
                         .text_color(theme::accent())
@@ -782,11 +992,15 @@ fn search_history_section(root: &Root, cx: &mut Context<Root>) -> AnyElement {
                             root.clear_search_history(cx);
                         }))
                         .child(root.tr("清空")),
-                ),
+                )
+                .into_any_element(),
         );
     }
-
-    section.into_any_element()
+    div()
+        .flex()
+        .flex_col()
+        .children(children)
+        .into_any_element()
 }
 
 /// 设置页 → 诊断区块的一行开关：左侧标题与说明，右侧是既有的 switch 组件。
@@ -842,20 +1056,12 @@ fn diagnostic_log_section(root: &Root, cx: &mut Context<Root>) -> AnyElement {
     div()
         .flex()
         .flex_col()
-        .gap(px(theme::space::SM))
-        .child(
-            div()
-                .text_size(theme::Text::Large.size())
-                .font_weight(gpui::FontWeight::SEMIBOLD)
-                .text_color(theme::text())
-                .child(root.tr("诊断日志")),
-        )
-        .child(
-            div()
-                .text_size(theme::Text::Small.size())
-                .text_color(theme::text_muted())
-                .child(root.tr("默认记录在本机，用于排查播放问题；「清空缓存」不会删除它们")),
-        )
+        .gap(px(theme::space::XS))
+        .child(section_caption(root.tr("诊断日志")))
+        .child(inset_hint(
+            root.tr("默认记录在本机，用于排查播放问题；「清空缓存」不会删除它们")
+                .to_string(),
+        ))
         .child(
             div()
                 .truncate()
@@ -921,21 +1127,458 @@ fn diagnostic_log_section(root: &Root, cx: &mut Context<Root>) -> AnyElement {
         .into_any_element()
 }
 
-pub(crate) fn settings_view(
-    root: &mut Root,
-    window: &Window,
-    cx: &mut Context<Root>,
-) -> AnyElement {
-    // 档位与名称都从核心层派生（`TIERS` + `label_key`）。
-    // 档位是“上限”而不是“目标”：libresoda 在没有任何候选低于上限时，会回退成全部候选
-    //（实际可能比所选更高）。逐档「优先 X…回退」说明已合并为一条（#93 §5.2），
-    // 在选项列表后只出现一次。
+fn general_tab(root: &Root, cx: &mut Context<Root>) -> Vec<AnyElement> {
+    let mut window_rows = Vec::new();
+    window_rows.extend(window_controls_setting(root, cx));
+    window_rows.push(close_action_setting(root, cx));
+    window_rows.push(search_history_setting(root, cx));
+    vec![
+        settings_section(root.tr("账号"), vec![account_section(root, cx)]),
+        settings_section(
+            root.tr("外观与语言"),
+            vec![theme_setting(root, cx), language_setting(root, cx)],
+        ),
+        settings_section(root.tr("窗口与搜索"), window_rows),
+    ]
+}
+
+/// 常规 → 外观与语言 → 主题：展开后是三条紧凑选项。
+fn theme_setting(root: &Root, cx: &mut Context<Root>) -> AnyElement {
+    let choices = [
+        (None, root.tr("跟随系统")),
+        (Some(ThemeKind::Dark), root.tr("深色")),
+        (Some(ThemeKind::Light), root.tr("浅色")),
+    ];
+    let selected = match choices.iter().find(|(value, _)| match value {
+        None => root.theme_follows_system,
+        Some(kind) => !root.theme_follows_system && root.theme == *kind,
+    }) {
+        Some((_, title)) => *title,
+        None => root.tr("跟随系统"),
+    };
+    let mut children = vec![select_header(
+        root,
+        cx,
+        "settings-theme-select",
+        SettingsSelect::Theme,
+        "主题",
+        select_value(selected.to_string()),
+    )];
+    if root.settings_select == Some(SettingsSelect::Theme) {
+        let rows = choices
+            .into_iter()
+            .map(|(value, title)| {
+                let chosen = match value {
+                    None => root.theme_follows_system,
+                    Some(kind) => !root.theme_follows_system && root.theme == kind,
+                };
+                let id = match value {
+                    None => "theme-set-system".to_string(),
+                    Some(kind) => format!("theme-set-{}", kind.key()),
+                };
+                // 跟随系统的色块用黑白对角渐变，直观表示「深色/浅色都由系统定」。
+                let swatch: gpui::Background = match value {
+                    None => gpui::linear_gradient(
+                        135.0,
+                        gpui::linear_color_stop(theme::hex(0x0A0A0A), 0.0),
+                        gpui::linear_color_stop(theme::hex(0xFFFFFF), 1.0),
+                    ),
+                    Some(ThemeKind::Light) => theme::hex(0xFFFFFF).into(),
+                    Some(ThemeKind::Dark) => theme::hex(0x0A0A0A).into(),
+                };
+                let leading = div()
+                    .flex_none()
+                    .size(px(14.0))
+                    .rounded(px(theme::radius::PILL))
+                    .border_1()
+                    .border_color(theme::border())
+                    .bg(swatch)
+                    .into_any_element();
+                option_row(
+                    id,
+                    title.to_string(),
+                    None,
+                    None,
+                    chosen,
+                    true,
+                    Some(leading),
+                    cx.listener(move |root, _event: &ClickEvent, _window, cx| {
+                        root.settings_select = None;
+                        match value {
+                            None => root.set_ui_theme_system(cx),
+                            Some(kind) => root.set_ui_theme(kind, cx),
+                        }
+                    }),
+                )
+            })
+            .collect();
+        children.push(option_group(rows));
+    }
+    div()
+        .flex()
+        .flex_col()
+        .children(children)
+        .into_any_element()
+}
+
+/// 常规 → 外观与语言 → 语言。
+fn language_setting(root: &Root, cx: &mut Context<Root>) -> AnyElement {
+    let choices = [
+        (Language::System, root.tr("跟随系统")),
+        (Language::Chinese, "中文"),
+        (Language::English, "English"),
+    ];
+    let chosen_for = |value: Language| {
+        if root.language_follows_system {
+            matches!(value, Language::System)
+        } else {
+            !matches!(value, Language::System) && root.language == value
+        }
+    };
+    let selected = match choices.iter().find(|(value, _)| chosen_for(*value)) {
+        Some((_, title)) => *title,
+        None => root.tr("跟随系统"),
+    };
+    let mut children = vec![select_header(
+        root,
+        cx,
+        "settings-language-select",
+        SettingsSelect::Language,
+        "语言",
+        select_value(selected.to_string()),
+    )];
+    if root.settings_select == Some(SettingsSelect::Language) {
+        let rows = choices
+            .into_iter()
+            .map(|(value, title)| {
+                let chosen = chosen_for(value);
+                option_row(
+                    format!("language-set-{value:?}"),
+                    title.to_string(),
+                    None,
+                    None,
+                    chosen,
+                    true,
+                    None,
+                    cx.listener(move |root, _event: &ClickEvent, _window, cx| {
+                        root.settings_select = None;
+                        match value {
+                            Language::System => {
+                                // 与 set_language 共用同一套语言状态应用（含 macOS 菜单刷新），
+                                // 只额外把配置回写成 auto。
+                                root.apply_language_state("auto", cx);
+                                root.settings.language = "auto".to_string();
+                                root.save_settings();
+                                root.set_status_text(root.localized("语言已恢复为跟随系统", &[]));
+                            }
+                            language => root.set_language(language, cx),
+                        }
+                        cx.notify();
+                    }),
+                )
+            })
+            .collect();
+        children.push(option_group(rows));
+    }
+    div()
+        .flex()
+        .flex_col()
+        .children(children)
+        .into_any_element()
+}
+
+/// 播放 → 音质与输出 / 音效；只有切到本栏时才构造选项与均衡器。
+fn playback_tab(root: &mut Root, cx: &mut Context<Root>) -> Vec<AnyElement> {
+    let mut output_rows = vec![quality_setting(root, cx)];
+    output_rows.extend(audio_output_settings(root, cx));
+    vec![
+        settings_section(root.tr("音质与输出"), output_rows),
+        super::eq::section(root, cx),
+    ]
+}
+
+/// 音质偏好：收起时只有一行当前档位，点开才列出全部档位。
+fn quality_setting(root: &Root, cx: &mut Context<Root>) -> AnyElement {
+    let language = root.language;
+    let current = root.settings.quality_intent().as_setting().to_string();
+    let current_label = crate::ui::player_bar::quality_label(&current, language);
+    // 来源提示与徽章：区分用户手动选择、程序推导与未知来源。
+    // 在全新未配置的「自动」项上（Unknown + Auto）不展示徽章，避免新用户误解。
+    let (source_badge, source_hint) =
+        match (root.settings.quality_source, root.settings.quality_intent()) {
+            (sodam_core::quality::QualitySource::Derived, _) => (
+                Some(root.tr("程序推导")),
+                Some(root.tr("当前档位由程序推导，点「自动」即可恢复跟随账号权益")),
+            ),
+            (
+                sodam_core::quality::QualitySource::Unknown,
+                sodam_core::quality::QualityIntent::Auto,
+            ) => (None, None),
+            (sodam_core::quality::QualitySource::Unknown, _) => (
+                Some(root.tr("来源未知")),
+                Some(root.tr("若不是你选的，点「自动」即可恢复跟随账号权益")),
+            ),
+            // 手动选择不再另写说明行（#93 §5.1）：徽章本身就说明了状态。
+            (sodam_core::quality::QualitySource::User, _) => (Some(root.tr("手动选择")), None),
+        };
+    let value = div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(theme::space::SM))
+        .min_w(px(0.0))
+        .child(
+            div()
+                .min_w(px(0.0))
+                .truncate()
+                .text_size(theme::Text::Small.size())
+                .text_color(theme::text_muted())
+                .child(current_label),
+        )
+        .when_some(source_badge, |this, badge| this.child(badge_pill(badge)))
+        .into_any_element();
+    let mut children = vec![
+        select_header(
+            root,
+            cx,
+            "settings-quality-select",
+            SettingsSelect::Quality,
+            "音质偏好",
+            value,
+        ),
+        inset_hint(root.tr("没有可用档位时自动回退可用档位").to_string()),
+    ];
+    if let Some(hint) = source_hint {
+        children.push(inset_hint(hint.to_string()));
+    }
+    children.push(inset_hint(
+        root.tr("已缓存的歌曲会保持原来的档位；想按新权益重取，清空缓存或换一首")
+            .to_string(),
+    ));
+    if root.settings_select == Some(SettingsSelect::Quality) {
+        let options: Vec<(&str, String)> = std::iter::once(sodam_core::quality::AUTO)
+            .chain(sodam_core::quality::TIERS)
+            .map(|value| (value, crate::ui::player_bar::quality_label(value, language)))
+            .collect();
+        let rows = options
+            .into_iter()
+            .map(|(option, title)| {
+                let chosen = option == current.as_str();
+                let hint = (option == sodam_core::quality::AUTO).then(|| {
+                    root.tr("不设上限，按账号权益和单曲可用档位取最高")
+                        .to_string()
+                });
+                let badge = if chosen {
+                    source_badge.map(str::to_string)
+                } else {
+                    None
+                };
+                let option_value = option.to_string();
+                option_row(
+                    format!("quality-set-{option_value}"),
+                    title,
+                    hint,
+                    badge,
+                    chosen,
+                    true,
+                    None,
+                    cx.listener(move |root, _event: &ClickEvent, _window, cx| {
+                        root.settings_select = None;
+                        root.set_quality(&option_value, cx);
+                        cx.notify();
+                    }),
+                )
+            })
+            .collect();
+        children.push(option_group(rows));
+    }
+    div()
+        .flex()
+        .flex_col()
+        .children(children)
+        .into_any_element()
+}
+
+/// 存储 → 缓存上限与占用。
+fn storage_tab(root: &Root, cx: &mut Context<Root>) -> Vec<AnyElement> {
+    vec![
+        settings_section(
+            root.tr("缓存"),
+            vec![cache_limit_setting(root, cx), cache_usage_setting(root, cx)],
+        ),
+        batch_upgrade_section(root, cx),
+    ]
+}
+
+fn cache_limit_setting(root: &Root, cx: &mut Context<Root>) -> AnyElement {
+    let usage = root.cache_summary;
+    let limit_bytes = root.settings.audio_cache_limit_mb * 1024 * 1024;
+    // 维护正在跑、或强制请求还排着队时，旧结论已经不作数，别拿它报「上次没删动」。
+    let mark = if root.cache_maintenance_running || root.cache_check.owed() {
+        None
+    } else {
+        root.cache_mark.as_ref()
+    };
+    let blocked_hint = cache_blocked_hint(root.language, mark, usage, limit_bytes);
+    let limit_buttons: Vec<AnyElement> = [
+        (
+            "−1 GiB".to_string(),
+            root.settings.audio_cache_limit_mb.saturating_sub(1024),
+        ),
+        ("5 GiB".to_string(), 5 * 1024),
+        ("10 GiB".to_string(), 10 * 1024),
+        ("20 GiB".to_string(), 20 * 1024),
+        ("50 GiB".to_string(), 50 * 1024),
+        (
+            "+1 GiB".to_string(),
+            root.settings.audio_cache_limit_mb.saturating_add(1024),
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    .map(|(index, (label, limit))| {
+        div()
+            .id(("cache-limit", index))
+            .h(px(theme::size::CONTROL_SM))
+            .px(px(theme::space::MD))
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded(px(theme::radius::ROW))
+            .bg(if root.settings.audio_cache_limit_mb == limit {
+                theme::surface_selected()
+            } else {
+                theme::surface_elevated()
+            })
+            .hover(|style| style.bg(theme::surface_hover()))
+            .cursor_pointer()
+            .text_size(theme::Text::Small.size())
+            .child(label)
+            .on_click(cx.listener(move |root, _event: &ClickEvent, _window, cx| {
+                root.set_cache_limit_mb(limit, cx);
+            }))
+            .into_any_element()
+    })
+    .collect();
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(theme::space::XS))
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(px(theme::space::LG))
+                .min_h(px(SETTINGS_ROW_H))
+                .px(px(theme::space::SM))
+                .border_b_1()
+                .border_color(theme::border())
+                .child(
+                    div()
+                        .text_size(theme::Text::Body.size())
+                        .text_color(theme::text())
+                        .child(root.tr("缓存上限")),
+                )
+                .child(
+                    div()
+                        .text_size(theme::Text::Small.size())
+                        .text_color(theme::text_muted())
+                        .child(human_bytes(limit_bytes)),
+                ),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .flex_wrap()
+                .gap(px(theme::space::SM))
+                .px(px(theme::space::SM))
+                .children(limit_buttons),
+        )
+        .child(inset_hint(root.localized(
+            "音频缓存上限：{}（合计还含封面，封面另有 {} 上限）",
+            &[
+                human_bytes(limit_bytes),
+                human_bytes(sodam_core::cache::COVER_LIMIT_MB * 1024 * 1024),
+            ],
+        )))
+        .children(blocked_hint.map(|hint| inset_hint(hint.to_string())))
+        .child(inset_hint(
+            root.tr("自动清理较早使用的歌曲；占用偶尔会暂时超过上限")
+                .to_string(),
+        ))
+        .into_any_element()
+}
+
+fn cache_usage_setting(root: &Root, cx: &mut Context<Root>) -> AnyElement {
+    let usage = root.cache_summary;
+    let usage_hint = cache_usage_hint(root.language, usage);
+    // 灰态仍接收点击，让 clear_cache 说明为什么现在不能清。
+    let mut clear_button = div()
+        .id("clear-cache")
+        .flex()
+        .items_center()
+        .justify_center()
+        .h(px(theme::size::CONTROL))
+        .w(px(140.0))
+        .rounded(px(theme::radius::ROW))
+        .text_size(theme::Text::Small.size())
+        .bg(theme::surface_elevated())
+        .cursor_pointer()
+        .hover(|style| style.bg(theme::surface_hover()))
+        .on_click(cx.listener(|root, _event: &ClickEvent, _window, cx| {
+            root.clear_cache(cx);
+        }));
+    if root.batch_upgrading && !root.batch_upgrade_cancel {
+        clear_button = clear_button.text_color(theme::text_faint());
+    } else {
+        clear_button = clear_button.text_color(theme::text());
+    }
+    clear_button = clear_button.child(if root.cache_clearing {
+        root.tr("正在清理…")
+    } else {
+        root.tr("清空缓存")
+    });
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(theme::space::XS))
+        .pt(px(theme::space::XS))
+        .px(px(theme::space::SM))
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(theme::space::XS))
+                .pb(px(theme::space::SM))
+                .border_b_1()
+                .border_color(theme::border())
+                .child(
+                    div()
+                        .text_size(theme::Text::Body.size())
+                        .text_color(theme::text())
+                        .child(root.tr("缓存占用")),
+                )
+                .child(
+                    div()
+                        .text_size(theme::Text::Small.size())
+                        .text_color(theme::text_muted())
+                        .child(cache_usage_line(root.language, usage)),
+                )
+                .children(usage_hint.map(hint_line)),
+        )
+        .child(clear_button)
+        .child(hint_line(
+            root.tr("正在播放或下载的文件会保留，等它们停用后再清一次"),
+        ))
+        .into_any_element()
+}
+
+fn batch_upgrade_section(root: &Root, cx: &mut Context<Root>) -> AnyElement {
     let language = root.language;
     let label_for = |value: &str| crate::ui::player_bar::quality_label(value, language);
-    let options: Vec<(&str, String)> = std::iter::once(sodam_core::quality::AUTO)
-        .chain(sodam_core::quality::TIERS)
-        .map(|value| (value, label_for(value)))
-        .collect();
     // 批量升级同样从 `TIERS` 派生，避免播放档位能选、批量升级却少几档。
     let batch_tiers: Vec<(&str, String)> = sodam_core::quality::TIERS
         .into_iter()
@@ -985,967 +1628,637 @@ pub(crate) fn settings_view(
             &batch_target,
             root.account.as_ref().map(|account| account.vip),
         );
-    // 勾选的是**意图**；配置里的空串是历史写法，按「自动」显示。
-    let current = root.settings.quality_intent().as_setting().to_string();
-
-    // 来源提示与徽章：区分用户手动选择、程序推导与未知来源。
-    // 在全新未配置的「自动」项上（Unknown + Auto）不展示徽章，避免新用户误解。
-    // Derived = 程序写入（如 SODAM_QUALITY 覆盖），徽章与 hint 同一个语义（#77，
-    // PR #348 审查意见）；旧配置缺来源是 Unknown，走下面的「来源未知」分支。
-    let (source_badge, source_hint) =
-        match (root.settings.quality_source, root.settings.quality_intent()) {
-            (sodam_core::quality::QualitySource::Derived, _) => (
-                Some(root.tr("程序推导")),
-                Some(root.tr("当前档位由程序推导，点「自动」即可恢复跟随账号权益")),
-            ),
-            (
-                sodam_core::quality::QualitySource::Unknown,
-                sodam_core::quality::QualityIntent::Auto,
-            ) => (None, None),
-            (sodam_core::quality::QualitySource::Unknown, _) => (
-                Some(root.tr("来源未知")),
-                Some(root.tr("若不是你选的，点「自动」即可恢复跟随账号权益")),
-            ),
-            // 手动选择不再另写说明行（#93 §5.1）：徽章本身就说明了状态。
-            (sodam_core::quality::QualitySource::User, _) => (Some(root.tr("手动选择")), None),
-        };
-
-    let theme_rows: Vec<AnyElement> = [
-        (None, root.tr("跟随系统")),
-        (Some(ThemeKind::Dark), root.tr("深色")),
-        (Some(ThemeKind::Light), root.tr("浅色")),
-    ]
-    .into_iter()
-    .map(|(value, title)| {
-        // `None` = 跟随系统；`Some(kind)` = 固定主题。
-        let chosen = match value {
-            None => root.theme_follows_system,
-            Some(kind) => !root.theme_follows_system && root.theme == kind,
-        };
-        let id = match value {
-            None => "theme-set-system".to_string(),
-            Some(kind) => format!("theme-set-{}", kind.key()),
-        };
-        // 跟随系统的色块用黑白对角渐变，直观表示「深色/浅色都由系统定」。
-        let swatch: gpui::Background = match value {
-            None => gpui::linear_gradient(
-                135.0,
-                gpui::linear_color_stop(theme::hex(0x0A0A0A), 0.0),
-                gpui::linear_color_stop(theme::hex(0xFFFFFF), 1.0),
-            ),
-            Some(ThemeKind::Light) => theme::hex(0xFFFFFF).into(),
-            Some(ThemeKind::Dark) => theme::hex(0x0A0A0A).into(),
-        };
-        div()
-            .id(gpui::ElementId::Name(id.into()))
-            .flex()
-            .flex_row()
-            .items_center()
-            .justify_between()
-            .gap(px(theme::space::LG))
-            .px(px(theme::space::MD))
-            .py(px(theme::space::SM))
-            .rounded(px(theme::radius::ROW))
-            .cursor_pointer()
-            .when(chosen, |this| this.bg(theme::surface_selected()))
-            .hover(|style| style.bg(theme::surface_hover()))
-            .on_click(
-                cx.listener(move |root, _event: &ClickEvent, _window, cx| match value {
-                    None => root.set_ui_theme_system(cx),
-                    Some(kind) => root.set_ui_theme(kind, cx),
-                }),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap(px(theme::space::SM))
-                    .child(
-                        div()
-                            .size(px(14.0))
-                            .rounded(px(theme::radius::PILL))
-                            .border_1()
-                            .border_color(theme::border())
-                            .bg(swatch),
-                    )
-                    .child(
-                        div()
-                            .text_size(theme::Text::Body.size())
-                            .text_color(if chosen {
-                                theme::text()
-                            } else {
-                                theme::text_muted()
-                            })
-                            .child(title),
-                    ),
-            )
-            .when(chosen, |this| {
-                this.child(
-                    svg()
-                        .path(icons::path("check"))
-                        .size(px(theme::ICON))
-                        .text_color(theme::accent()),
-                )
-            })
-            .into_any_element()
-    })
-    .collect();
-
-    let rows: Vec<AnyElement> = options
-        .iter()
-        .map(|(value, title)| {
-            let chosen = *value == current;
-            // 回退说明不再逐档重复（#93 §5.2）：「自动」的含义留在自动行本身。
-            let hint = if *value == sodam_core::quality::AUTO {
-                root.tr("不设上限，按账号权益和单曲可用档位取最高")
-            } else {
-                ""
-            };
-            let value = value.to_string();
-            div()
-                .id(gpui::ElementId::Name(format!("quality-set-{value}").into()))
-                .flex()
-                .flex_row()
-                .items_center()
-                .justify_between()
-                .gap(px(theme::space::LG))
-                .px(px(theme::space::MD))
-                .py(px(theme::space::SM))
-                .rounded(px(theme::radius::ROW))
-                .cursor_pointer()
-                .when(chosen, |this| this.bg(theme::surface_selected()))
-                .hover(|style| style.bg(theme::surface_hover()))
-                .on_click(cx.listener(move |root, _event: &ClickEvent, _window, cx| {
-                    root.set_quality(&value, cx);
-                    cx.notify();
-                }))
-                .child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .child(
-                            div()
-                                .flex()
-                                .flex_row()
-                                .items_center()
-                                .gap(px(theme::space::SM))
-                                .child(
-                                    div()
-                                        .text_size(theme::Text::Body.size())
-                                        .text_color(if chosen {
-                                            theme::text()
-                                        } else {
-                                            theme::text_muted()
-                                        })
-                                        .child(title.clone()),
-                                )
-                                .when(chosen, |this| {
-                                    this.when_some(source_badge, |this, badge| {
-                                        this.child(
-                                            div()
-                                                .text_size(theme::Text::Tiny.size())
-                                                .text_color(theme::text_muted())
-                                                .px(px(6.0))
-                                                .py(px(1.0))
-                                                .rounded(px(theme::radius::PILL))
-                                                .bg(theme::surface_hover())
-                                                .child(badge),
-                                        )
-                                    })
-                                }),
-                        )
-                        .when(!hint.is_empty(), |this| {
-                            this.child(
-                                div()
-                                    .text_size(theme::Text::Tiny.size())
-                                    .text_color(theme::text_faint())
-                                    .child(hint),
-                            )
-                        }),
-                )
-                .when(chosen, |this| {
-                    this.child(
-                        svg()
-                            .path(icons::path("check"))
-                            .size(px(theme::ICON))
-                            .text_color(theme::accent()),
-                    )
-                })
-                .into_any_element()
-        })
-        .collect();
-
-    let account_card = account_section(root, cx);
-
     div()
-        .id("settings-scroll")
         .flex()
         .flex_col()
-        .flex_1()
-        .min_h(px(0.0))
-        .gap(px(theme::space::LG))
-        .overflow_y_scroll()
-        .track_scroll(&root.settings_scroll)
-        // 按下时上报自己是这次拖动的目标；之后移动、松开由根元素统一收。
-        .on_mouse_down(
-            MouseButton::Middle,
-            cx.listener(|root, event: &MouseDownEvent, _window, _cx| {
-                root.begin_middle_drag(f32::from(event.position.y));
-            }),
-        )
-        .child(account_card)
+        .child(section_caption(root.tr("升级已缓存歌曲")))
         .child(
-            div()
-                .flex()
-                .flex_col()
-                .gap(px(theme::space::XS))
-                .child(
-                    div()
-                        .text_size(theme::Text::Large.size())
-                        .font_weight(gpui::FontWeight::SEMIBOLD)
-                        .text_color(theme::text())
-                        .child(root.tr("主题")),
-                )
-                .child(
-                    div()
-                        .text_size(theme::Text::Small.size())
-                        .text_color(theme::text_muted())
-                        .child(if root.theme_follows_system {
-                            root.tr("当前跟随系统偏好，手动选择后会固定主题")
-                                .to_string()
-                        } else {
-                            root.tr("已固定主题；可随时切换深色或浅色").to_string()
-                        }),
-                ),
-        )
-        .child(
-            div()
-                .flex()
-                .flex_col()
-                .gap(px(theme::space::XS))
-                .children(theme_rows),
-        )
-        .child(
-            div()
-                .flex()
-                .flex_col()
-                .gap(px(theme::space::XS))
-                .child(
-                    div()
-                        .text_size(theme::Text::Large.size())
-                        .font_weight(gpui::FontWeight::SEMIBOLD)
-                        .text_color(theme::text())
-                        .child(root.tr("语言")),
-                )
-                .child(
-                    div()
-                        .text_size(theme::Text::Small.size())
-                        .text_color(theme::text_muted())
-                        .child(if root.language_follows_system {
-                            root.tr("当前跟随系统语言；手动选择后会固定语言")
-                        } else {
-                            root.tr("已固定语言；可随时切换中文或 English")
-                        }),
-                ),
-        )
-        .child(
-            div().flex().flex_col().gap(px(theme::space::XS)).children(
-                [
-                    (Language::System, root.tr("跟随系统")),
-                    (Language::Chinese, "中文"),
-                    (Language::English, "English"),
-                ]
-                .into_iter()
-                .map(|(value, title)| {
-                    let chosen = if root.language_follows_system {
-                        matches!(value, Language::System)
-                    } else {
-                        !matches!(value, Language::System) && root.language == value
-                    };
-                    div()
-                        .id(gpui::ElementId::Name(
-                            format!("language-set-{:?}", value).into(),
-                        ))
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .justify_between()
-                        .gap(px(theme::space::LG))
-                        .px(px(theme::space::MD))
-                        .py(px(theme::space::SM))
-                        .rounded(px(theme::radius::ROW))
-                        .cursor_pointer()
-                        .when(chosen, |this| this.bg(theme::surface_selected()))
-                        .hover(|style| style.bg(theme::surface_hover()))
-                        .on_click(cx.listener(move |root, _event: &ClickEvent, _window, cx| {
-                            match value {
-                                Language::System => {
-                                    // 与 set_language 共用同一套语言状态应用（含 macOS 菜单刷新），
-                                    // 只额外把配置回写成 auto。
-                                    root.apply_language_state("auto", cx);
-                                    root.settings.language = "auto".to_string();
-                                    root.save_settings();
-                                    root.set_status_text(root.localized("语言已恢复为跟随系统", &[]));
-                                }
-                                language => root.set_language(language, cx),
-                            }
-                            cx.notify();
-                        }))
-                        .child(
-                            div()
-                                .text_size(theme::Text::Body.size())
-                                .text_color(if chosen {
-                                    theme::text()
-                                } else {
-                                    theme::text_muted()
-                                })
-                                .child(title),
-                        )
-                        .when(chosen, |this| {
-                            this.child(
-                                svg()
-                                    .path(icons::path("check"))
-                                    .size(px(theme::ICON))
-                                    .text_color(theme::accent()),
-                            )
-                        })
-                })
-                .collect::<Vec<_>>(),
-            ),
-        )
-        .child(search_history_section(root, cx))
-        .children(window_controls_section(root, cx))
-        .child(close_behavior_section(root, cx))
-        .children(audio_output_section(root, cx))
-        .child(super::eq::section(root, cx))
-        .child(
-            div()
-                .flex()
-                .flex_col()
-                .gap(px(theme::space::XS))
-                .child(
-                    div()
-                        .text_size(theme::Text::Large.size())
-                        .font_weight(gpui::FontWeight::SEMIBOLD)
-                        .text_color(theme::text())
-                        .child(root.tr("音质偏好")),
-                )
-                .child(
-                    div()
-                        .text_size(theme::Text::Small.size())
-                        .text_color(theme::text_muted())
-                        .child(root.tr("自动选择账号可用的最高音质")),
-                )
-                .children(source_hint.map(|hint| {
-                    div()
-                        .text_size(theme::Text::Tiny.size())
-                        .text_color(theme::text_faint())
-                        .child(hint)
-                }))
-                .child(
-                    // 缓存按意图命名：自动档下同一首歌永远命中同一个文件，所以权益变了
-                    // 也不会在旧曲上生效。这是主流客户端的一致行为，必须提前说明。
-                    div()
-                        .text_size(theme::Text::Tiny.size())
-                        .text_color(theme::text_faint())
-                        .child(
-                            root.tr(
-                                "已缓存的歌曲会保持原来的档位；想按新权益重取，清空缓存或换一首",
-                            ),
-                        ),
-                ),
-        )
-        .child(
-            div()
-                .flex()
-                .flex_col()
-                .gap(px(theme::space::XS))
-                .children(rows),
-        )
-        .child(
-            // 回退规则只说一次（#93 §5.2）：档位是上限，曲库没有更低候选时由服务端回退。
-            div()
-                .px(px(theme::space::MD))
-                .text_size(theme::Text::Tiny.size())
-                .text_color(theme::text_faint())
-                .child(root.tr("没有可用档位时自动回退可用档位")),
-        )
-        .child(super::shortcut_card::section(root, cx))
-        .child({
-            // 缓存：显示占用大小 + 一键清理（统计读后台快照，不在渲染路径扫盘）
-            let usage = root.cache_summary;
-            let limit_bytes = root.settings.audio_cache_limit_mb * 1024 * 1024;
-            let usage_hint = cache_usage_hint(root.language, usage);
-            // 维护正在跑、或强制请求还排着队时，旧结论已经不作数，别拿它报「上次没删动」。
-            let mark = if root.cache_maintenance_running || root.cache_check.owed() {
-                None
-            } else {
-                root.cache_mark.as_ref()
-            };
-            let blocked_hint = cache_blocked_hint(root.language, mark, usage, limit_bytes);
             div()
                 .flex()
                 .flex_col()
                 .gap(px(theme::space::SM))
-                .child(
-                    div()
-                        .text_size(theme::Text::Large.size())
-                        .font_weight(gpui::FontWeight::SEMIBOLD)
-                        .text_color(theme::text())
-                        .child(root.tr("缓存")),
-                )
+                .px(px(theme::space::SM))
+                .pb(px(theme::space::XS))
                 .child(
                     div()
                         .text_size(theme::Text::Small.size())
                         .text_color(theme::text_muted())
-                        .child(cache_usage_line(root.language, usage)),
+                        .child(
+                            root.tr("将已有低档位缓存重新拉取为更高音质，失败不会损坏旧缓存"),
+                        ),
                 )
-                .children(usage_hint.map(hint_line))
-                .child(
-                    // 合计里含封面，上限却只管音频：写在同一行里说清楚，别让用户以为上限坏了。
-                    div()
-                        .text_size(theme::Text::Small.size())
-                        .text_color(theme::text_muted())
-                        .child(root.localized(
-                            "音频缓存上限：{}（合计还含封面，封面另有 {} 上限）",
-                            &[
-                                human_bytes(limit_bytes),
-                                human_bytes(sodam_core::cache::COVER_LIMIT_MB * 1024 * 1024),
-                            ],
-                        )),
-                )
-                .child(
-                    div().flex().flex_wrap().gap(px(theme::space::SM)).children(
-                        [
-                            (
-                                "−1 GiB".to_string(),
-                                root.settings.audio_cache_limit_mb.saturating_sub(1024),
-                            ),
-                            ("5 GiB".to_string(), 5 * 1024),
-                            ("10 GiB".to_string(), 10 * 1024),
-                            ("20 GiB".to_string(), 20 * 1024),
-                            ("50 GiB".to_string(), 50 * 1024),
-                            (
-                                "+1 GiB".to_string(),
-                                root.settings.audio_cache_limit_mb.saturating_add(1024),
-                            ),
-                        ]
-                        .into_iter()
-                        .enumerate()
-                        .map(|(index, (label, limit))| {
-                            div()
-                                .id(("cache-limit", index))
-                                .h(px(theme::size::CONTROL_SM))
-                                .px(px(theme::space::MD))
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .rounded(px(theme::radius::ROW))
-                                .bg(if root.settings.audio_cache_limit_mb == limit {
-                                    theme::surface_selected()
-                                } else {
-                                    theme::surface_elevated()
-                                })
-                                .hover(|style| style.bg(theme::surface_hover()))
-                                .cursor_pointer()
-                                .text_size(theme::Text::Small.size())
-                                .child(label)
-                                .on_click(cx.listener(
-                                    move |root, _event: &ClickEvent, _window, cx| {
-                                        root.set_cache_limit_mb(limit, cx);
-                                    },
-                                ))
-                        }),
-                    ),
-                )
-                .children(blocked_hint.map(hint_line))
                 .child(
                     div()
-                        .text_size(theme::Text::Small.size())
-                        .text_color(theme::text_muted())
-                        .child(root.tr("自动清理较早使用的歌曲；占用偶尔会暂时超过上限")),
+                        .flex()
+                        .flex_row()
+                        .flex_wrap()
+                        .gap(px(theme::space::SM))
+                        .children(batch_tier_rows),
                 )
                 .child({
-                    // 灰态仍接收点击，让 clear_cache 说明为什么现在不能清。
+                    // 档位未知的旧缓存另起一行：这几首不是「已知比目标低」，是旧版本
+                    // 没记档位。被权益挡住、或这一轮全都抑制掉了，也要照样报出来——
+                    // 「没有可升级的歌曲」在这种存量下就不是实话：这几首会被当成不存在。
+                    // 只报事实、不写「需重下」：这一轮到底会不会重下已经由上一行的可升级数说过。
+                    let legacy_note = if root.batch_upgrading {
+                        None
+                    } else {
+                        root.batch_upgrade_estimate
+                            .as_ref()
+                            .filter(|estimate| estimate.unknown_rank_count > 0)
+                            .map(|estimate| {
+                                root.localized(
+                                    "{} 首旧缓存未记录档位",
+                                    &[estimate.unknown_rank_count.to_string()],
+                                )
+                            })
+                    };
+                    let estimate_text = if batch_upgrade_blocked_by_vip {
+                        root.localized(
+                            "「{}」音质需 VIP 会员权限，当前账号未确认该权益",
+                            std::slice::from_ref(&batch_target_label),
+                        )
+                    } else if root.batch_upgrading {
+                        root.localized(
+                            "正在升级 ({} / {})…",
+                            &[
+                                root.batch_upgrade_progress.done.to_string(),
+                                root.batch_upgrade_progress.total.to_string(),
+                            ],
+                        )
+                    } else if let Some(estimate) = &root.batch_upgrade_estimate {
+                        if estimate.upgradeable_count == 0 {
+                            // 原因（已达目标 / 无更高档位 / 条件不支持）按需进「详情」，
+                            // 不在这里铺三条并列条件（#93 §5.2）。
+                            root.tr(
+                                "没有可升级的歌曲：已达目标、30 天后会自动重探该档位，或当前缓存条件不支持升级",
+                            )
+                            .to_string()
+                        } else {
+                            let delta = estimate.net_disk_delta_bytes();
+                            let delta_str = if delta >= 0 {
+                                format!("+{}", human_bytes(delta as u64))
+                            } else {
+                                format!("-{}", human_bytes((-delta) as u64))
+                            };
+                            root.localized(
+                                "{} 首歌曲可升级 · 预估流量 {} · 存储变化 {}",
+                                &[
+                                    estimate.upgradeable_count.to_string(),
+                                    human_bytes(estimate.estimated_traffic_bytes),
+                                    delta_str,
+                                ],
+                            )
+                        }
+                    } else {
+                        root.tr("正在计算升级预估…").to_string()
+                    };
+                    div()
+                        .text_size(theme::Text::Small.size())
+                        .text_color(theme::text_muted())
+                        .child(estimate_text)
+                        .children(legacy_note)
+                })
+                .child({
+                    let upgradeable = root
+                        .batch_upgrade_estimate
+                        .as_ref()
+                        .map_or(0, |e| e.upgradeable_count);
+                    let can_upgrade =
+                        !root.batch_upgrading && !batch_upgrade_blocked_by_vip && upgradeable > 0;
                     let mut btn = div()
-                        .id("clear-cache")
+                        .id("batch-upgrade")
                         .flex()
                         .items_center()
                         .justify_center()
                         .h(px(theme::size::CONTROL))
                         .w(px(140.0))
                         .rounded(px(theme::radius::ROW))
-                        .text_size(theme::Text::Small.size())
-                        .bg(theme::surface_elevated())
-                        .cursor_pointer()
-                        .hover(|style| style.bg(theme::surface_hover()))
-                        .on_click(cx.listener(|root, _event: &ClickEvent, _window, cx| {
-                            root.clear_cache(cx);
-                        }));
-                    if root.batch_upgrading && !root.batch_upgrade_cancel {
-                        btn = btn.text_color(theme::text_faint());
+                        .text_size(theme::Text::Small.size());
+
+                    if root.batch_upgrading && root.batch_upgrade_cancel {
+                        // 已经点过取消，等正在下的那一首跑完：按钮不再响应，
+                        // 文案说清在等什么，别让第二下点了没反应。
+                        btn = btn
+                            .bg(theme::surface_elevated())
+                            .text_color(theme::text_faint());
+                    } else if root.batch_upgrading {
+                        // 升级中变「取消」：只停在下一首之前，正在下的那一首不打断。
+                        btn = btn
+                            .bg(theme::surface_elevated())
+                            .text_color(theme::text())
+                            .cursor_pointer()
+                            .hover(|style| style.bg(theme::surface_hover()))
+                            .on_click(cx.listener(
+                                |root, _event: &ClickEvent, _window, cx| {
+                                    root.cancel_batch_upgrade(cx);
+                                },
+                            ));
+                    } else if can_upgrade {
+                        btn = btn
+                            .bg(theme::accent())
+                            .text_color(theme::accent_foreground())
+                            .cursor_pointer()
+                            .hover(|style| style.opacity(0.9))
+                            .on_click(cx.listener(
+                                |root, _event: &ClickEvent, _window, cx| {
+                                    root.start_batch_upgrade(cx);
+                                },
+                            ));
                     } else {
-                        btn = btn.text_color(theme::text());
+                        btn = btn
+                            .bg(theme::surface_elevated())
+                            .text_color(theme::text_faint());
                     }
-                    btn.child(if root.cache_clearing {
-                        root.tr("正在清理…")
-                    } else {
-                        root.tr("清空缓存")
-                    })
-                })
-                .child(hint_line(
-                    root.tr("正在播放或下载的文件会保留，等它们停用后再清一次"),
-                ))
-                .child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap(px(theme::space::XS))
-                        .mt(px(theme::space::SM))
-                        .child(
-                            div()
-                                .text_size(theme::Text::Large.size())
-                                .font_weight(gpui::FontWeight::SEMIBOLD)
-                                .text_color(theme::text())
-                                .child(root.tr("升级已缓存歌曲")),
-                        )
-                        .child(
-                            div()
-                                .text_size(theme::Text::Small.size())
-                                .text_color(theme::text_muted())
-                                .child(
-                                    root.tr(
-                                        "将已有低档位缓存重新拉取为更高音质，失败不会损坏旧缓存",
-                                    ),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .flex()
-                                .flex_wrap()
-                                .gap(px(theme::space::SM))
-                                .children(batch_tier_rows),
-                        )
-                        .child({
-                            // 档位未知的旧缓存另起一行：这几首不是「已知比目标低」，是旧版本
-                            // 没记档位。被权益挡住、或这一轮全都抑制掉了，也要照样报出来——
-                            // 「没有可升级的歌曲」在这种存量下就不是实话：这几首会被当成不存在。
-                            // 只报事实、不写「需重下」：这一轮到底会不会重下已经由上一行的可升级数说过。
-                            let legacy_note = if root.batch_upgrading {
-                                None
-                            } else {
-                                root.batch_upgrade_estimate
-                                    .as_ref()
-                                    .filter(|estimate| estimate.unknown_rank_count > 0)
-                                    .map(|estimate| {
-                                        root.localized(
-                                            "{} 首旧缓存未记录档位",
-                                            &[estimate.unknown_rank_count.to_string()],
-                                        )
-                                    })
-                            };
-                            let estimate_text = if batch_upgrade_blocked_by_vip {
-                                root.localized(
-                                    "「{}」音质需 VIP 会员权限，当前账号未确认该权益",
-                                    std::slice::from_ref(&batch_target_label),
-                                )
-                            } else if root.batch_upgrading {
-                                root.localized(
-                                    "正在升级 ({} / {})…",
-                                    &[
-                                        root.batch_upgrade_progress.done.to_string(),
-                                        root.batch_upgrade_progress.total.to_string(),
-                                    ],
-                                )
-                            } else if let Some(estimate) = &root.batch_upgrade_estimate {
-                                if estimate.upgradeable_count == 0 {
-                                    // 原因（已达目标 / 无更高档位 / 条件不支持）按需进「详情」，
-                                    // 不在这里铺三条并列条件（#93 §5.2）。
-                                    root.tr(
-                                        "没有可升级的歌曲：已达目标、30 天后会自动重探该档位，或当前缓存条件不支持升级",
-                                    )
-                                    .to_string()
-                                } else {
-                                    let delta = estimate.net_disk_delta_bytes();
-                                    let delta_str = if delta >= 0 {
-                                        format!("+{}", human_bytes(delta as u64))
-                                    } else {
-                                        format!("-{}", human_bytes((-delta) as u64))
-                                    };
-                                    root.localized(
-                                        "{} 首歌曲可升级 · 预估流量 {} · 存储变化 {}",
-                                        &[
-                                            estimate.upgradeable_count.to_string(),
-                                            human_bytes(estimate.estimated_traffic_bytes),
-                                            delta_str,
-                                        ],
-                                    )
-                                }
-                            } else {
-                                root.tr("正在计算升级预估…").to_string()
-                            };
-                            div()
-                                .text_size(theme::Text::Small.size())
-                                .text_color(theme::text_muted())
-                                .child(estimate_text)
-                                .children(legacy_note)
-                        })
-                        .child({
-                            let upgradeable = root
-                                .batch_upgrade_estimate
-                                .as_ref()
-                                .map_or(0, |e| e.upgradeable_count);
-                            let can_upgrade = !root.batch_upgrading
-                                && !batch_upgrade_blocked_by_vip
-                                && upgradeable > 0;
-                            let mut btn = div()
-                                .id("batch-upgrade")
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .h(px(theme::size::CONTROL))
-                                .w(px(140.0))
-                                .rounded(px(theme::radius::ROW))
-                                .text_size(theme::Text::Small.size());
 
-                            if root.batch_upgrading && root.batch_upgrade_cancel {
-                                // 已经点过取消，等正在下的那一首跑完：按钮不再响应，
-                                // 文案说清在等什么，别让第二下点了没反应。
-                                btn = btn
-                                    .bg(theme::surface_elevated())
-                                    .text_color(theme::text_faint());
-                            } else if root.batch_upgrading {
-                                // 升级中变「取消」：只停在下一首之前，正在下的那一首不打断。
-                                btn = btn
-                                    .bg(theme::surface_elevated())
-                                    .text_color(theme::text())
-                                    .cursor_pointer()
-                                    .hover(|style| style.bg(theme::surface_hover()))
-                                    .on_click(cx.listener(
-                                        |root, _event: &ClickEvent, _window, cx| {
-                                            root.cancel_batch_upgrade(cx);
-                                        },
-                                    ));
-                            } else if can_upgrade {
-                                btn = btn
-                                    .bg(theme::accent())
-                                    .text_color(theme::accent_foreground())
-                                    .cursor_pointer()
-                                    .hover(|style| style.opacity(0.9))
-                                    .on_click(cx.listener(
-                                        |root, _event: &ClickEvent, _window, cx| {
-                                            root.start_batch_upgrade(cx);
-                                        },
-                                    ));
-                            } else {
-                                btn = btn
-                                    .bg(theme::surface_elevated())
-                                    .text_color(theme::text_faint());
-                            }
-
-                            btn.child(if root.batch_upgrading {
-                                if root.batch_upgrade_cancel {
-                                    root.tr("正在停止…")
-                                } else {
-                                    root.tr("取消")
-                                }
-                            } else {
-                                root.tr("批量升级")
-                            })
-                        }),
-                )
-        })
-        .child(diagnostic_log_section(root, cx))
-        .child(
-            div()
-                .flex()
-                .flex_col()
-                .gap(px(theme::space::XS))
-                .child(
-                    div()
-                        .text_size(theme::Text::Large.size())
-                        .font_weight(gpui::FontWeight::SEMIBOLD)
-                        .text_color(theme::text())
-                        .child(root.tr("其他")),
-                )
-                .child(
-                    // 签名服务（#321）：点击展开面板——服务列表、测延时、切换、添加与恢复内置。
-                    // token 只以掩码出现，真实值不进任何文案。
-                    div()
-                        .id("signer-row")
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .gap(px(theme::space::SM))
-                        .px(px(theme::space::MD))
-                        .py(px(theme::space::SM))
-                        .rounded(px(theme::radius::ROW))
-                        .cursor_pointer()
-                        .hover(|style| style.bg(theme::surface_hover()))
-                        .on_click(cx.listener(|root, _event: &ClickEvent, _window, cx| {
-                            root.settings_signers_open = !root.settings_signers_open;
-                            cx.notify();
-                        }))
-                        .child(
-                            div()
-                                .text_size(theme::Text::Small.size())
-                                .text_color(theme::text_muted())
-                                .child(if root.settings.signer_url.trim().is_empty() {
-                                    root.localized("签名服务：{}", &[root.tr("未配置").to_string()])
-                                } else {
-                                    root.localized(
-                                        "签名服务：{}",
-                                        &[root.language.localized_or_raw(
-                                            sodam_core::signers::signer_display_name(
-                                                &root.settings.signer_url,
-                                            ),
-                                        )],
-                                    )
-                                }),
-                        )
-                        .child(
-                            svg()
-                                .path(icons::path("chevron-right"))
-                                .size(px(theme::ICON_SM))
-                                .text_color(theme::text_faint())
-                                .with_transformation(gpui::Transformation::rotate(
-                                    gpui::percentage(if root.settings_signers_open {
-                                        0.25
-                                    } else {
-                                        0.0
-                                    }),
-                                )),
-                        ),
-                )
-                .when(root.settings_signers_open, |this| {
-                    this.child(signers_panel(root, window, cx))
-                })
-                .child(
-                    div()
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .gap(px(theme::space::SM))
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w(px(0.0))
-                                .truncate()
-                                .text_size(theme::Text::Small.size())
-                                .text_color(theme::text_muted())
-                                .child(if root.language.resolved().is_zh() {
-                                    root.localized(
-                                        "配置：{}",
-                                        &[sodam_core::Settings::config_path()
-                                            .display()
-                                            .to_string()],
-                                    )
-                                } else {
-                                    format!(
-                                        "Config: {}",
-                                        sodam_core::Settings::config_path().display()
-                                    )
-                                }),
-                        )
-                        .child(
-                            div()
-                                .id("edit-config")
-                                .flex()
-                                .flex_row()
-                                .items_center()
-                                .justify_center()
-                                .flex_none()
-                                .h(px(theme::size::CONTROL_SM))
-                                .px(px(theme::space::MD))
-                                .rounded(px(theme::radius::ROW))
-                                .bg(theme::surface_elevated())
-                                .cursor_pointer()
-                                .hover(|style| style.bg(theme::surface_hover()))
-                                .on_click(cx.listener(|root, _event: &ClickEvent, _window, cx| {
-                                    root.open_config_file(cx);
-                                }))
-                                .child(
-                                    div()
-                                        .text_size(theme::Text::Tiny.size())
-                                        .text_color(theme::text_muted())
-                                        .child(root.tr("编辑")),
-                                ),
-                        ),
-                ),
-        )
-        .child({
-            let repository = env!("CARGO_PKG_REPOSITORY");
-            let contributors = root.contributors.image().cloned();
-            // 渲染路径每帧问一次该不该拉：在飞不叠加，失败按表退避，三次用完停手。
-            root.ensure_contributors(cx, false);
-            div()
-                .id("about-footer")
-                .flex()
-                .flex_col()
-                .gap(px(theme::space::MD))
-                .p(px(theme::space::MD))
-                .rounded(px(theme::radius::CARD))
-                .bg(theme::surface_elevated())
-                .border_1()
-                .border_color(theme::border())
-                .child(
-                    div()
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .gap(px(theme::space::MD))
-                        .child(
-                            img("icons/sodam-logo.svg")
-                                .size(px(36.0))
-                                .flex_none()
-                                .rounded(px(theme::radius::ROW))
-                                .object_fit(ObjectFit::Cover),
-                        )
-                        .child(
-                            div()
-                                .flex_1()
-                                .flex()
-                                .flex_col()
-                                .min_w(px(0.0))
-                                .gap(px(theme::space::XS))
-                                .child(
-                                    div()
-                                        .text_size(theme::Text::Small.size())
-                                        .font_weight(gpui::FontWeight::SEMIBOLD)
-                                        .text_color(theme::text())
-                                        .child(format!("SodaM v{}", env!("CARGO_PKG_VERSION"))),
-                                )
-                                .child(
-                                    div()
-                                        .truncate()
-                                        .text_size(theme::Text::Tiny.size())
-                                        .text_color(theme::text_muted())
-                                        .child(format!("GitHub: {repository}")),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .id("open-repository")
-                                .flex_none()
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .h(px(theme::size::CONTROL_SM))
-                                .px(px(theme::space::MD))
-                                .rounded(px(theme::radius::ROW))
-                                .cursor_pointer()
-                                .hover(|style| style.bg(theme::surface_hover()))
-                                .on_click(cx.listener(|root, _event: &ClickEvent, _window, cx| {
-                                    root.open_github_repository(cx);
-                                }))
-                                .child(
-                                    svg()
-                                        .path(icons::path("chevron-right"))
-                                        .size(px(theme::ICON_SM))
-                                        .text_color(theme::text_faint()),
-                                ),
-                        ),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap(px(theme::space::SM))
-                        .pt(px(theme::space::SM))
-                        .border_t_1()
-                        .border_color(theme::border())
-                        .child(
-                            div()
-                                .flex()
-                                .flex_row()
-                                .items_center()
-                                .justify_between()
-                                .child(
-                                    div()
-                                        .text_size(theme::Text::Small.size())
-                                        .font_weight(gpui::FontWeight::SEMIBOLD)
-                                        .text_color(theme::text())
-                                        .child(root.tr("贡献者")),
-                                )
-                                .child(
-                                    div()
-                                        .text_size(theme::Text::Tiny.size())
-                                        .text_color(theme::text_faint())
-                                        .child("contrib.rocks"),
-                                ),
-                        )
-                        .child(if let Some(image) = contributors {
-                            div()
-                                .flex()
-                                .w_full()
-                                .justify_center()
-                                .child(
-                                    img(Arc::clone(&image))
-                                        .w_full()
-                                        .h(px(64.0))
-                                        .object_fit(ObjectFit::Contain),
-                                )
-                                .into_any_element()
-                        } else if root.contributors.shows_retry() {
-                            div()
-                                .id("retry-contributors")
-                                .h(px(64.0))
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .rounded(px(theme::radius::ROW))
-                                .bg(theme::surface_hover())
-                                .cursor_pointer()
-                                .hover(|style| style.opacity(0.85))
-                                .text_size(theme::Text::Tiny.size())
-                                .text_color(theme::text_muted())
-                                .on_click(cx.listener(|root, _event: &ClickEvent, _window, cx| {
-                                    // 用户显式重试：force 越过停手与新鲜图，begin 重开一整轮；
-                                    // 在飞时 should_fetch 拦住，不叠请求。
-                                    root.ensure_contributors(cx, true);
-                                }))
-                                .child(root.tr("图没出来，点一下重试"))
-                                .into_any_element()
+                    btn.child(if root.batch_upgrading {
+                        if root.batch_upgrade_cancel {
+                            root.tr("正在停止…")
                         } else {
-                            // 没图且这一轮没失败过：只留 64px 灰底，不写「正在加载」，不可点。
-                            div()
-                                .h(px(64.0))
-                                .rounded(px(theme::radius::ROW))
-                                .bg(theme::surface_hover())
-                                .into_any_element()
-                        }),
-                )
-        })
-        // 设置页最下方的退出入口：没有托盘的桌面上，这里是唯一的退出口。
-        .child(
-            div()
-                .id("quit-app")
-                .flex()
-                .flex_row()
-                .items_center()
-                .justify_center()
-                .h(px(theme::size::CONTROL))
-                .rounded(px(theme::radius::PILL))
-                .bg(theme::surface_elevated())
-                .border_1()
-                .border_color(theme::border())
-                .cursor_pointer()
-                .hover(|style| style.bg(theme::surface_hover()))
-                .on_click(cx.listener(|root, _event: &ClickEvent, _window, cx| {
-                    // 走退出闸门：先等设置写队列刷完，再真正退出（#198）。
-                    root.request_quit(cx);
-                }))
-                .child(
-                    div()
-                        .text_size(theme::Text::Small.size())
-                        .text_color(theme::text_muted())
-                        .child(root.tr("退出应用")),
-                ),
+                            root.tr("取消")
+                        }
+                    } else {
+                        root.tr("批量升级")
+                    })
+                }),
         )
         .into_any_element()
 }
 
+fn advanced_tab(root: &mut Root, window: &Window, cx: &mut Context<Root>) -> Vec<AnyElement> {
+    let diagnostic = diagnostic_log_section(root, cx);
+    let signer = signer_setting(root, window, cx);
+    let config = config_setting(root, cx);
+    vec![
+        diagnostic,
+        settings_section(root.tr("高级"), vec![signer, config]),
+    ]
+}
+
+/// 高级 → 签名服务：一行摘要，点开才构造服务列表与表单。
+fn signer_setting(root: &mut Root, window: &Window, cx: &mut Context<Root>) -> AnyElement {
+    let display = if root.settings.signer_url.trim().is_empty() {
+        root.tr("未配置").to_string()
+    } else {
+        root.language
+            .localized_or_raw(sodam_core::signers::signer_display_name(
+                &root.settings.signer_url,
+            ))
+    };
+    let value = div()
+        .min_w(px(0.0))
+        .truncate()
+        .text_size(theme::Text::Small.size())
+        .text_color(theme::text_muted())
+        .child(display)
+        .into_any_element();
+    let row = link_row(
+        "signer-row",
+        div()
+            .text_size(theme::Text::Body.size())
+            .text_color(theme::text())
+            .child(root.tr("签名服务")),
+        value,
+        root.settings_signers_open,
+        cx.listener(|root, _event: &ClickEvent, window, cx| {
+            window.focus(&root.workspace_focus, cx);
+            root.settings_select = None;
+            root.settings_signers_open = !root.settings_signers_open;
+            cx.notify();
+        }),
+    );
+    let mut block = div().flex().flex_col().child(row);
+    if root.settings_signers_open {
+        block = block.child(signers_panel(root, window, cx));
+    }
+    block.into_any_element()
+}
+
+fn config_setting(root: &Root, cx: &mut Context<Root>) -> AnyElement {
+    let path = sodam_core::Settings::config_path().display().to_string();
+    let edit = div()
+        .id("edit-config")
+        .flex_none()
+        .flex()
+        .flex_row()
+        .items_center()
+        .justify_center()
+        .h(px(theme::size::CONTROL_SM))
+        .px(px(theme::space::MD))
+        .rounded(px(theme::radius::ROW))
+        .bg(theme::surface_elevated())
+        .cursor_pointer()
+        .hover(|style| style.bg(theme::surface_hover()))
+        .on_click(cx.listener(|root, _event: &ClickEvent, _window, cx| {
+            root.open_config_file(cx);
+        }))
+        .child(
+            div()
+                .text_size(theme::Text::Tiny.size())
+                .text_color(theme::text_muted())
+                .child(root.tr("编辑")),
+        );
+    div()
+        .id("settings-config-row")
+        .flex()
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .gap(px(theme::space::LG))
+        .min_h(px(SETTINGS_ROW_H))
+        .px(px(theme::space::SM))
+        .border_b_1()
+        .border_color(theme::border())
+        .child(
+            div()
+                .flex_none()
+                .text_size(theme::Text::Body.size())
+                .text_color(theme::text())
+                .child(root.tr("配置路径")),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_end()
+                .gap(px(theme::space::SM))
+                .min_w(px(0.0))
+                .flex_1()
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .truncate()
+                        .text_size(theme::Text::Tiny.size())
+                        .text_color(theme::text_muted())
+                        .child(path),
+                )
+                .child(edit),
+        )
+        .into_any_element()
+}
+
+fn about_tab(root: &mut Root, cx: &mut Context<Root>) -> Vec<AnyElement> {
+    let repository = env!("CARGO_PKG_REPOSITORY");
+    let contributors = root.contributors.image().cloned();
+    // 渲染路径每帧问一次该不该拉：在飞不叠加，失败按表退避，三次用完停手。
+    root.ensure_contributors(cx, false);
+    let card = div()
+        .id("about-footer")
+        .flex()
+        .flex_col()
+        .gap(px(theme::space::MD))
+        .p(px(theme::space::MD))
+        .rounded(px(theme::radius::CARD))
+        .bg(theme::surface_elevated())
+        .border_1()
+        .border_color(theme::border())
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(theme::space::MD))
+                .child(
+                    img("icons/sodam-logo.svg")
+                        .size(px(36.0))
+                        .flex_none()
+                        .rounded(px(theme::radius::ROW))
+                        .object_fit(ObjectFit::Cover),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .flex()
+                        .flex_col()
+                        .min_w(px(0.0))
+                        .gap(px(theme::space::XS))
+                        .child(
+                            div()
+                                .text_size(theme::Text::Small.size())
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .text_color(theme::text())
+                                .child(format!("SodaM v{}", env!("CARGO_PKG_VERSION"))),
+                        )
+                        .child(
+                            div()
+                                .truncate()
+                                .text_size(theme::Text::Tiny.size())
+                                .text_color(theme::text_muted())
+                                .child(format!("GitHub: {repository}")),
+                        ),
+                )
+                .child(
+                    div()
+                        .id("open-repository")
+                        .flex_none()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .h(px(theme::size::CONTROL_SM))
+                        .px(px(theme::space::MD))
+                        .rounded(px(theme::radius::ROW))
+                        .cursor_pointer()
+                        .hover(|style| style.bg(theme::surface_hover()))
+                        .on_click(cx.listener(|root, _event: &ClickEvent, _window, cx| {
+                            root.open_github_repository(cx);
+                        }))
+                        .child(
+                            svg()
+                                .path(icons::path("chevron-right"))
+                                .size(px(theme::ICON_SM))
+                                .text_color(theme::text_faint()),
+                        ),
+                ),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(theme::space::SM))
+                .pt(px(theme::space::SM))
+                .border_t_1()
+                .border_color(theme::border())
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            div()
+                                .text_size(theme::Text::Small.size())
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .text_color(theme::text())
+                                .child(root.tr("贡献者")),
+                        )
+                        .child(
+                            div()
+                                .text_size(theme::Text::Tiny.size())
+                                .text_color(theme::text_faint())
+                                .child("contrib.rocks"),
+                        ),
+                )
+                .child(if let Some(image) = contributors {
+                    div()
+                        .flex()
+                        .w_full()
+                        .justify_center()
+                        .child(
+                            img(Arc::clone(&image))
+                                .w_full()
+                                .h(px(64.0))
+                                .object_fit(ObjectFit::Contain),
+                        )
+                        .into_any_element()
+                } else if root.contributors.shows_retry() {
+                    div()
+                        .id("retry-contributors")
+                        .h(px(64.0))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .rounded(px(theme::radius::ROW))
+                        .bg(theme::surface_hover())
+                        .cursor_pointer()
+                        .hover(|style| style.opacity(0.85))
+                        .text_size(theme::Text::Tiny.size())
+                        .text_color(theme::text_muted())
+                        .on_click(cx.listener(|root, _event: &ClickEvent, _window, cx| {
+                            // 用户显式重试：force 越过停手与新鲜图，begin 重开一整轮；
+                            // 在飞时 should_fetch 拦住，不叠请求。
+                            root.ensure_contributors(cx, true);
+                        }))
+                        .child(root.tr("图没出来，点一下重试"))
+                        .into_any_element()
+                } else {
+                    // 没图且这一轮没失败过：只留 64px 灰底，不写「正在加载」，不可点。
+                    div()
+                        .h(px(64.0))
+                        .rounded(px(theme::radius::ROW))
+                        .bg(theme::surface_hover())
+                        .into_any_element()
+                }),
+        )
+        .into_any_element();
+    vec![settings_section(root.tr("关于"), vec![card])]
+}
+
+/// 设置页右上「更多」菜单：退出应用收在这里。
+fn settings_more_menu(
+    root: &Root,
+    cx: &mut Context<Root>,
+    position: gpui::Point<gpui::Pixels>,
+) -> AnyElement {
+    gpui::deferred(
+        gpui::anchored().snap_to_window().position(position).child(
+            div()
+                .id("settings-more-menu")
+                .on_mouse_down(MouseButton::Left, |_event, _window, cx| {
+                    cx.stop_propagation();
+                })
+                .flex()
+                .flex_col()
+                .w(px(180.0))
+                .p(px(theme::space::XS))
+                .rounded(px(theme::radius::CARD))
+                .bg(theme::surface_elevated())
+                .border_1()
+                .border_color(theme::border())
+                .shadow_lg()
+                .child(
+                    div()
+                        .id("quit-app")
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(theme::space::SM))
+                        .px(px(theme::space::SM))
+                        .py(px(theme::space::XS))
+                        .rounded(px(theme::radius::ROW))
+                        .cursor_pointer()
+                        .hover(|style| style.bg(theme::surface_hover()))
+                        .text_size(theme::Text::Small.size())
+                        .text_color(theme::text())
+                        .on_click(cx.listener(|root, _event: &ClickEvent, _window, cx| {
+                            root.settings_more_menu = None;
+                            // 走退出闸门：先等设置写队列刷完，再真正退出（#198）。
+                            root.request_quit(cx);
+                        }))
+                        .child(
+                            svg()
+                                .path(icons::path("x"))
+                                .size(px(theme::ICON_SM))
+                                .text_color(theme::text_muted()),
+                        )
+                        .child(root.tr("退出应用")),
+                ),
+        ),
+    )
+    .with_priority(2)
+    .into_any_element()
+}
+
+pub(crate) fn settings_view(
+    root: &mut Root,
+    window: &Window,
+    cx: &mut Context<Root>,
+) -> AnyElement {
+    let current_tab = root.settings_tab;
+    let body: Vec<AnyElement> = match current_tab {
+        SettingsTab::General => general_tab(root, cx),
+        SettingsTab::Playback => playback_tab(root, cx),
+        SettingsTab::Storage => storage_tab(root, cx),
+        SettingsTab::Shortcuts => vec![super::shortcut_card::section(root, cx)],
+        SettingsTab::Advanced => advanced_tab(root, window, cx),
+        SettingsTab::About => about_tab(root, cx),
+    };
+    let more_open = root.settings_more_menu.is_some();
+    let more_menu = root
+        .settings_more_menu
+        .map(|position| settings_more_menu(root, cx, position));
+    let more_button = div()
+        .id("settings-more")
+        .flex()
+        .items_center()
+        .justify_center()
+        .size(px(theme::size::CONTROL))
+        .rounded(px(theme::radius::ROW))
+        .cursor_pointer()
+        .when(more_open, |this| this.bg(theme::surface_hover()))
+        .hover(|style| style.bg(theme::surface_hover()))
+        .on_click(cx.listener(|root, event: &ClickEvent, _window, cx| {
+            root.settings_select = None;
+            root.settings_more_menu = if root.settings_more_menu.is_some() {
+                None
+            } else {
+                Some(event.position())
+            };
+            cx.notify();
+        }))
+        .child(
+            div()
+                .text_size(theme::Text::Large.size())
+                .font_weight(gpui::FontWeight::BOLD)
+                .text_color(theme::text_muted())
+                .child("···"),
+        );
+    let tab_buttons: Vec<AnyElement> = SettingsTab::ALL
+        .into_iter()
+        .map(|tab| {
+            let active = tab == current_tab;
+            div()
+                .id(gpui::ElementId::Name(
+                    format!("settings-tab-{}", tab.label_key()).into(),
+                ))
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_center()
+                .flex_none()
+                .h(px(SETTINGS_ROW_H))
+                .px(px(theme::space::XS))
+                .border_b_2()
+                .border_color(if active {
+                    theme::accent()
+                } else {
+                    gpui::transparent_black().into()
+                })
+                .cursor_pointer()
+                .text_size(theme::Text::Body.size())
+                .when(active, |this| {
+                    this.text_color(theme::accent())
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                })
+                .when(!active, |this| {
+                    this.text_color(theme::text_muted())
+                        .hover(|style| style.text_color(theme::text()))
+                })
+                .on_click(cx.listener(move |root, _event: &ClickEvent, window, cx| {
+                    window.focus(&root.workspace_focus, cx);
+                    root.shortcut_capture = None;
+                    root.clear_shortcut_note();
+                    root.settings_tab = tab;
+                    root.finish_middle_drag();
+                    root.finish_eq_drag();
+                    if let Ok(mut guard) = root.eq_bounds.lock() {
+                        *guard = None;
+                    }
+                    root.settings_select = None;
+                    root.settings_more_menu = None;
+                    root.settings_scroll
+                        .set_offset(gpui::point(px(0.0), px(0.0)));
+                    cx.notify();
+                }))
+                .child(root.language.settings_tab_label(tab))
+                .into_any_element()
+        })
+        .collect();
+
+    div()
+        .relative()
+        .flex()
+        .flex_col()
+        .flex_1()
+        .min_h(px(0.0))
+        .w_full()
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(px(theme::space::LG))
+                .h(px(SETTINGS_ROW_H))
+                .child(
+                    div()
+                        .text_size(theme::Text::Title.size())
+                        .font_weight(gpui::FontWeight::BOLD)
+                        .text_color(theme::text())
+                        .child(root.tr("设置")),
+                )
+                .child(more_button),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .flex_none()
+                .flex_wrap()
+                .gap(px(if root.queue_open {
+                    theme::space::XS
+                } else {
+                    theme::space::LG
+                }))
+                .px(px(theme::space::SM))
+                .border_b_1()
+                .border_color(theme::border())
+                .children(tab_buttons),
+        )
+        .child(
+            div()
+                .id("settings-scroll")
+                .flex()
+                .flex_col()
+                .flex_1()
+                .min_h(px(0.0))
+                .gap(px(theme::space::SM))
+                .overflow_y_scroll()
+                .track_scroll(&root.settings_scroll)
+                // 按下时上报自己是这次拖动的目标；之后移动、松开由根元素统一收。
+                .on_mouse_down(
+                    MouseButton::Middle,
+                    cx.listener(|root, event: &MouseDownEvent, _window, _cx| {
+                        root.begin_middle_drag(f32::from(event.position.y));
+                    }),
+                )
+                .children(body),
+        )
+        .when_some(more_menu, |this, menu| this.child(menu))
+        .into_any_element()
+}
 #[cfg(test)]
 mod tests {
     use super::*;

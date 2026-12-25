@@ -384,13 +384,7 @@ pub(crate) fn section(root: &Root, cx: &mut Context<Root>) -> AnyElement {
         .flex()
         .flex_col()
         .gap(px(theme::space::XS))
-        .child(
-            div()
-                .text_size(theme::Text::Large.size())
-                .font_weight(gpui::FontWeight::SEMIBOLD)
-                .text_color(theme::text())
-                .child(root.tr("快捷键")),
-        )
+        .child(super::settings::section_caption(root.tr("快捷键")))
         .child(
             div()
                 .text_size(theme::Text::Small.size())
