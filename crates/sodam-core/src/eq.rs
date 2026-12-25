@@ -438,11 +438,13 @@ impl EqSettings {
         };
         self.custom_presets.remove(position);
         if parse_custom_preset_id(&self.preset) == Some(id) {
-            self.preset = if self.bands.sanitized().is_all_zero() {
-                "flat".to_string()
+            let sanitized = self.bands.sanitized();
+            if sanitized.is_all_zero() {
+                self.bands = sanitized;
+                self.preset = "flat".to_string();
             } else {
-                "custom".to_string()
-            };
+                self.preset = "custom".to_string();
+            }
         }
     }
 
@@ -2191,6 +2193,7 @@ mod tests {
         };
         eq.delete_custom(1);
         assert_eq!(eq.preset, "flat", "非有限值不算增益，删除当前回平直");
+        assert!(eq.bands.is_all_zero(), "回平直时把 bands 一并清洗归零");
 
         let mut eq = EqSettings {
             preset: "custom:1".into(),
