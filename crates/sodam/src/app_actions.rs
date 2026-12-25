@@ -1487,10 +1487,7 @@ impl Root {
         let Some(bounds) = self.eq_bounds.lock().ok().and_then(|value| *value) else {
             return;
         };
-        let sample_rate = self.engine.eq_snapshot().decoder_sample_rate;
-        let Some(band) =
-            crate::ui::eq::draggable_band_at(self.settings.eq.enabled, sample_rate, bounds, x)
-        else {
+        let Some(band) = self.eq_drag_band_at(bounds, x) else {
             return;
         };
         self.eq_drag_bounds = Some(bounds);
@@ -1499,6 +1496,12 @@ impl Root {
         self.wake_heartbeat();
         let db = crate::ui::eq::gain_at_bounds(bounds, y);
         self.set_eq_band(band, db);
+    }
+
+    /// 这次按在画布上的 x 能不能拖：关闭态 / 旁路段 / x 出画布都返回 `None`。
+    fn eq_drag_band_at(&self, bounds: gpui::Bounds<gpui::Pixels>, x: f32) -> Option<usize> {
+        let sample_rate = self.engine.eq_snapshot().decoder_sample_rate;
+        crate::ui::eq::draggable_band_at(self.settings.eq.enabled, sample_rate, bounds, x)
     }
 
     /// 拖动中改某段增益：量化后同值不调 `set_band`（不把内置预设切成 `custom`）；
@@ -1621,9 +1624,12 @@ impl Root {
         if self.eq_drag.scrubbing() {
             if let (Some(bounds), Some(band)) = (self.eq_drag_bounds, self.eq_drag_band) {
                 if crate::ui::eq::x_in_bounds(bounds, x) {
-                    let db = crate::ui::eq::gain_at_bounds(bounds, y);
-                    if self.set_eq_band(band, db) {
-                        changed = true;
+                    let sample_rate = self.engine.eq_snapshot().decoder_sample_rate;
+                    if crate::ui::eq::band_draggable(self.settings.eq.enabled, sample_rate, band) {
+                        let db = crate::ui::eq::gain_at_bounds(bounds, y);
+                        if self.set_eq_band(band, db) {
+                            changed = true;
+                        }
                     }
                 }
             }
@@ -1690,16 +1696,7 @@ impl Root {
             .and_then(|value| *value);
         let eq_bounds = self.eq_bounds.lock().ok().and_then(|value| *value);
         let eq = if self.nav == Nav::Settings {
-            let sample_rate = self.engine.eq_snapshot().decoder_sample_rate;
-            eq_bounds.filter(|bounds| {
-                crate::ui::eq::draggable_band_at(
-                    self.settings.eq.enabled,
-                    sample_rate,
-                    *bounds,
-                    f32::from(pos.x),
-                )
-                .is_some()
-            })
+            eq_bounds.filter(|bounds| self.eq_drag_band_at(*bounds, f32::from(pos.x)).is_some())
         } else {
             None
         };
