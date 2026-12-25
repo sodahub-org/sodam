@@ -1585,13 +1585,9 @@ impl Root {
     }
 
     /// 音量与 EQ 的收尾（都补落盘）；进度不在这里，由调用方决定 seek 还是丢预览。
-    fn finish_persisted_drags(&mut self, abort: bool) -> bool {
+    fn finish_persisted_drags(&mut self, finish_eq_drag: fn(&mut Self) -> bool) -> bool {
         let volume = self.finish_volume_drag();
-        let eq = if abort {
-            self.abort_eq_drag()
-        } else {
-            self.finish_eq_drag()
-        };
+        let eq = finish_eq_drag(self);
         volume || eq
     }
 
@@ -1599,14 +1595,14 @@ impl Root {
     ///
     /// 返回这次是否真的收尾了一个会话，调用方据此决定要不要重绘。
     pub(crate) fn finish_slider_drags(&mut self) -> bool {
-        let persisted = self.finish_persisted_drags(false);
+        let persisted = self.finish_persisted_drags(Self::finish_eq_drag);
         let progress = self.finish_progress_drag();
         persisted || progress
     }
 
     /// 退出 / 关窗前把音量与 EQ 的未落盘拖动补排进写队列（进度不落盘）。
     pub(crate) fn finish_pending_drag_writes(&mut self) {
-        self.finish_persisted_drags(false);
+        self.finish_persisted_drags(Self::finish_eq_drag);
     }
 
     /// 打断式收尾（失焦 / 关窗 / 隐藏）：音量 / EQ 补落盘，进度只丢预览、**不 seek**。
@@ -1614,7 +1610,7 @@ impl Root {
     /// 和「松手」的 [`Self::finish_slider_drags`] 分开：被中途打断不该把播放位置跳到
     /// 预览处；只有真正松开鼠标才提交 seek。
     pub(crate) fn abort_slider_drags(&mut self) -> bool {
-        let persisted = self.finish_persisted_drags(true);
+        let persisted = self.finish_persisted_drags(Self::abort_eq_drag);
         let progress = self.cancel_progress_drag();
         persisted || progress
     }
@@ -7742,8 +7738,17 @@ mod eq_drag_source_guards {
             "fn finish_pending_drag_writes",
         );
         assert!(
-            helper.contains("self.finish_eq_drag();"),
-            "收尾助手要收尾 EQ 拖动"
+            helper.contains("self.finish_persisted_drags();"),
+            "退出收尾助手要调用音量 / EQ 收尾"
+        );
+        let persisted = body_of(include_str!("app_actions.rs"), "fn finish_persisted_drags");
+        assert!(
+            persisted.contains("self.finish_volume_drag();"),
+            "音量 / EQ 收尾要收尾音量拖动"
+        );
+        assert!(
+            persisted.contains("finish_eq_drag(self)"),
+            "音量 / EQ 收尾要收尾 EQ 拖动"
         );
     }
 
@@ -9972,16 +9977,7 @@ mod queue_switch_callback_tests {
             let dragged = root.settings.eq.clone();
 
             let mut incoming = root.settings.clone();
-            incoming
-                .eq
-                .custom_presets
-                .push(sodam_core::eq::CustomPreset {
-                    id: 7,
-                    name: Some("外部预设".to_string()),
-                    bands: sodam_core::eq::BandGains([
-                        1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
-                    ]),
-                });
+            incoming.eq.custom_presets.push(custom_preset_7("外部预设"));
             incoming.eq.next_custom_id = 8;
             incoming.eq.enabled = false;
             root.apply_external_settings(incoming, cx);
@@ -10006,28 +10002,7 @@ mod queue_switch_callback_tests {
     ) {
         let root = open_root(cx);
         cx.update_entity(&root, |root, cx| {
-            let top = 100.0;
-            let height = 180.0;
-            slider_test_bounds(&root.eq_bounds, 0.0, top, 300.0, height);
-            root.settings
-                .eq
-                .custom_presets
-                .push(sodam_core::eq::CustomPreset {
-                    id: 7,
-                    name: Some("当前预设".to_string()),
-                    bands: sodam_core::eq::BandGains([
-                        1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
-                    ]),
-                });
-            root.settings.eq.next_custom_id = 8;
-            assert!(root.settings.eq.select_custom(7));
-            root.settings.eq.enabled = true;
-            root.engine.set_eq(&root.settings.eq);
-            let current = root.settings.eq.bands[5];
-            let y = crate::ui::eq::y_for_gain(current, top, height);
-            root.begin_eq_drag(150.0, y);
-            let dragged = root.settings.eq.clone();
-
+            let dragged = drag_custom_preset_7(root);
             let mut incoming = root.settings.clone();
             incoming.eq.custom_presets.clear();
             incoming.eq.next_custom_id = 8;
@@ -10046,28 +10021,7 @@ mod queue_switch_callback_tests {
     async fn external_settings_keep_matching_custom_preset_id(cx: &mut TestAppContext) {
         let root = open_root(cx);
         cx.update_entity(&root, |root, cx| {
-            let top = 100.0;
-            let height = 180.0;
-            slider_test_bounds(&root.eq_bounds, 0.0, top, 300.0, height);
-            root.settings
-                .eq
-                .custom_presets
-                .push(sodam_core::eq::CustomPreset {
-                    id: 7,
-                    name: Some("当前预设".to_string()),
-                    bands: sodam_core::eq::BandGains([
-                        1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
-                    ]),
-                });
-            root.settings.eq.next_custom_id = 8;
-            assert!(root.settings.eq.select_custom(7));
-            root.settings.eq.enabled = true;
-            root.engine.set_eq(&root.settings.eq);
-            let current = root.settings.eq.bands[5];
-            let y = crate::ui::eq::y_for_gain(current, top, height);
-            root.begin_eq_drag(150.0, y);
-            let dragged = root.settings.eq.clone();
-
+            let dragged = drag_custom_preset_7(root);
             let mut incoming = root.settings.clone();
             incoming.eq.enabled = false;
             root.apply_external_settings(incoming, cx);
@@ -10252,6 +10206,32 @@ mod queue_switch_callback_tests {
         root.settings.eq = rock_eq();
         root.settings.eq.enabled = true;
         root.engine.set_eq(&root.settings.eq);
+    }
+
+    fn custom_preset_7(name: &str) -> sodam_core::eq::CustomPreset {
+        sodam_core::eq::CustomPreset {
+            id: 7,
+            name: Some(name.to_string()),
+            bands: sodam_core::eq::BandGains([1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]),
+        }
+    }
+
+    fn drag_custom_preset_7(root: &mut Root) -> sodam_core::eq::EqSettings {
+        let top = 100.0;
+        let height = 180.0;
+        slider_test_bounds(&root.eq_bounds, 0.0, top, 300.0, height);
+        root.settings
+            .eq
+            .custom_presets
+            .push(custom_preset_7("当前预设"));
+        root.settings.eq.next_custom_id = 8;
+        assert!(root.settings.eq.select_custom(7));
+        root.settings.eq.enabled = true;
+        root.engine.set_eq(&root.settings.eq);
+        let current = root.settings.eq.bands[5];
+        let y = crate::ui::eq::y_for_gain(current, top, height);
+        root.begin_eq_drag(150.0, y);
+        root.settings.eq.clone()
     }
 
     /// 两条滑条都按默认尺寸量好（音量宽度/命中带取 widget 常量、进度 300×14），省得每条用例各抄两行。
