@@ -382,6 +382,11 @@ impl EqSettings {
         self.enabled = enabled;
     }
 
+    /// 当前 preset 是 `custom:<id>` 时返回 id；其他情况返回 `None`。
+    pub fn preset_custom_id(&self) -> Option<u32> {
+        parse_custom_preset_id(&self.preset)
+    }
+
     pub fn set_band(&mut self, index: usize, db: f32) {
         if let Some(slot) = self.bands.0.get_mut(index) {
             *slot = sanitize_gain(f64::from(db));

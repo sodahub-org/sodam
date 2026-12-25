@@ -1584,20 +1584,29 @@ impl Root {
         self.progress_drag.finish();
     }
 
+    /// 音量与 EQ 的收尾（都补落盘）；进度不在这里，由调用方决定 seek 还是丢预览。
+    fn finish_persisted_drags(&mut self, abort: bool) -> bool {
+        let volume = self.finish_volume_drag();
+        let eq = if abort {
+            self.abort_eq_drag()
+        } else {
+            self.finish_eq_drag()
+        };
+        volume || eq
+    }
+
     /// 一次左键拖动收尾：音量 / EQ 补落盘、进度提交 seek。松手 / 拖出共用（失焦 / 关窗走 abort）。
     ///
     /// 返回这次是否真的收尾了一个会话，调用方据此决定要不要重绘。
     pub(crate) fn finish_slider_drags(&mut self) -> bool {
-        let volume = self.finish_volume_drag();
+        let persisted = self.finish_persisted_drags(false);
         let progress = self.finish_progress_drag();
-        let eq = self.finish_eq_drag();
-        volume || progress || eq
+        persisted || progress
     }
 
     /// 退出 / 关窗前把音量与 EQ 的未落盘拖动补排进写队列（进度不落盘）。
     pub(crate) fn finish_pending_drag_writes(&mut self) {
-        self.finish_volume_drag();
-        self.finish_eq_drag();
+        self.finish_persisted_drags(false);
     }
 
     /// 打断式收尾（失焦 / 关窗 / 隐藏）：音量 / EQ 补落盘，进度只丢预览、**不 seek**。
@@ -1605,10 +1614,9 @@ impl Root {
     /// 和「松手」的 [`Self::finish_slider_drags`] 分开：被中途打断不该把播放位置跳到
     /// 预览处；只有真正松开鼠标才提交 seek。
     pub(crate) fn abort_slider_drags(&mut self) -> bool {
-        let volume = self.finish_volume_drag();
+        let persisted = self.finish_persisted_drags(true);
         let progress = self.cancel_progress_drag();
-        let eq = self.abort_eq_drag();
-        volume || progress || eq
+        persisted || progress
     }
 
     /// 左键拖动滑条时续跟：起点必须落在滑条上（`begin_*_drag` 已置位），
@@ -6458,11 +6466,7 @@ impl Root {
             merged.enabled = incoming.eq.enabled;
             merged.custom_presets = incoming.eq.custom_presets.clone();
             merged.next_custom_id = incoming.eq.next_custom_id;
-            let custom_id = merged
-                .preset
-                .strip_prefix("custom:")
-                .and_then(|value| value.parse::<u32>().ok());
-            if let Some(id) = custom_id {
+            if let Some(id) = merged.preset_custom_id() {
                 let still_matches = merged
                     .custom_presets
                     .iter()
@@ -9979,6 +9983,7 @@ mod queue_switch_callback_tests {
                     ]),
                 });
             incoming.eq.next_custom_id = 8;
+            incoming.eq.enabled = false;
             root.apply_external_settings(incoming, cx);
 
             assert_eq!(root.settings.eq.bands, dragged.bands, "拖动中的曲线不变");
@@ -9989,7 +9994,90 @@ mod queue_switch_callback_tests {
             );
             assert_eq!(root.settings.eq.custom_presets[0].id, 7);
             assert_eq!(root.settings.eq.next_custom_id, 8);
+            assert!(!root.settings.eq.enabled, "外部 enabled 要保留");
             assert!(root.eq_drag.unsaved(), "外部 eq 不同要标记待落盘");
+            root.finish_eq_drag();
+        });
+    }
+
+    #[gpui::test]
+    async fn external_settings_drop_missing_custom_preset_falls_back_to_custom(
+        cx: &mut TestAppContext,
+    ) {
+        let root = open_root(cx);
+        cx.update_entity(&root, |root, cx| {
+            let top = 100.0;
+            let height = 180.0;
+            slider_test_bounds(&root.eq_bounds, 0.0, top, 300.0, height);
+            root.settings
+                .eq
+                .custom_presets
+                .push(sodam_core::eq::CustomPreset {
+                    id: 7,
+                    name: Some("当前预设".to_string()),
+                    bands: sodam_core::eq::BandGains([
+                        1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+                    ]),
+                });
+            root.settings.eq.next_custom_id = 8;
+            assert!(root.settings.eq.select_custom(7));
+            root.settings.eq.enabled = true;
+            root.engine.set_eq(&root.settings.eq);
+            let current = root.settings.eq.bands[5];
+            let y = crate::ui::eq::y_for_gain(current, top, height);
+            root.begin_eq_drag(150.0, y);
+            let dragged = root.settings.eq.clone();
+
+            let mut incoming = root.settings.clone();
+            incoming.eq.custom_presets.clear();
+            incoming.eq.next_custom_id = 8;
+            root.apply_external_settings(incoming, cx);
+
+            assert_eq!(
+                root.settings.eq.preset, "custom",
+                "外部删掉当前自定义预设要退回 custom"
+            );
+            assert_eq!(root.settings.eq.bands, dragged.bands, "拖动中的曲线不变");
+            root.finish_eq_drag();
+        });
+    }
+
+    #[gpui::test]
+    async fn external_settings_keep_matching_custom_preset_id(cx: &mut TestAppContext) {
+        let root = open_root(cx);
+        cx.update_entity(&root, |root, cx| {
+            let top = 100.0;
+            let height = 180.0;
+            slider_test_bounds(&root.eq_bounds, 0.0, top, 300.0, height);
+            root.settings
+                .eq
+                .custom_presets
+                .push(sodam_core::eq::CustomPreset {
+                    id: 7,
+                    name: Some("当前预设".to_string()),
+                    bands: sodam_core::eq::BandGains([
+                        1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+                    ]),
+                });
+            root.settings.eq.next_custom_id = 8;
+            assert!(root.settings.eq.select_custom(7));
+            root.settings.eq.enabled = true;
+            root.engine.set_eq(&root.settings.eq);
+            let current = root.settings.eq.bands[5];
+            let y = crate::ui::eq::y_for_gain(current, top, height);
+            root.begin_eq_drag(150.0, y);
+            let dragged = root.settings.eq.clone();
+
+            let mut incoming = root.settings.clone();
+            incoming.eq.enabled = false;
+            root.apply_external_settings(incoming, cx);
+
+            assert_eq!(
+                root.settings.eq.preset, "custom:7",
+                "外部预设还在且曲线一致时保留 custom:7"
+            );
+            assert_eq!(root.settings.eq.bands, dragged.bands, "拖动中的曲线不变");
+            assert!(!root.settings.eq.enabled, "外部 enabled 要保留");
             root.finish_eq_drag();
         });
     }
@@ -10161,7 +10249,7 @@ mod queue_switch_callback_tests {
     }
 
     fn enable_rock_eq(root: &mut Root) {
-        assert!(root.settings.eq.select_builtin("rock").is_some());
+        root.settings.eq = rock_eq();
         root.settings.eq.enabled = true;
         root.engine.set_eq(&root.settings.eq);
     }
