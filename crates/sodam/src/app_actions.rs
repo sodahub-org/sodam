@@ -9369,14 +9369,8 @@ mod queue_switch_callback_tests {
 
     #[gpui::test]
     async fn root_build_pushes_saved_eq_to_engine(cx: &mut TestAppContext) {
-        let dir = std::env::temp_dir().join(format!(
-            "sodam-eq-build-test-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|duration| duration.as_nanos())
-                .unwrap_or(0)
-        ));
+        let dir = sandbox_dir().join("eq-build-test");
+        let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("config.json");
         std::fs::write(
@@ -9397,8 +9391,6 @@ mod queue_switch_callback_tests {
             );
             assert_eq!(root.settings.eq.preset, "rock");
         });
-        let flush = cx.update_entity(&root, |root, _cx| root.settings_writer.flush());
-        flush.await;
         drop(root);
         let _ = std::fs::remove_dir_all(&dir);
     }
