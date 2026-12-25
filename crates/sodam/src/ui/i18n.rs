@@ -1437,10 +1437,15 @@ mod tests {
         use sodam_core::eq::MAX_CUSTOM_PRESETS;
 
         let limit = MAX_CUSTOM_PRESETS.to_string();
-        for key in ["已保存 {} / 20", "最多保存 20 个自定义预设；删掉一个再保存"]
-        {
+        let limit_keys: Vec<&str> = EQ_COPY_KEYS
+            .iter()
+            .copied()
+            .filter(|key| key.contains(" / ") || key.contains("最多保存"))
+            .collect();
+        assert_eq!(limit_keys.len(), 2, "上限文案 key 数量变了，要同步守卫");
+        for key in limit_keys {
             let english = Language::english_text(key)
-                .unwrap_or_else(|| panic!("英文词典缺少上限文案：{key}"));
+                .unwrap_or_else(|| panic!("词典缺少上限文案的英文条目：{key}"));
             assert!(key.contains(&limit), "中文上限文案要写 {limit}：{key}");
             assert!(
                 english.contains(&limit),
