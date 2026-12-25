@@ -7738,7 +7738,7 @@ mod eq_drag_source_guards {
             "fn finish_pending_drag_writes",
         );
         assert!(
-            helper.contains("self.finish_persisted_drags();"),
+            helper.contains("self.finish_persisted_drags(Self::finish_eq_drag);"),
             "退出收尾助手要调用音量 / EQ 收尾"
         );
         let persisted = body_of(include_str!("app_actions.rs"), "fn finish_persisted_drags");
