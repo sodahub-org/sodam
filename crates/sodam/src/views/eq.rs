@@ -1,7 +1,7 @@
 //! 设置页「音效」分区：均衡器开关、9 个内置预设 chips、180px 响应曲线与自动前级显示、
 //! 保存按钮与自定义预设列表。
 
-use super::settings::{badge_pill, hint_line, small_button, small_button_styled};
+use super::settings::{badge_pill, hint_line, small_button};
 use super::*;
 use crate::ui::eq::{
     band_opacity, bypassed_bands, canvas_box, custom_preset_display_name, custom_save_blocked,
@@ -88,6 +88,7 @@ fn custom_preset_row(
             small_button(
                 ("eq-custom-activate", id as usize),
                 root.tr("设为当前").to_string(),
+                false,
             )
             .on_click(cx.listener(move |root, _event: &ClickEvent, _window, cx| {
                 root.select_eq_custom(id, cx);
@@ -98,6 +99,7 @@ fn custom_preset_row(
         small_button(
             ("eq-custom-remove", id as usize),
             root.tr("删除").to_string(),
+            false,
         )
         .on_click(cx.listener(move |root, _event: &ClickEvent, _window, cx| {
             root.delete_eq_custom(id, cx);
@@ -147,11 +149,10 @@ pub(crate) fn section(root: &mut Root, cx: &mut Context<Root>) -> AnyElement {
         drag_readout.unwrap_or_else(|| root.localized("当前曲目自动前级 {}", &[preamp]));
     let preamp_hint = hint_line(root.tr("自动前级按当前曲线峰值预留 1 dB 余量，降低削波风险"));
 
-    let reset_button = small_button("eq-reset-flat", root.tr("恢复平直").to_string()).on_click(
-        cx.listener(|root, _event: &ClickEvent, _window, cx| {
+    let reset_button = small_button("eq-reset-flat", root.tr("恢复平直").to_string(), false)
+        .on_click(cx.listener(|root, _event: &ClickEvent, _window, cx| {
             root.reset_eq_flat(cx);
-        }),
-    );
+        }));
     let switch = crate::ui::switch::render(
         "eq-enabled-toggle",
         enabled,
@@ -184,7 +185,7 @@ pub(crate) fn section(root: &mut Root, cx: &mut Context<Root>) -> AnyElement {
     } else {
         root.tr("保存为自定义预设")
     };
-    let save_button = small_button_styled(
+    let save_button = small_button(
         "eq-save-custom",
         save_label.to_string(),
         custom_save_blocked(eq),
@@ -373,16 +374,13 @@ pub(crate) fn section(root: &mut Root, cx: &mut Context<Root>) -> AnyElement {
                     custom_preset_row(root, preset, is_current, cx)
                 }))
                 .children(toggle_label.map(|label| {
-                    div()
-                        .flex()
-                        .flex_row()
-                        .child(
-                            small_button("eq-custom-toggle", label).on_click(cx.listener(
-                                |root, _event: &ClickEvent, _window, cx| {
-                                    root.toggle_eq_custom_list(cx);
-                                },
-                            )),
-                        )
+                    div().flex().flex_row().child(
+                        small_button("eq-custom-toggle", label, false).on_click(cx.listener(
+                            |root, _event: &ClickEvent, _window, cx| {
+                                root.toggle_eq_custom_list(cx);
+                            },
+                        )),
+                    )
                 }))
                 .children(empty_hint.map(hint_line)),
         )

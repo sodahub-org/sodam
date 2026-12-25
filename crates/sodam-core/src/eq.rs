@@ -438,7 +438,7 @@ impl EqSettings {
         };
         self.custom_presets.remove(position);
         if parse_custom_preset_id(&self.preset) == Some(id) {
-            self.preset = if self.bands.is_all_zero() {
+            self.preset = if self.bands.sanitized().is_all_zero() {
                 "flat".to_string()
             } else {
                 "custom".to_string()
@@ -475,7 +475,7 @@ impl EqSettings {
         Some(id)
     }
 
-    /// 编号是否已经用尽（不消耗编号）；与 `allocate_custom_id().is_none()` 等价。
+    /// 编号是否已经用尽（不消耗编号）。
     pub fn custom_ids_exhausted(&self) -> bool {
         self.next_custom_id_slot().is_none()
     }
@@ -2177,6 +2177,23 @@ mod tests {
         assert_eq!(eq.preset, "custom", "当前自定义预设非全零，删除后回自定义");
         assert_eq!(eq.bands, nonzero);
         assert_eq!(eq.custom_presets.len(), 1);
+
+        let mut eq = EqSettings {
+            enabled: true,
+            preset: "custom:1".into(),
+            bands: BandGains([f32::NAN, 0.2, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]),
+            custom_presets: vec![CustomPreset {
+                id: 1,
+                name: None,
+                bands: zero,
+            }],
+            next_custom_id: 2,
+        };
+        eq.delete_custom(1);
+        assert_eq!(
+            eq.preset, "flat",
+            "未清洗的 bands 清洗后全零，删除当前也回平直"
+        );
 
         let mut eq = EqSettings {
             preset: "custom:1".into(),

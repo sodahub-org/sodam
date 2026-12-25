@@ -1446,7 +1446,7 @@ impl Root {
         };
         let label = crate::ui::eq::custom_preset_display_name(self.language, &preset);
         let was_current = self.settings.eq.preset_custom_id() == Some(id);
-        let was_flat = self.settings.eq.bands.is_all_zero();
+        let was_flat = self.settings.eq.bands.sanitized().is_all_zero();
         self.settings.eq.delete_custom(id);
         let message = if !was_current {
             self.localized("已删除自定义预设：{}", &[label])
@@ -9855,6 +9855,27 @@ mod queue_switch_callback_tests {
             assert_eq!(
                 status_text(root).as_deref(),
                 Some("已删除自定义预设：平直收藏；已恢复平直")
+            );
+
+            root.settings
+                .eq
+                .custom_presets
+                .push(sodam_core::eq::CustomPreset {
+                    id: 4,
+                    name: Some("未清洗".to_string()),
+                    bands: zero,
+                });
+            root.settings.eq.preset = "custom:4".to_string();
+            root.settings.eq.bands =
+                sodam_core::eq::BandGains([f32::NAN, 0.2, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]);
+            root.delete_eq_custom(4, cx);
+            assert_eq!(
+                root.settings.eq.preset, "flat",
+                "未清洗的 bands 清洗后全零，删除当前回 flat"
+            );
+            assert_eq!(
+                status_text(root).as_deref(),
+                Some("已删除自定义预设：未清洗；已恢复平直")
             );
 
             root.delete_eq_custom(3, cx);
