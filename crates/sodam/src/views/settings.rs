@@ -2189,7 +2189,17 @@ pub(crate) fn small_button(
     id: impl Into<gpui::ElementId>,
     label: String,
 ) -> gpui::Stateful<gpui::Div> {
-    div()
+    small_button_styled(id, label, false)
+}
+
+/// 小按钮的禁用态变体：`blocked` 时文字置灰、去掉 hover，但仍可点，
+/// 调用方自己绑 `on_click` 说明为什么现在不能点。
+pub(crate) fn small_button_styled(
+    id: impl Into<gpui::ElementId>,
+    label: String,
+    blocked: bool,
+) -> gpui::Stateful<gpui::Div> {
+    let mut button = div()
         .id(id)
         .flex_none()
         .flex()
@@ -2200,10 +2210,15 @@ pub(crate) fn small_button(
         .rounded(px(theme::radius::ROW))
         .bg(theme::surface_elevated())
         .cursor_pointer()
-        .hover(|style| style.bg(theme::surface_hover()))
-        .text_size(theme::Text::Tiny.size())
-        .text_color(theme::text_muted())
-        .child(label)
+        .text_size(theme::Text::Tiny.size());
+    if blocked {
+        button = button.text_color(theme::text_faint());
+    } else {
+        button = button
+            .hover(|style| style.bg(theme::surface_hover()))
+            .text_color(theme::text_muted());
+    }
+    button.child(label)
 }
 
 /// 签名服务面板（#321，旧版式视觉）：服务列表（展示名 / 完整地址 / 激活与内置徽章 /

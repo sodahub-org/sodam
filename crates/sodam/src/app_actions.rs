@@ -1341,17 +1341,6 @@ impl Root {
         cx.notify();
     }
 
-    /// 自定义预设的显示名：有名字原样显示，没有名字用自动名「自定义预设 N」。
-    fn custom_preset_name(&self, preset: &sodam_core::eq::CustomPreset) -> String {
-        match &preset.name {
-            Some(name) => name.clone(),
-            None => self.localized(
-                sodam_core::eq::CUSTOM_PRESET_LABEL_KEY,
-                &[preset.id.to_string()],
-            ),
-        }
-    }
-
     /// 切换预设（内置 / 自定义）后的状态行：按切换前开关与未保存状态拼后缀。
     fn eq_switch_message(&self, label: String, was_enabled: bool, was_custom: bool) -> String {
         match (was_enabled, was_custom) {
@@ -1363,6 +1352,19 @@ impl Root {
                 &[label],
             ),
         }
+    }
+
+    /// 选中预设后的统一收尾：自动开启均衡器、拼状态行并落盘。
+    fn commit_eq_preset_switch(
+        &mut self,
+        label: String,
+        was_enabled: bool,
+        was_custom: bool,
+        cx: &mut Context<Self>,
+    ) {
+        self.settings.eq.set_enabled(true);
+        let message = self.eq_switch_message(label, was_enabled, was_custom);
+        self.commit_eq_change(message, cx);
     }
 
     /// 设置页「开启均衡器」开关：只改 `enabled`，保留曲线与预设。
@@ -1383,10 +1385,8 @@ impl Root {
         let Some(preset) = self.settings.eq.select_builtin(id) else {
             return;
         };
-        self.settings.eq.set_enabled(true);
         let label = self.tr(preset.label_key).to_string();
-        let message = self.eq_switch_message(label, was_enabled, was_custom);
-        self.commit_eq_change(message, cx);
+        self.commit_eq_preset_switch(label, was_enabled, was_custom, cx);
     }
 
     /// 设置页自定义预设「设为当前」：复制曲线、自动开启均衡器并落盘。
@@ -1406,10 +1406,8 @@ impl Root {
         if !self.settings.eq.select_custom(id) {
             return;
         }
-        self.settings.eq.set_enabled(true);
-        let label = self.custom_preset_name(&preset);
-        let message = self.eq_switch_message(label, was_enabled, was_custom);
-        self.commit_eq_change(message, cx);
+        let label = crate::ui::eq::custom_preset_display_name(self.language, &preset);
+        self.commit_eq_preset_switch(label, was_enabled, was_custom, cx);
     }
 
     /// 设置页「保存为自定义预设」/「另存为新预设」：每次保存新建一条，不改开关。
@@ -1425,7 +1423,7 @@ impl Root {
             cx.notify();
             return;
         };
-        let name = self.localized(sodam_core::eq::CUSTOM_PRESET_LABEL_KEY, &[id.to_string()]);
+        let name = crate::ui::eq::custom_preset_auto_name(self.language, id);
         let message = if was_saved_custom {
             self.localized("已另存为自定义预设：{}", &[name])
         } else {
@@ -1446,7 +1444,7 @@ impl Root {
         else {
             return;
         };
-        let label = self.custom_preset_name(&preset);
+        let label = crate::ui::eq::custom_preset_display_name(self.language, &preset);
         let was_current = self.settings.eq.preset_custom_id() == Some(id);
         let was_flat = self.settings.eq.bands.is_all_zero();
         self.settings.eq.delete_custom(id);
@@ -9828,6 +9826,10 @@ mod queue_switch_callback_tests {
                 root.settings.eq.preset, "custom",
                 "删当前非全零回 custom，chips 行显示「自定义（未保存）」pill"
             );
+            assert!(
+                crate::ui::eq::shows_unsaved_custom_pill(&root.settings.eq),
+                "删当前非全零后 chips 行显示「自定义（未保存）」pill"
+            );
             assert_eq!(root.settings.eq.bands, nonzero, "曲线保留");
             assert!(root.settings.eq.enabled, "删除不改开关");
             assert_eq!(root.settings.eq.custom_presets.len(), 2);
@@ -9846,6 +9848,10 @@ mod queue_switch_callback_tests {
             root.delete_eq_custom(2, cx);
             assert_eq!(root.settings.eq.preset, "flat", "删当前全零回 flat");
             assert!(root.settings.eq.bands.is_all_zero());
+            assert!(
+                !crate::ui::eq::shows_unsaved_custom_pill(&root.settings.eq),
+                "回平直后不显示未保存 pill"
+            );
             assert_eq!(
                 status_text(root).as_deref(),
                 Some("已删除自定义预设：平直收藏；已恢复平直")

@@ -15,11 +15,12 @@ use sodam_core::audio_config::DEFAULT_SAMPLE_RATE;
 use sodam_core::eq::sanitize_gain;
 use sodam_core::eq::{
     is_band_active, peaking_magnitude_db, BandGains, CustomPreset, EqSettings, EqSnapshot,
-    BAND_COUNT, BAND_FREQUENCIES_HZ, MAX_CUSTOM_PRESETS, MAX_GAIN_DB, PREAMP_GRID_MAX_HZ,
-    PREAMP_GRID_MIN_HZ,
+    BAND_COUNT, BAND_FREQUENCIES_HZ, CUSTOM_PRESET_LABEL_KEY, MAX_CUSTOM_PRESETS, MAX_GAIN_DB,
+    PREAMP_GRID_MAX_HZ, PREAMP_GRID_MIN_HZ,
 };
 
 use crate::app::Root;
+use crate::ui::i18n::Language;
 use crate::ui::theme;
 
 /// canvas 高度 180px。
@@ -167,27 +168,24 @@ fn round_tenth(value: f32) -> f32 {
     }
 }
 
-fn format_db_with_sign(value: f32, plus_sign: bool) -> String {
+fn format_tenth(value: f32, plus_sign: bool, suffix: &str) -> String {
     let rounded = round_tenth(value);
     if rounded < 0.0 {
-        format!("−{:.1} dB", -rounded)
+        format!("−{:.1}{suffix}", -rounded)
     } else if plus_sign && rounded > 0.0 {
-        format!("+{:.1} dB", rounded)
+        format!("+{:.1}{suffix}", rounded)
     } else {
-        format!("{:.1} dB", rounded)
+        format!("{:.1}{suffix}", rounded)
     }
+}
+
+fn format_db_with_sign(value: f32, plus_sign: bool) -> String {
+    format_tenth(value, plus_sign, " dB")
 }
 
 /// 带符号的 1 位小数：正数 `+4.5`、负数 `−2.0`、零 `0.0`（U+2212）。
 fn format_signed_tenth(value: f32) -> String {
-    let rounded = round_tenth(value);
-    if rounded < 0.0 {
-        format!("−{:.1}", -rounded)
-    } else if rounded > 0.0 {
-        format!("+{:.1}", rounded)
-    } else {
-        "0.0".to_string()
-    }
+    format_tenth(value, true, "")
 }
 
 /// 自定义预设摘要：全零返回 `None`（界面显示「平直」），否则返回 `(最大, 最小)` 文本。
@@ -206,8 +204,26 @@ pub(crate) fn preset_summary(bands: &BandGains) -> Option<(String, String)> {
     Some((format_signed_tenth(max), format_signed_tenth(min)))
 }
 
+/// 自定义预设的自动名：`自定义预设 N`（按稳定 id，不用数量 / 下标）。
+pub(crate) fn custom_preset_auto_name(language: Language, id: u32) -> String {
+    language.textf(CUSTOM_PRESET_LABEL_KEY, &[id.to_string()])
+}
+
+/// 自定义预设显示名：有名字原样显示，没有名字用自动名。
+pub(crate) fn custom_preset_display_name(language: Language, preset: &CustomPreset) -> String {
+    match &preset.name {
+        Some(name) => name.clone(),
+        None => custom_preset_auto_name(language, preset.id),
+    }
+}
+
+/// chips 行是否显示「自定义（未保存）」pill：当前曲线是未保存的自定义状态。
+pub(crate) fn shows_unsaved_custom_pill(eq: &EqSettings) -> bool {
+    eq.preset == "custom"
+}
+
 /// 自定义预设渲染顺序：按 id 倒序（最新在前），不改存储顺序。
-pub(crate) fn custom_presets_newest_first(presets: &[CustomPreset]) -> Vec<&CustomPreset> {
+fn custom_presets_newest_first(presets: &[CustomPreset]) -> Vec<&CustomPreset> {
     let mut ordered: Vec<&CustomPreset> = presets.iter().collect();
     ordered.sort_by_key(|preset| std::cmp::Reverse(preset.id));
     ordered
@@ -974,6 +990,50 @@ mod tests {
         assert_eq!(expanded, vec![7, 6, 5, 4, 3, 2, 1], "展开显示全部");
         let five: Vec<CustomPreset> = presets.into_iter().take(5).collect();
         assert_eq!(visible_custom_presets(&five, false).len(), 5);
+    }
+
+    #[test]
+    fn custom_preset_names_and_unsaved_pill_follow_spec() {
+        let named = CustomPreset {
+            id: 7,
+            name: Some("我的曲线".to_string()),
+            bands: BandGains::default(),
+        };
+        let auto = CustomPreset {
+            id: 8,
+            name: None,
+            bands: BandGains::default(),
+        };
+        assert_eq!(
+            custom_preset_display_name(Language::Chinese, &named),
+            "我的曲线",
+            "自定义名原样显示"
+        );
+        assert_eq!(
+            custom_preset_display_name(Language::English, &named),
+            "我的曲线",
+            "自定义名不过 localized_or_raw"
+        );
+        assert_eq!(
+            custom_preset_display_name(Language::Chinese, &auto),
+            "自定义预设 8"
+        );
+        assert_eq!(
+            custom_preset_display_name(Language::English, &auto),
+            "Custom preset 8"
+        );
+
+        let mut eq = EqSettings::default();
+        assert!(!shows_unsaved_custom_pill(&eq));
+        eq.preset = "custom".to_string();
+        assert!(shows_unsaved_custom_pill(&eq));
+        eq.preset = "custom:1".to_string();
+        assert!(
+            !shows_unsaved_custom_pill(&eq),
+            "已保存自定义不显示未保存 pill"
+        );
+        eq.preset = "flat".to_string();
+        assert!(!shows_unsaved_custom_pill(&eq));
     }
 
     #[test]

@@ -1,15 +1,14 @@
 //! 设置页「音效」分区：均衡器开关、9 个内置预设 chips、180px 响应曲线与自动前级显示、
 //! 保存按钮与自定义预设列表。
 
-use super::settings::{badge_pill, hint_line, small_button};
+use super::settings::{badge_pill, hint_line, small_button, small_button_styled};
 use super::*;
 use crate::ui::eq::{
-    band_opacity, bypassed_bands, canvas_box, custom_save_blocked, format_gain_readout,
-    preamp_display, preset_summary, visible_custom_presets, CUSTOM_PRESET_PREVIEW_LIMIT,
+    band_opacity, bypassed_bands, canvas_box, custom_preset_display_name, custom_save_blocked,
+    format_gain_readout, preamp_display, preset_summary, shows_unsaved_custom_pill,
+    visible_custom_presets, CUSTOM_PRESET_PREVIEW_LIMIT,
 };
-use sodam_core::eq::{
-    CustomPreset, BAND_COUNT, BAND_LABELS, BUILTIN_PRESETS, CUSTOM_PRESET_LABEL_KEY,
-};
+use sodam_core::eq::{CustomPreset, BAND_COUNT, BAND_LABELS, BUILTIN_PRESETS};
 
 fn chip_base(selected: bool) -> gpui::Div {
     div()
@@ -32,33 +31,6 @@ fn chip_base(selected: bool) -> gpui::Div {
         .text_size(theme::Text::Small.size())
 }
 
-/// 保存按钮：20 条上限 / 编号耗尽时置灰、无 hover，但仍可点，点了只写状态行说明原因。
-fn eq_save_button(label: &'static str, blocked: bool, cx: &mut Context<Root>) -> impl IntoElement {
-    let mut button = div()
-        .id("eq-save-custom")
-        .flex_none()
-        .flex()
-        .items_center()
-        .justify_center()
-        .h(px(theme::size::CONTROL_SM))
-        .px(px(theme::space::MD))
-        .rounded(px(theme::radius::ROW))
-        .bg(theme::surface_elevated())
-        .cursor_pointer()
-        .text_size(theme::Text::Tiny.size())
-        .on_click(cx.listener(|root, _event: &ClickEvent, _window, cx| {
-            root.save_eq_custom(cx);
-        }));
-    if blocked {
-        button = button.text_color(theme::text_faint());
-    } else {
-        button = button
-            .hover(|style| style.bg(theme::surface_hover()))
-            .text_color(theme::text_muted());
-    }
-    button.child(label)
-}
-
 /// 自定义预设单行：名称 + 摘要 + 「设为当前」/「当前」徽章 + 「删除」。
 fn custom_preset_row(
     root: &Root,
@@ -66,10 +38,7 @@ fn custom_preset_row(
     is_current: bool,
     cx: &mut Context<Root>,
 ) -> AnyElement {
-    let name = match &preset.name {
-        Some(name) => name.clone(),
-        None => root.localized(CUSTOM_PRESET_LABEL_KEY, &[preset.id.to_string()]),
-    };
+    let name = custom_preset_display_name(root.language, preset);
     let summary = match preset_summary(&preset.bands) {
         None => root.tr("平直").to_string(),
         Some((max, min)) => root.localized("最大 {} dB · 最小 {} dB", &[max, min]),
@@ -215,7 +184,14 @@ pub(crate) fn section(root: &mut Root, cx: &mut Context<Root>) -> AnyElement {
     } else {
         root.tr("保存为自定义预设")
     };
-    let save_button = eq_save_button(save_label, custom_save_blocked(eq), cx);
+    let save_button = small_button_styled(
+        "eq-save-custom",
+        save_label.to_string(),
+        custom_save_blocked(eq),
+    )
+    .on_click(cx.listener(|root, _event: &ClickEvent, _window, cx| {
+        root.save_eq_custom(cx);
+    }));
     let count_text = root.localized("已保存 {} / 20", &[custom_total.to_string()]);
     let custom_presets = visible_custom_presets(&eq.custom_presets, root.eq_custom_list_expanded);
     let empty_hint =
@@ -320,7 +296,7 @@ pub(crate) fn section(root: &mut Root, cx: &mut Context<Root>) -> AnyElement {
                 .flex_wrap()
                 .gap(px(theme::space::SM))
                 .children(chips)
-                .when(eq.preset == "custom", |this| {
+                .when(shows_unsaved_custom_pill(eq), |this| {
                     this.child(chip_base(true).child(root.tr("自定义（未保存）")))
                 }),
         )
