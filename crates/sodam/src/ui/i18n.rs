@@ -491,6 +491,25 @@ impl Language {
                 "Equalizer is off. Turn it on to adjust the curve."
             }
             "自定义（未保存）" => "Custom (unsaved)",
+            "自定义预设" => "Custom Presets",
+            "已保存 {} / 20" => "{} / 20 saved",
+            "保存为自定义预设" => "Save as Custom Preset",
+            "另存为新预设" => "Save as New Preset",
+            "还没有自定义预设；调好曲线后点「保存为自定义预设」" => {
+                "No custom presets yet. Adjust the curve, then click \"Save as Custom Preset\"."
+            }
+            "显示全部 {} 条" => "Show all {}",
+            "收起" => "Show less",
+            "最大 {} dB · 最小 {} dB" => "Max {} dB · Min {} dB",
+            "最多保存 20 个自定义预设；删掉一个再保存" => {
+                "Keeps up to 20 custom presets. Remove one to save another."
+            }
+            "自定义预设编号已用尽，无法再保存" => "Custom preset IDs are used up; can't save more.",
+            "已保存自定义预设：{}" => "Saved custom preset: {}",
+            "已另存为自定义预设：{}" => "Saved as new custom preset: {}",
+            "已删除自定义预设：{}" => "Removed custom preset: {}",
+            "已删除自定义预设：{}；曲线保留" => "Removed custom preset: {}; the curve is kept.",
+            "已删除自定义预设：{}；已恢复平直" => "Removed custom preset: {}; reset to flat.",
             "当前曲目自动前级 {}" => "Current track auto preamp: {}",
             "{} 段增益 {}" => "{} band gain {}",
             "自动前级按当前曲线峰值预留 1 dB 余量，降低削波风险" => {
@@ -1344,6 +1363,25 @@ mod tests {
         "只把当前 10 段归零，保留开关状态和自定义预设",
         "均衡器已关闭；开启后可调节曲线",
         "自定义（未保存）",
+        "自定义预设",
+        "已保存 {} / 20",
+        "保存为自定义预设",
+        "另存为新预设",
+        "还没有自定义预设；调好曲线后点「保存为自定义预设」",
+        "显示全部 {} 条",
+        "收起",
+        "最大 {} dB · 最小 {} dB",
+        "平直",
+        "当前",
+        "设为当前",
+        "删除",
+        "最多保存 20 个自定义预设；删掉一个再保存",
+        "自定义预设编号已用尽，无法再保存",
+        "已保存自定义预设：{}",
+        "已另存为自定义预设：{}",
+        "已删除自定义预设：{}",
+        "已删除自定义预设：{}；曲线保留",
+        "已删除自定义预设：{}；已恢复平直",
         "当前曲目自动前级 {}",
         "{} 段增益 {}",
         "自动前级按当前曲线峰值预留 1 dB 余量，降低削波风险",

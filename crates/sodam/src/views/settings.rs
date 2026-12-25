@@ -2162,7 +2162,7 @@ mod tests {
 }
 
 /// 来源/状态小徽章：当前 / 内置。
-fn badge_pill(label: impl Into<String>) -> AnyElement {
+pub(crate) fn badge_pill(label: impl Into<String>) -> AnyElement {
     div()
         .flex_none()
         .text_size(theme::Text::Tiny.size())

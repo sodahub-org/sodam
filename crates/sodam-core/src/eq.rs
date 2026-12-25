@@ -451,24 +451,33 @@ impl EqSettings {
         self.preset = "flat".to_string();
     }
 
-    pub fn allocate_custom_id(&mut self) -> Option<u32> {
+    fn next_custom_id_slot(&self) -> Option<u32> {
         let max_id = self
             .custom_presets
             .iter()
             .map(|preset| preset.id)
             .max()
             .unwrap_or(0);
-        let id = if self
+        if self
             .custom_presets
             .iter()
             .any(|preset| preset.id == self.next_custom_id)
         {
-            max_id.checked_add(1)?
+            max_id.checked_add(1)
         } else {
-            self.next_custom_id
-        };
+            Some(self.next_custom_id)
+        }
+    }
+
+    pub fn allocate_custom_id(&mut self) -> Option<u32> {
+        let id = self.next_custom_id_slot()?;
         self.next_custom_id = id.saturating_add(1);
         Some(id)
+    }
+
+    /// 编号是否已经用尽（不消耗编号）；与 `allocate_custom_id().is_none()` 等价。
+    pub fn custom_ids_exhausted(&self) -> bool {
+        self.next_custom_id_slot().is_none()
     }
 }
 
@@ -1966,10 +1975,12 @@ mod tests {
     #[test]
     fn allocate_custom_id_boundaries() {
         let mut eq = EqSettings::default();
+        assert!(!eq.custom_ids_exhausted());
         assert_eq!(eq.allocate_custom_id(), Some(1));
         assert_eq!(eq.next_custom_id, 2);
         assert_eq!(eq.allocate_custom_id(), Some(2));
         assert_eq!(eq.next_custom_id, 3);
+        assert!(!eq.custom_ids_exhausted());
 
         let mut eq = EqSettings {
             custom_presets: vec![CustomPreset {
@@ -1980,6 +1991,7 @@ mod tests {
             next_custom_id: 1,
             ..EqSettings::default()
         };
+        assert!(!eq.custom_ids_exhausted());
         assert_eq!(
             eq.allocate_custom_id(),
             Some(2),
@@ -1991,6 +2003,10 @@ mod tests {
             next_custom_id: u32::MAX,
             ..EqSettings::default()
         };
+        assert!(
+            !eq.custom_ids_exhausted(),
+            "还没占用 u32::MAX 时还能分配一次"
+        );
         assert_eq!(eq.allocate_custom_id(), Some(u32::MAX));
         assert_eq!(eq.next_custom_id, u32::MAX);
         eq.custom_presets.push(CustomPreset {
@@ -1998,6 +2014,7 @@ mod tests {
             name: None,
             bands: BandGains::default(),
         });
+        assert!(eq.custom_ids_exhausted());
         assert_eq!(eq.allocate_custom_id(), None);
 
         let mut eq = EqSettings {
@@ -2010,6 +2027,7 @@ mod tests {
         };
         normalize_eq(&mut eq);
         assert_eq!(eq.next_custom_id, u32::MAX);
+        assert!(eq.custom_ids_exhausted());
         assert_eq!(eq.allocate_custom_id(), None);
     }
 
