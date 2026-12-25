@@ -1341,6 +1341,37 @@ impl Root {
         cx.notify();
     }
 
+    /// 切换预设（内置 / 自定义）后的状态行：按切换前开关与未保存状态拼后缀。
+    fn eq_switch_message(
+        &self,
+        label: String,
+        was_enabled: bool,
+        was_unsaved_custom: bool,
+    ) -> String {
+        match (was_enabled, was_unsaved_custom) {
+            (true, false) => self.localized("已切换到预设：{}", &[label]),
+            (true, true) => self.localized("已切换到预设：{}（未保存的修改已丢弃）", &[label]),
+            (false, false) => self.localized("已开启均衡器并切换到预设：{}", &[label]),
+            (false, true) => self.localized(
+                "已开启均衡器并切换到预设：{}（未保存的修改已丢弃）",
+                &[label],
+            ),
+        }
+    }
+
+    /// 选中预设后的统一收尾：自动开启均衡器、拼状态行并落盘。
+    fn commit_eq_preset_switch(
+        &mut self,
+        label: String,
+        was_enabled: bool,
+        was_unsaved_custom: bool,
+        cx: &mut Context<Self>,
+    ) {
+        self.settings.eq.set_enabled(true);
+        let message = self.eq_switch_message(label, was_enabled, was_unsaved_custom);
+        self.commit_eq_change(message, cx);
+    }
+
     /// 设置页「开启均衡器」开关：只改 `enabled`，保留曲线与预设。
     pub fn set_eq_enabled(&mut self, enabled: bool, cx: &mut Context<Self>) {
         self.settings.eq.set_enabled(enabled);
@@ -1355,22 +1386,91 @@ impl Root {
     /// 设置页内置预设 chip：复制预设曲线、自动开启均衡器并落盘。
     pub fn select_eq_builtin(&mut self, id: &str, cx: &mut Context<Self>) {
         let was_enabled = self.settings.eq.enabled;
-        let was_custom = self.settings.eq.preset == "custom";
+        let was_unsaved_custom = crate::ui::eq::shows_unsaved_custom_pill(&self.settings.eq);
         let Some(preset) = self.settings.eq.select_builtin(id) else {
             return;
         };
-        self.settings.eq.set_enabled(true);
         let label = self.tr(preset.label_key).to_string();
-        let message = match (was_enabled, was_custom) {
-            (true, false) => self.localized("已切换到预设：{}", &[label]),
-            (true, true) => self.localized("已切换到预设：{}（未保存的修改已丢弃）", &[label]),
-            (false, false) => self.localized("已开启均衡器并切换到预设：{}", &[label]),
-            (false, true) => self.localized(
-                "已开启均衡器并切换到预设：{}（未保存的修改已丢弃）",
-                &[label],
-            ),
+        self.commit_eq_preset_switch(label, was_enabled, was_unsaved_custom, cx);
+    }
+
+    /// 设置页自定义预设「设为当前」：复制曲线、自动开启均衡器并落盘。
+    pub fn select_eq_custom(&mut self, id: u32, cx: &mut Context<Self>) {
+        let was_enabled = self.settings.eq.enabled;
+        let was_unsaved_custom = crate::ui::eq::shows_unsaved_custom_pill(&self.settings.eq);
+        let Some(label) = self
+            .settings
+            .eq
+            .custom_presets
+            .iter()
+            .find(|preset| preset.id == id)
+            .map(|preset| crate::ui::eq::custom_preset_display_name(self.language, preset))
+        else {
+            return;
+        };
+        if !self.settings.eq.select_custom(id) {
+            return;
+        }
+        self.commit_eq_preset_switch(label, was_enabled, was_unsaved_custom, cx);
+    }
+
+    /// 设置页「保存为自定义预设」/「另存为新预设」：每次保存新建一条，不改开关。
+    pub fn save_eq_custom(&mut self, cx: &mut Context<Self>) {
+        if let Some(block) = crate::ui::eq::custom_save_block(&self.settings.eq) {
+            let message = match block {
+                crate::ui::eq::CustomSaveBlock::Limit => {
+                    self.tr("最多保存 20 个自定义预设；删掉一个再保存")
+                }
+                crate::ui::eq::CustomSaveBlock::IdsExhausted => {
+                    self.tr("自定义预设编号已用尽，无法再保存")
+                }
+            };
+            self.set_status_text(message);
+            cx.notify();
+            return;
+        }
+        let was_saved_custom = self.settings.eq.preset_custom_id().is_some();
+        // custom_save_block 已经检查过上限与编号耗尽，这里不会失败。
+        let Some(id) = self.settings.eq.save_custom() else {
+            return;
+        };
+        let name = crate::ui::eq::custom_preset_auto_name(self.language, id);
+        let message = if was_saved_custom {
+            self.localized("已另存为自定义预设：{}", &[name])
+        } else {
+            self.localized("已保存自定义预设：{}", &[name])
         };
         self.commit_eq_change(message, cx);
+    }
+
+    /// 设置页自定义预设「删除」：不弹窗、立即删；删当前保留曲线并回退。
+    pub fn delete_eq_custom(&mut self, id: u32, cx: &mut Context<Self>) {
+        let Some(label) = self
+            .settings
+            .eq
+            .custom_presets
+            .iter()
+            .find(|preset| preset.id == id)
+            .map(|preset| crate::ui::eq::custom_preset_display_name(self.language, preset))
+        else {
+            return;
+        };
+        let was_current = self.settings.eq.preset_custom_id() == Some(id);
+        self.settings.eq.delete_custom(id);
+        let message = if !was_current {
+            self.localized("已删除自定义预设：{}", &[label])
+        } else if self.settings.eq.preset == "flat" {
+            self.localized("已删除自定义预设：{}；已恢复平直", &[label])
+        } else {
+            self.localized("已删除自定义预设：{}；曲线保留", &[label])
+        };
+        self.commit_eq_change(message, cx);
+    }
+
+    /// 自定义预设列表「显示全部 / 收起」：只改内存里的展开态，不落盘。
+    pub(crate) fn toggle_eq_custom_list(&mut self, cx: &mut Context<Self>) {
+        self.eq_custom_list_expanded = !self.eq_custom_list_expanded;
+        cx.notify();
     }
 
     /// 设置页「恢复平直」：只把当前 10 段归零、`preset = "flat"`，
@@ -9569,6 +9669,307 @@ mod queue_switch_callback_tests {
                 status_text(root).as_deref(),
                 Some("已恢复平直（均衡器仍关闭）")
             );
+        });
+    }
+
+    #[gpui::test]
+    async fn eq_save_custom_creates_new_preset_and_status(cx: &mut TestAppContext) {
+        let root = open_root(cx);
+        cx.update_entity(&root, |root, cx| {
+            root.language = Language::Chinese;
+            let mut eq = rock_eq();
+            eq.enabled = false;
+            root.settings.eq = eq;
+            root.save_eq_custom(cx);
+            assert_eq!(root.settings.eq.custom_presets.len(), 1);
+            assert_eq!(root.settings.eq.custom_presets[0].id, 1);
+            assert_eq!(root.settings.eq.custom_presets[0].name, None);
+            assert_eq!(
+                root.settings.eq.custom_presets[0].bands,
+                sodam_core::eq::builtin_preset("rock").unwrap().bands
+            );
+            assert_eq!(root.settings.eq.preset, "custom:1");
+            assert!(!root.settings.eq.enabled, "保存不改开关");
+            assert_eq!(
+                root.engine.eq_control_params(),
+                (root.settings.eq.enabled, root.settings.eq.bands.0)
+            );
+            assert_eq!(
+                status_text(root).as_deref(),
+                Some("已保存自定义预设：自定义预设 1")
+            );
+
+            root.save_eq_custom(cx);
+            assert_eq!(root.settings.eq.custom_presets.len(), 2);
+            assert_eq!(root.settings.eq.preset, "custom:2");
+            assert_eq!(
+                status_text(root).as_deref(),
+                Some("已另存为自定义预设：自定义预设 2")
+            );
+
+            root.settings.eq.bands = sodam_core::eq::BandGains::default();
+            root.settings.eq.preset = "custom".to_string();
+            root.save_eq_custom(cx);
+            assert_eq!(root.settings.eq.custom_presets.len(), 3);
+            assert_eq!(root.settings.eq.custom_presets[2].id, 3);
+            assert!(root.settings.eq.custom_presets[2].bands.is_all_zero());
+            assert_eq!(
+                status_text(root).as_deref(),
+                Some("已保存自定义预设：自定义预设 3"),
+                "平直曲线也能保存"
+            );
+
+            root.language = Language::English;
+            root.settings.eq.preset = "custom".to_string();
+            root.save_eq_custom(cx);
+            assert_eq!(
+                status_text(root).as_deref(),
+                Some("Saved custom preset: Custom preset 4")
+            );
+        });
+    }
+
+    #[gpui::test]
+    async fn eq_select_custom_enables_and_reports_status(cx: &mut TestAppContext) {
+        let root = open_root(cx);
+        cx.update_entity(&root, |root, cx| {
+            root.language = Language::Chinese;
+            let rock = sodam_core::eq::builtin_preset("rock").unwrap().bands;
+            let flat = sodam_core::eq::BandGains::default();
+            root.settings.eq = sodam_core::eq::EqSettings {
+                enabled: false,
+                preset: "flat".to_string(),
+                bands: flat,
+                custom_presets: vec![
+                    sodam_core::eq::CustomPreset {
+                        id: 1,
+                        name: None,
+                        bands: rock,
+                    },
+                    sodam_core::eq::CustomPreset {
+                        id: 2,
+                        name: Some("我的曲线".to_string()),
+                        bands: flat,
+                    },
+                ],
+                next_custom_id: 3,
+            };
+            root.select_eq_custom(1, cx);
+            assert!(root.settings.eq.enabled, "设为当前自动开启");
+            assert_eq!(root.settings.eq.preset, "custom:1");
+            assert_eq!(root.settings.eq.bands, rock);
+            assert_eq!(
+                root.engine.eq_control_params(),
+                (root.settings.eq.enabled, root.settings.eq.bands.0)
+            );
+            assert_eq!(
+                status_text(root).as_deref(),
+                Some("已开启均衡器并切换到预设：自定义预设 1")
+            );
+
+            root.select_eq_custom(2, cx);
+            assert_eq!(root.settings.eq.preset, "custom:2");
+            assert_eq!(
+                status_text(root).as_deref(),
+                Some("已切换到预设：我的曲线"),
+                "自定义名原样显示"
+            );
+
+            root.settings.eq.preset = "custom".to_string();
+            root.select_eq_custom(1, cx);
+            assert_eq!(
+                status_text(root).as_deref(),
+                Some("已切换到预设：自定义预设 1（未保存的修改已丢弃）")
+            );
+
+            root.settings.eq.enabled = false;
+            root.settings.eq.preset = "custom".to_string();
+            root.select_eq_custom(2, cx);
+            assert!(root.settings.eq.enabled);
+            assert_eq!(
+                status_text(root).as_deref(),
+                Some("已开启均衡器并切换到预设：我的曲线（未保存的修改已丢弃）")
+            );
+
+            let before = root.settings.eq.clone();
+            root.select_eq_custom(99, cx);
+            assert_eq!(root.settings.eq, before, "不存在的自定义预设不改状态");
+        });
+    }
+
+    #[gpui::test]
+    async fn eq_delete_custom_fallbacks_and_status(cx: &mut TestAppContext) {
+        let root = open_root(cx);
+        cx.update_entity(&root, |root, cx| {
+            root.language = Language::Chinese;
+            let nonzero =
+                sodam_core::eq::BandGains([1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]);
+            let zero = sodam_core::eq::BandGains::default();
+            root.settings.eq = sodam_core::eq::EqSettings {
+                enabled: true,
+                preset: "custom:1".to_string(),
+                bands: nonzero,
+                custom_presets: vec![
+                    sodam_core::eq::CustomPreset {
+                        id: 1,
+                        name: None,
+                        bands: nonzero,
+                    },
+                    sodam_core::eq::CustomPreset {
+                        id: 2,
+                        name: Some("平直收藏".to_string()),
+                        bands: zero,
+                    },
+                    sodam_core::eq::CustomPreset {
+                        id: 3,
+                        name: None,
+                        bands: nonzero,
+                    },
+                ],
+                next_custom_id: 4,
+            };
+            root.engine.set_eq(&root.settings.eq);
+
+            root.delete_eq_custom(1, cx);
+            assert_eq!(
+                root.settings.eq.preset, "custom",
+                "删当前非全零回 custom，chips 行显示「自定义（未保存）」pill"
+            );
+            assert!(
+                crate::ui::eq::shows_unsaved_custom_pill(&root.settings.eq),
+                "删当前非全零后 chips 行显示「自定义（未保存）」pill"
+            );
+            assert_eq!(root.settings.eq.bands, nonzero, "曲线保留");
+            assert!(root.settings.eq.enabled, "删除不改开关");
+            assert_eq!(root.settings.eq.custom_presets.len(), 2);
+            assert_eq!(root.settings.eq.next_custom_id, 4, "next_custom_id 不降");
+            assert_eq!(
+                root.engine.eq_control_params(),
+                (root.settings.eq.enabled, root.settings.eq.bands.0)
+            );
+            assert_eq!(
+                status_text(root).as_deref(),
+                Some("已删除自定义预设：自定义预设 1；曲线保留")
+            );
+
+            root.settings.eq.preset = "custom:2".to_string();
+            root.settings.eq.bands = zero;
+            root.delete_eq_custom(2, cx);
+            assert_eq!(root.settings.eq.preset, "flat", "删当前全零回 flat");
+            assert!(root.settings.eq.bands.is_all_zero());
+            assert!(
+                !crate::ui::eq::shows_unsaved_custom_pill(&root.settings.eq),
+                "回平直后不显示未保存 pill"
+            );
+            assert_eq!(
+                status_text(root).as_deref(),
+                Some("已删除自定义预设：平直收藏；已恢复平直")
+            );
+
+            root.settings
+                .eq
+                .custom_presets
+                .push(sodam_core::eq::CustomPreset {
+                    id: 4,
+                    name: Some("含非法值".to_string()),
+                    bands: zero,
+                });
+            root.settings.eq.preset = "custom:4".to_string();
+            root.settings.eq.bands =
+                sodam_core::eq::BandGains([f32::NAN, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]);
+            root.delete_eq_custom(4, cx);
+            assert_eq!(
+                root.settings.eq.preset, "flat",
+                "非有限值不算增益，删除当前回 flat"
+            );
+            assert_eq!(
+                status_text(root).as_deref(),
+                Some("已删除自定义预设：含非法值；已恢复平直")
+            );
+            assert!(root.settings.eq.bands.is_all_zero(), "回平直后 bands 归零");
+
+            root.delete_eq_custom(3, cx);
+            assert_eq!(root.settings.eq.preset, "flat", "删非当前不改 preset");
+            assert_eq!(
+                status_text(root).as_deref(),
+                Some("已删除自定义预设：自定义预设 3")
+            );
+            assert!(root.settings.eq.custom_presets.is_empty());
+
+            let before = root.settings.eq.clone();
+            root.delete_eq_custom(99, cx);
+            assert_eq!(root.settings.eq, before, "删不存在无操作");
+        });
+    }
+
+    #[gpui::test]
+    async fn eq_save_custom_limits_and_exhausted_status(cx: &mut TestAppContext) {
+        let root = open_root(cx);
+        cx.update_entity(&root, |root, cx| {
+            root.language = Language::Chinese;
+            let mut eq = sodam_core::eq::EqSettings::default();
+            for _ in 0..sodam_core::eq::MAX_CUSTOM_PRESETS {
+                assert!(eq.save_custom().is_some());
+            }
+            eq.preset = "custom".to_string();
+            let next_before = eq.next_custom_id;
+            root.settings.eq = eq;
+            root.save_eq_custom(cx);
+            assert_eq!(
+                root.settings.eq.custom_presets.len(),
+                sodam_core::eq::MAX_CUSTOM_PRESETS
+            );
+            assert_eq!(
+                root.settings.eq.next_custom_id, next_before,
+                "满 20 条不消耗编号"
+            );
+            assert_eq!(root.settings.eq.preset, "custom");
+            assert_eq!(
+                status_text(root).as_deref(),
+                Some("最多保存 20 个自定义预设；删掉一个再保存")
+            );
+
+            let mut exhausted = sodam_core::eq::EqSettings {
+                next_custom_id: u32::MAX,
+                ..sodam_core::eq::EqSettings::default()
+            };
+            assert_eq!(exhausted.save_custom(), Some(u32::MAX));
+            exhausted.preset = "custom".to_string();
+            root.settings.eq = exhausted;
+            root.save_eq_custom(cx);
+            assert_eq!(root.settings.eq.custom_presets.len(), 1);
+            assert_eq!(root.settings.eq.preset, "custom");
+            assert_eq!(
+                status_text(root).as_deref(),
+                Some("自定义预设编号已用尽，无法再保存")
+            );
+
+            let mut both = sodam_core::eq::EqSettings::default();
+            for _ in 0..sodam_core::eq::MAX_CUSTOM_PRESETS {
+                assert!(both.save_custom().is_some());
+            }
+            both.next_custom_id = u32::MAX;
+            both.custom_presets[0].id = u32::MAX;
+            both.preset = "custom".to_string();
+            root.settings.eq = both;
+            root.save_eq_custom(cx);
+            assert_eq!(
+                status_text(root).as_deref(),
+                Some("最多保存 20 个自定义预设；删掉一个再保存"),
+                "先检查 20 条上限，再检查编号耗尽"
+            );
+        });
+    }
+
+    #[gpui::test]
+    async fn eq_custom_list_toggle_flips_expanded(cx: &mut TestAppContext) {
+        let root = open_root(cx);
+        cx.update_entity(&root, |root, cx| {
+            assert!(!root.eq_custom_list_expanded, "默认收起");
+            root.toggle_eq_custom_list(cx);
+            assert!(root.eq_custom_list_expanded);
+            root.toggle_eq_custom_list(cx);
+            assert!(!root.eq_custom_list_expanded);
         });
     }
 

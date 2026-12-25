@@ -1,13 +1,14 @@
-//! 设置页「音效」分区：均衡器开关、9 个内置预设 chips、180px 响应曲线与自动前级显示。
-//!
-//! 提供开关、内置预设、恢复平直与 canvas 拖动；自定义预设尚未接入。
+//! 设置页「音效」分区：均衡器开关、9 个内置预设 chips、180px 响应曲线与自动前级显示、
+//! 保存按钮与自定义预设列表。
 
-use super::settings::{hint_line, small_button};
+use super::settings::{badge_pill, hint_line, small_button, small_button_blocked};
 use super::*;
 use crate::ui::eq::{
-    band_opacity, bypassed_bands, canvas_box, format_gain_readout, preamp_display,
+    band_opacity, bypassed_bands, canvas_box, custom_preset_display_name, custom_save_block,
+    format_gain_readout, preamp_display, preset_summary, shows_unsaved_custom_pill,
+    visible_custom_presets, CUSTOM_PRESET_PREVIEW_LIMIT,
 };
-use sodam_core::eq::{BAND_COUNT, BAND_LABELS, BUILTIN_PRESETS};
+use sodam_core::eq::{CustomPreset, BAND_COUNT, BAND_LABELS, BUILTIN_PRESETS};
 
 fn chip_base(selected: bool) -> gpui::Div {
     div()
@@ -28,6 +29,81 @@ fn chip_base(selected: bool) -> gpui::Div {
             theme::text_muted()
         })
         .text_size(theme::Text::Small.size())
+}
+
+/// 自定义预设单行：名称 + 摘要 + 「设为当前」/「当前」徽章 + 「删除」。
+fn custom_preset_row(
+    root: &Root,
+    preset: &CustomPreset,
+    is_current: bool,
+    cx: &mut Context<Root>,
+) -> AnyElement {
+    let name = custom_preset_display_name(root.language, preset);
+    let summary = match preset_summary(&preset.bands) {
+        None => root.tr("平直").to_string(),
+        Some((max, min)) => root.localized("最大 {} dB · 最小 {} dB", &[max, min]),
+    };
+    let id = preset.id;
+    let mut row = div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(theme::space::SM))
+        .px(px(theme::space::MD))
+        .py(px(theme::space::SM))
+        .rounded(px(theme::radius::ROW))
+        .bg(theme::surface())
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(theme::space::SM))
+                .min_w(px(0.0))
+                .flex_1()
+                .child(
+                    div()
+                        .min_w(px(0.0))
+                        .truncate()
+                        .text_size(theme::Text::Body.size())
+                        .text_color(if is_current {
+                            theme::text()
+                        } else {
+                            theme::text_muted()
+                        })
+                        .child(name),
+                )
+                .child(
+                    div()
+                        .flex_none()
+                        .text_size(theme::Text::Tiny.size())
+                        .text_color(theme::text_faint())
+                        .child(summary),
+                ),
+        );
+    if is_current {
+        row = row.child(badge_pill(root.tr("当前")));
+    } else {
+        row = row.child(
+            small_button(
+                ("eq-custom-activate", id as usize),
+                root.tr("设为当前").to_string(),
+            )
+            .on_click(cx.listener(move |root, _event: &ClickEvent, _window, cx| {
+                root.select_eq_custom(id, cx);
+            })),
+        );
+    }
+    row = row.child(
+        small_button(
+            ("eq-custom-remove", id as usize),
+            root.tr("删除").to_string(),
+        )
+        .on_click(cx.listener(move |root, _event: &ClickEvent, _window, cx| {
+            root.delete_eq_custom(id, cx);
+        })),
+    );
+    row.into_any_element()
 }
 
 pub(crate) fn section(root: &mut Root, cx: &mut Context<Root>) -> AnyElement {
@@ -86,19 +162,6 @@ pub(crate) fn section(root: &mut Root, cx: &mut Context<Root>) -> AnyElement {
         cx,
     );
 
-    let chips = BUILTIN_PRESETS.into_iter().map(|preset| {
-        let selected = eq.preset == preset.id;
-        let label = root.tr(preset.label_key);
-        chip_base(selected)
-            .id(format!("eq-preset-{}", preset.id))
-            .hover(|style| style.bg(theme::surface_hover()))
-            .cursor_pointer()
-            .child(label)
-            .on_click(cx.listener(move |root, _event: &ClickEvent, _window, cx| {
-                root.select_eq_builtin(preset.id, cx);
-            }))
-    });
-
     let labels = (0..BAND_COUNT).map(|index| {
         let dim = bypassed[index];
         div()
@@ -113,6 +176,44 @@ pub(crate) fn section(root: &mut Root, cx: &mut Context<Root>) -> AnyElement {
                 theme::text_muted()
             })
             .child(BAND_LABELS[index])
+    });
+
+    let custom_total = eq.custom_presets.len();
+    let save_label = if eq.preset_custom_id().is_some() {
+        root.tr("另存为新预设")
+    } else {
+        root.tr("保存为自定义预设")
+    };
+    let save_button = if custom_save_block(eq).is_some() {
+        small_button_blocked("eq-save-custom", save_label.to_string())
+    } else {
+        small_button("eq-save-custom", save_label.to_string())
+    }
+    .on_click(cx.listener(|root, _event: &ClickEvent, _window, cx| {
+        root.save_eq_custom(cx);
+    }));
+    let count_text = root.localized("已保存 {} / 20", &[custom_total.to_string()]);
+    let custom_presets = visible_custom_presets(&eq.custom_presets, root.eq_custom_list_expanded);
+    let empty_hint =
+        (custom_total == 0).then(|| root.tr("还没有自定义预设；调好曲线后点「保存为自定义预设」"));
+    let toggle_label = (custom_total > CUSTOM_PRESET_PREVIEW_LIMIT).then(|| {
+        if root.eq_custom_list_expanded {
+            root.tr("收起").to_string()
+        } else {
+            root.localized("显示全部 {} 条", &[custom_total.to_string()])
+        }
+    });
+    let chips = BUILTIN_PRESETS.into_iter().map(|preset| {
+        let selected = eq.preset == preset.id;
+        let label = root.tr(preset.label_key);
+        chip_base(selected)
+            .id(format!("eq-preset-{}", preset.id))
+            .hover(|style| style.bg(theme::surface_hover()))
+            .cursor_pointer()
+            .child(label)
+            .on_click(cx.listener(move |root, _event: &ClickEvent, _window, cx| {
+                root.select_eq_builtin(preset.id, cx);
+            }))
     });
 
     div()
@@ -195,7 +296,7 @@ pub(crate) fn section(root: &mut Root, cx: &mut Context<Root>) -> AnyElement {
                 .flex_wrap()
                 .gap(px(theme::space::SM))
                 .children(chips)
-                .when(eq.preset == "custom", |this| {
+                .when(shows_unsaved_custom_pill(eq), |this| {
                     this.child(chip_base(true).child(root.tr("自定义（未保存）")))
                 }),
         )
@@ -240,6 +341,50 @@ pub(crate) fn section(root: &mut Root, cx: &mut Context<Root>) -> AnyElement {
                 .child(hint_line(
                     root.tr("竖条是各段增益，曲线是合成频响；拖动竖条调节"),
                 )),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(theme::space::XS))
+                .child(div().flex().flex_row().child(save_button))
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            div()
+                                .text_size(theme::Text::Body.size())
+                                .font_weight(gpui::FontWeight::MEDIUM)
+                                .text_color(theme::text())
+                                .child(root.tr("自定义预设")),
+                        )
+                        .child(
+                            div()
+                                .text_size(theme::Text::Tiny.size())
+                                .text_color(theme::text_muted())
+                                .child(count_text),
+                        ),
+                )
+                .children(custom_presets.into_iter().map(|preset| {
+                    let is_current = eq.preset_custom_id() == Some(preset.id);
+                    custom_preset_row(root, preset, is_current, cx)
+                }))
+                .children(toggle_label.map(|label| {
+                    div()
+                        .flex()
+                        .flex_row()
+                        .child(
+                            small_button("eq-custom-toggle", label).on_click(cx.listener(
+                                |root, _event: &ClickEvent, _window, cx| {
+                                    root.toggle_eq_custom_list(cx);
+                                },
+                            )),
+                        )
+                }))
+                .children(empty_hint.map(hint_line)),
         )
         .into_any_element()
 }

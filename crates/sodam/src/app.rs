@@ -880,6 +880,8 @@ pub struct Root {
     pub eq_bounds: Arc<Mutex<Option<gpui::Bounds<gpui::Pixels>>>>,
     /// 按下时捕获的 EQ canvas 位置：拖动中只用它，防滚动 / 窗口 resize 导致映射跳变。
     pub(crate) eq_drag_bounds: Option<gpui::Bounds<gpui::Pixels>>,
+    /// 自定义预设列表是否展开（不持久化）。
+    pub(crate) eq_custom_list_expanded: bool,
     /// 进度条的拖动会话：只有从进度条上按下的拖动才更新预览，松手提交一次 seek。
     pub(crate) progress_drag: sodam_core::drag_session::DragSession,
     /// 窗口激活状态观察句柄：窗口失焦时收尾滑条拖动。每个新窗口打开时重挂一次。
@@ -1248,6 +1250,7 @@ impl Root {
             eq_drag_band: None,
             eq_bounds: Arc::new(Mutex::new(None)),
             eq_drag_bounds: None,
+            eq_custom_list_expanded: false,
             progress_drag: sodam_core::drag_session::DragSession::default(),
             activation_sub: None,
             settings_writer,

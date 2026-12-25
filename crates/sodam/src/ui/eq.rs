@@ -14,11 +14,13 @@ use gpui::{
 use sodam_core::audio_config::DEFAULT_SAMPLE_RATE;
 use sodam_core::eq::sanitize_gain;
 use sodam_core::eq::{
-    is_band_active, peaking_magnitude_db, BandGains, EqSettings, EqSnapshot, BAND_COUNT,
-    BAND_FREQUENCIES_HZ, MAX_GAIN_DB, PREAMP_GRID_MAX_HZ, PREAMP_GRID_MIN_HZ,
+    is_band_active, peaking_magnitude_db, BandGains, CustomPreset, EqSettings, EqSnapshot,
+    BAND_COUNT, BAND_FREQUENCIES_HZ, CUSTOM_PRESET_LABEL_KEY, MAX_CUSTOM_PRESETS, MAX_GAIN_DB,
+    PREAMP_GRID_MAX_HZ, PREAMP_GRID_MIN_HZ,
 };
 
 use crate::app::Root;
+use crate::ui::i18n::Language;
 use crate::ui::theme;
 
 /// canvas 高度 180px。
@@ -29,6 +31,8 @@ pub(crate) const CANVAS_PAD_Y: f32 = 10.0;
 pub(crate) const DIMMED_OPACITY: f32 = 0.45;
 /// 响应曲线采样点数。
 pub(crate) const CURVE_POINTS: usize = 128;
+/// 自定义预设列表默认显示前 5 条。
+pub(crate) const CUSTOM_PRESET_PREVIEW_LIMIT: usize = 5;
 /// 竖条宽度 / thumb 直径 / 曲线线宽。
 const BAR_WIDTH: f32 = 6.0;
 const THUMB_SIZE: f32 = 10.0;
@@ -164,14 +168,94 @@ fn round_tenth(value: f32) -> f32 {
     }
 }
 
-fn format_db_with_sign(value: f32, plus_sign: bool) -> String {
+fn format_tenth(value: f32, plus_sign: bool, suffix: &str) -> String {
     let rounded = round_tenth(value);
     if rounded < 0.0 {
-        format!("−{:.1} dB", -rounded)
+        format!("−{:.1}{suffix}", -rounded)
     } else if plus_sign && rounded > 0.0 {
-        format!("+{:.1} dB", rounded)
+        format!("+{:.1}{suffix}", rounded)
     } else {
-        format!("{:.1} dB", rounded)
+        format!("{:.1}{suffix}", rounded)
+    }
+}
+
+fn format_db_with_sign(value: f32, plus_sign: bool) -> String {
+    format_tenth(value, plus_sign, " dB")
+}
+
+/// 带符号的 1 位小数：正数 `+4.5`、负数 `−2.0`、零 `0.0`（U+2212）。
+fn format_signed_tenth(value: f32) -> String {
+    format_tenth(value, true, "")
+}
+
+/// 自定义预设摘要：全零返回 `None`（界面显示「平直」），否则返回 `(最大, 最小)` 文本。
+/// 固定按曲线形状，不随采样率变。
+pub(crate) fn preset_summary(bands: &BandGains) -> Option<(String, String)> {
+    let sanitized = bands.sanitized();
+    if sanitized.is_all_zero() {
+        return None;
+    }
+    let mut max = f32::NEG_INFINITY;
+    let mut min = f32::INFINITY;
+    for gain in sanitized.0 {
+        max = max.max(gain);
+        min = min.min(gain);
+    }
+    Some((format_signed_tenth(max), format_signed_tenth(min)))
+}
+
+/// 自定义预设的自动名：`自定义预设 N`（按稳定 id，不用数量 / 下标）。
+pub(crate) fn custom_preset_auto_name(language: Language, id: u32) -> String {
+    language.textf(CUSTOM_PRESET_LABEL_KEY, &[id.to_string()])
+}
+
+/// 自定义预设显示名：有名字原样显示，没有名字用自动名。
+pub(crate) fn custom_preset_display_name(language: Language, preset: &CustomPreset) -> String {
+    match &preset.name {
+        Some(name) => name.clone(),
+        None => custom_preset_auto_name(language, preset.id),
+    }
+}
+
+/// chips 行是否显示「自定义（未保存）」pill：当前曲线是未保存的自定义状态。
+pub(crate) fn shows_unsaved_custom_pill(eq: &EqSettings) -> bool {
+    eq.preset == "custom"
+}
+
+/// 自定义预设渲染顺序：按 id 倒序（最新在前），不改存储顺序。
+fn custom_presets_newest_first(presets: &[CustomPreset]) -> Vec<&CustomPreset> {
+    let mut ordered: Vec<&CustomPreset> = presets.iter().collect();
+    ordered.sort_by_key(|preset| std::cmp::Reverse(preset.id));
+    ordered
+}
+
+/// 列表实际显示的自定义预设：默认前 5 条，展开后全部。
+pub(crate) fn visible_custom_presets(
+    presets: &[CustomPreset],
+    expanded: bool,
+) -> Vec<&CustomPreset> {
+    let mut ordered = custom_presets_newest_first(presets);
+    if !expanded {
+        ordered.truncate(CUSTOM_PRESET_PREVIEW_LIMIT);
+    }
+    ordered
+}
+
+/// 保存自定义预设被拦的原因：先看 20 条上限，再看编号是否耗尽。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CustomSaveBlock {
+    Limit,
+    IdsExhausted,
+}
+
+/// 保存自定义预设被拦的原因；`None` 表示可以保存（都不消耗编号）。
+pub(crate) fn custom_save_block(eq: &EqSettings) -> Option<CustomSaveBlock> {
+    if eq.custom_presets.len() >= MAX_CUSTOM_PRESETS {
+        Some(CustomSaveBlock::Limit)
+    } else if eq.custom_ids_exhausted() {
+        Some(CustomSaveBlock::IdsExhausted)
+    } else {
+        None
     }
 }
 
@@ -841,5 +925,160 @@ mod tests {
         assert_eq!(format_gain_readout(0.0), "0.0 dB");
         assert_eq!(format_gain_readout(-0.0), "0.0 dB");
         assert_eq!(format_gain_readout(0.5), "+0.5 dB");
+    }
+
+    #[test]
+    fn custom_preset_summary_formats_max_min_and_flat() {
+        assert_eq!(preset_summary(&BandGains::default()), None, "全零显示平直");
+        assert_eq!(
+            preset_summary(&BandGains([
+                4.5, 0.0, -2.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0
+            ])),
+            Some(("+4.5".to_string(), "−2.0".to_string()))
+        );
+        assert_eq!(
+            preset_summary(&BandGains([
+                0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.5
+            ])),
+            Some(("+0.5".to_string(), "0.0".to_string()))
+        );
+        assert_eq!(
+            preset_summary(&BandGains([
+                -1.0, -3.5, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0
+            ])),
+            Some(("0.0".to_string(), "−3.5".to_string()))
+        );
+        assert_eq!(
+            preset_summary(&BandGains([
+                1.0, 2.0, 1.5, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0
+            ])),
+            Some(("+2.0".to_string(), "+1.0".to_string()))
+        );
+        assert_eq!(
+            preset_summary(&BandGains([
+                12.3,
+                f32::NAN,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                0.0
+            ])),
+            Some(("+12.0".to_string(), "0.0".to_string())),
+            "先按 0.5 dB 量化再取最大最小"
+        );
+    }
+
+    #[test]
+    fn custom_presets_render_newest_first_and_collapse_after_five() {
+        let presets: Vec<CustomPreset> = (1..=7)
+            .map(|id| CustomPreset {
+                id,
+                name: None,
+                bands: BandGains::default(),
+            })
+            .collect();
+        let ordered: Vec<u32> = custom_presets_newest_first(&presets)
+            .into_iter()
+            .map(|preset| preset.id)
+            .collect();
+        assert_eq!(ordered, vec![7, 6, 5, 4, 3, 2, 1], "按 id 倒序渲染");
+        assert_eq!(
+            presets.iter().map(|preset| preset.id).collect::<Vec<_>>(),
+            vec![1, 2, 3, 4, 5, 6, 7],
+            "不改存储顺序"
+        );
+        let collapsed: Vec<u32> = visible_custom_presets(&presets, false)
+            .into_iter()
+            .map(|preset| preset.id)
+            .collect();
+        assert_eq!(collapsed, vec![7, 6, 5, 4, 3], "默认前 5 条");
+        let expanded: Vec<u32> = visible_custom_presets(&presets, true)
+            .into_iter()
+            .map(|preset| preset.id)
+            .collect();
+        assert_eq!(expanded, vec![7, 6, 5, 4, 3, 2, 1], "展开显示全部");
+        let five: Vec<CustomPreset> = presets.into_iter().take(5).collect();
+        assert_eq!(visible_custom_presets(&five, false).len(), 5);
+    }
+
+    #[test]
+    fn custom_preset_names_and_unsaved_pill_follow_spec() {
+        let named = CustomPreset {
+            id: 7,
+            name: Some("我的曲线".to_string()),
+            bands: BandGains::default(),
+        };
+        let auto = CustomPreset {
+            id: 8,
+            name: None,
+            bands: BandGains::default(),
+        };
+        assert_eq!(
+            custom_preset_display_name(Language::Chinese, &named),
+            "我的曲线",
+            "自定义名原样显示"
+        );
+        assert_eq!(
+            custom_preset_display_name(Language::English, &named),
+            "我的曲线",
+            "自定义名不过 localized_or_raw"
+        );
+        assert_eq!(
+            custom_preset_display_name(Language::Chinese, &auto),
+            "自定义预设 8"
+        );
+        assert_eq!(
+            custom_preset_display_name(Language::English, &auto),
+            "Custom preset 8"
+        );
+
+        let mut eq = EqSettings::default();
+        assert!(!shows_unsaved_custom_pill(&eq));
+        eq.preset = "custom".to_string();
+        assert!(shows_unsaved_custom_pill(&eq));
+        eq.preset = "custom:1".to_string();
+        assert!(
+            !shows_unsaved_custom_pill(&eq),
+            "已保存自定义不显示未保存 pill"
+        );
+        eq.preset = "flat".to_string();
+        assert!(!shows_unsaved_custom_pill(&eq));
+    }
+
+    #[test]
+    fn custom_save_block_checks_count_then_exhausted_ids() {
+        let mut eq = EqSettings::default();
+        assert_eq!(custom_save_block(&eq), None);
+        for _ in 0..MAX_CUSTOM_PRESETS {
+            assert!(eq.save_custom().is_some());
+        }
+        assert_eq!(custom_save_block(&eq), Some(CustomSaveBlock::Limit));
+
+        let mut exhausted = EqSettings {
+            next_custom_id: u32::MAX,
+            ..EqSettings::default()
+        };
+        assert_eq!(custom_save_block(&exhausted), None, "还能分配一次 u32::MAX");
+        assert_eq!(exhausted.save_custom(), Some(u32::MAX));
+        assert_eq!(
+            custom_save_block(&exhausted),
+            Some(CustomSaveBlock::IdsExhausted)
+        );
+
+        let mut both = EqSettings::default();
+        for _ in 0..MAX_CUSTOM_PRESETS {
+            assert!(both.save_custom().is_some());
+        }
+        both.next_custom_id = u32::MAX;
+        both.custom_presets[0].id = u32::MAX;
+        assert_eq!(
+            custom_save_block(&both),
+            Some(CustomSaveBlock::Limit),
+            "先检查 20 条上限，再检查编号耗尽"
+        );
     }
 }

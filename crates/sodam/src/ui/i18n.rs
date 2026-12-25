@@ -491,6 +491,25 @@ impl Language {
                 "Equalizer is off. Turn it on to adjust the curve."
             }
             "自定义（未保存）" => "Custom (unsaved)",
+            "自定义预设" => "Custom Presets",
+            "已保存 {} / 20" => "{} / 20 saved",
+            "保存为自定义预设" => "Save as Custom Preset",
+            "另存为新预设" => "Save as New Preset",
+            "还没有自定义预设；调好曲线后点「保存为自定义预设」" => {
+                "No custom presets yet. Adjust the curve, then click \"Save as Custom Preset\"."
+            }
+            "显示全部 {} 条" => "Show all {}",
+            "收起" => "Show less",
+            "最大 {} dB · 最小 {} dB" => "Max {} dB · Min {} dB",
+            "最多保存 20 个自定义预设；删掉一个再保存" => {
+                "Keeps up to 20 custom presets. Remove one to save another."
+            }
+            "自定义预设编号已用尽，无法再保存" => "Custom preset IDs are used up; can't save more.",
+            "已保存自定义预设：{}" => "Saved custom preset: {}",
+            "已另存为自定义预设：{}" => "Saved as new custom preset: {}",
+            "已删除自定义预设：{}" => "Removed custom preset: {}",
+            "已删除自定义预设：{}；曲线保留" => "Removed custom preset: {}; the curve is kept.",
+            "已删除自定义预设：{}；已恢复平直" => "Removed custom preset: {}; reset to flat.",
             "当前曲目自动前级 {}" => "Current track auto preamp: {}",
             "{} 段增益 {}" => "{} band gain {}",
             "自动前级按当前曲线峰值预留 1 dB 余量，降低削波风险" => {
@@ -1344,6 +1363,25 @@ mod tests {
         "只把当前 10 段归零，保留开关状态和自定义预设",
         "均衡器已关闭；开启后可调节曲线",
         "自定义（未保存）",
+        "自定义预设",
+        "已保存 {} / 20",
+        "保存为自定义预设",
+        "另存为新预设",
+        "还没有自定义预设；调好曲线后点「保存为自定义预设」",
+        "显示全部 {} 条",
+        "收起",
+        "最大 {} dB · 最小 {} dB",
+        "平直",
+        "当前",
+        "设为当前",
+        "删除",
+        "最多保存 20 个自定义预设；删掉一个再保存",
+        "自定义预设编号已用尽，无法再保存",
+        "已保存自定义预设：{}",
+        "已另存为自定义预设：{}",
+        "已删除自定义预设：{}",
+        "已删除自定义预设：{}；曲线保留",
+        "已删除自定义预设：{}；已恢复平直",
         "当前曲目自动前级 {}",
         "{} 段增益 {}",
         "自动前级按当前曲线峰值预留 1 dB 余量，降低削波风险",
@@ -1391,6 +1429,29 @@ mod tests {
         let english = Language::english_text(key).expect("英文词典缺少自定义预设模板");
         assert_ne!(english, key);
         assert_eq!(key.matches("{}").count(), english.matches("{}").count());
+    }
+
+    /// 上限文案里的数字必须和 `MAX_CUSTOM_PRESETS` 对得上：常量改了要让测试提醒同步文案。
+    #[test]
+    fn eq_custom_preset_limit_copy_matches_core_constant() {
+        use sodam_core::eq::MAX_CUSTOM_PRESETS;
+
+        let limit = MAX_CUSTOM_PRESETS.to_string();
+        let limit_keys: Vec<&str> = EQ_COPY_KEYS
+            .iter()
+            .copied()
+            .filter(|key| key.contains(" / ") || key.contains("最多保存"))
+            .collect();
+        assert_eq!(limit_keys.len(), 2, "上限文案 key 数量变了，要同步守卫");
+        for key in limit_keys {
+            let english = Language::english_text(key)
+                .unwrap_or_else(|| panic!("词典缺少上限文案的英文条目：{key}"));
+            assert!(key.contains(&limit), "中文上限文案要写 {limit}：{key}");
+            assert!(
+                english.contains(&limit),
+                "英文上限文案要写 {limit}：{english}"
+            );
+        }
     }
 
     /// EQ 文案不夸大：只扫 EQ 相关 key，不扫全词典（现有「适合 24/96 无损」会误伤）。
