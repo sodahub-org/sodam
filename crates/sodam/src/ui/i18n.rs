@@ -1483,21 +1483,21 @@ mod tests {
             !view_keys.is_empty(),
             "没扫到 views/eq.rs 的文案，扫描逻辑可能已失效"
         );
-        for key in view_keys.iter().copied() {
+        for key in view_keys.iter() {
             assert!(
-                EQ_COPY_KEYS.contains(&key),
+                EQ_COPY_KEYS.contains(key),
                 "views/eq.rs 的文案未登记到 EQ_COPY_KEYS：{key}"
             );
         }
         let mut action_keys = literal_keys(&actions, ".tr(");
         action_keys.extend(literal_keys(&actions, ".localized("));
-        for key in action_keys.iter().copied() {
+        for key in action_keys.iter() {
             if ["均衡器", "预设", "平直", "音效"]
                 .iter()
                 .any(|word| key.contains(word))
             {
                 assert!(
-                    EQ_COPY_KEYS.contains(&key),
+                    EQ_COPY_KEYS.contains(key),
                     "app_actions.rs 的 EQ 文案未登记到 EQ_COPY_KEYS：{key}"
                 );
             }
