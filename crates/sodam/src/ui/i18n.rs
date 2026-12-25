@@ -1464,22 +1464,44 @@ mod tests {
         }
     }
 
-    /// `views/eq.rs` 里新增的文案必须登记到 `EQ_COPY_KEYS`，否则不夸大守卫会漏检。
+    /// `views/eq.rs` 与 `app_actions.rs` 里的 EQ 文案必须登记到 `EQ_COPY_KEYS`，
+    /// 清单里的 key 也必须能在源码里找到调用点，防止漏检和死文案。
     #[test]
     fn eq_view_copy_is_registered_in_eq_copy_keys() {
-        let source =
-            std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("src/views/eq.rs"))
-                .expect("读取 views/eq.rs");
-        let mut keys = literal_keys(&source, ".tr(");
-        keys.extend(literal_keys(&source, ".localized("));
+        let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let eq_view = std::fs::read_to_string(src.join("views/eq.rs")).expect("读取 views/eq.rs");
+        let actions =
+            std::fs::read_to_string(src.join("app_actions.rs")).expect("读取 app_actions.rs");
+        let mut view_keys = literal_keys(&eq_view, ".tr(");
+        view_keys.extend(literal_keys(&eq_view, ".localized("));
         assert!(
-            !keys.is_empty(),
+            !view_keys.is_empty(),
             "没扫到 views/eq.rs 的文案，扫描逻辑可能已失效"
         );
-        for key in keys {
+        for key in view_keys {
             assert!(
                 EQ_COPY_KEYS.contains(&key),
                 "views/eq.rs 的文案未登记到 EQ_COPY_KEYS：{key}"
+            );
+        }
+        let mut action_keys = literal_keys(&actions, ".tr(");
+        action_keys.extend(literal_keys(&actions, ".localized("));
+        for key in action_keys {
+            if ["均衡器", "预设", "平直", "音效"]
+                .iter()
+                .any(|word| key.contains(word))
+            {
+                assert!(
+                    EQ_COPY_KEYS.contains(&key),
+                    "app_actions.rs 的 EQ 文案未登记到 EQ_COPY_KEYS：{key}"
+                );
+            }
+        }
+        for key in EQ_COPY_KEYS {
+            let needle = format!("\"{key}\"");
+            assert!(
+                eq_view.contains(&needle) || actions.contains(&needle),
+                "EQ_COPY_KEYS 里的 key 在源码里没有调用点：{key}"
             );
         }
     }

@@ -2179,9 +2179,7 @@ fn badge_pill(label: impl Into<String>) -> AnyElement {
 fn row_note(text: String) -> AnyElement {
     div()
         .px(px(theme::space::MD))
-        .text_size(theme::Text::Tiny.size())
-        .text_color(theme::text_faint())
-        .child(text)
+        .child(hint_line(text))
         .into_any_element()
 }
 

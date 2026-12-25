@@ -9375,7 +9375,7 @@ mod queue_switch_callback_tests {
         let path = dir.join("config.json");
         std::fs::write(
             &path,
-            r#"{"eq":{"enabled":true,"preset":"rock","bands":[0,0,0,0,0,0,0,0,0,0]}}"#,
+            r#"{"signer_url":"http://127.0.0.1:1","cookie":"","eq":{"enabled":true,"preset":"rock","bands":[0,0,0,0,0,0,0,0,0,0]}}"#,
         )
         .unwrap();
         let root =

@@ -94,6 +94,11 @@ pub struct PlaybackSnapshot {
 }
 
 impl PlaybackSnapshot {
+    /// 当前快照是否已有曲目身份。
+    pub fn has_track(&self) -> bool {
+        !self.track_id.is_empty()
+    }
+
     /// 播放进度比例（0.0~1.0），时长未知时返回 0。
     pub fn progress_fraction(&self) -> f32 {
         if self.duration_seconds <= 0.0 {
@@ -328,7 +333,7 @@ impl PlaybackEngine {
     pub fn has_track(&self) -> bool {
         self.snapshot
             .lock()
-            .map(|snap| !snap.track_id.is_empty())
+            .map(|snap| snap.has_track())
             .unwrap_or(false)
     }
 
