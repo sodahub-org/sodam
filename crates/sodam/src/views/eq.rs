@@ -193,18 +193,21 @@ pub(crate) fn section(root: &mut Root, cx: &mut Context<Root>) -> AnyElement {
         cx,
     );
 
-    let chips = BUILTIN_PRESETS.into_iter().map(|preset| {
-        let selected = eq.preset == preset.id;
-        let label = root.tr(preset.label_key);
-        chip_base(selected)
-            .id(format!("eq-preset-{}", preset.id))
-            .hover(|style| style.bg(theme::surface_hover()))
-            .cursor_pointer()
-            .child(label)
-            .on_click(cx.listener(move |root, _event: &ClickEvent, _window, cx| {
-                root.select_eq_builtin(preset.id, cx);
-            }))
-    });
+    let chips: Vec<_> = BUILTIN_PRESETS
+        .into_iter()
+        .map(|preset| {
+            let selected = eq.preset == preset.id;
+            let label = root.tr(preset.label_key);
+            chip_base(selected)
+                .id(format!("eq-preset-{}", preset.id))
+                .hover(|style| style.bg(theme::surface_hover()))
+                .cursor_pointer()
+                .child(label)
+                .on_click(cx.listener(move |root, _event: &ClickEvent, _window, cx| {
+                    root.select_eq_builtin(preset.id, cx);
+                }))
+        })
+        .collect();
 
     let labels = (0..BAND_COUNT).map(|index| {
         let dim = bypassed[index];
