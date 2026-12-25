@@ -8950,7 +8950,13 @@ mod queue_switch_callback_tests {
         write_sandbox_config();
         // 不接真实音频设备：Windows 上 cpal 的 COM 初始化/析构撞车会让整个测试
         // 进程崩掉（STATUS_ACCESS_VIOLATION）。生产构造走 `Root::new`。
-        let root = cx.new(Root::new_without_audio);
+        let root = cx.new(|cx| {
+            Root::build(
+                cx,
+                Settings::config_path(),
+                sodam_core::audio::PlaybackEngine::with_no_device,
+            )
+        });
         // 构造根视图会按窗口外观把全局主题写掉（生产行为），而 theme.rs 的测试
         // 读的就是这个全局——构造完立刻恢复进程默认值，别让并行的 theme 用例
         // 撞上被改掉的全局。
@@ -9391,6 +9397,9 @@ mod queue_switch_callback_tests {
             );
             assert_eq!(root.settings.eq.preset, "rock");
         });
+        let flush = cx.update_entity(&root, |root, _cx| root.settings_writer.flush());
+        flush.await;
+        drop(root);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

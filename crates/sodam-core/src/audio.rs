@@ -324,6 +324,14 @@ impl PlaybackEngine {
             .unwrap_or_default()
     }
 
+    /// 当前是否已有曲目身份；渲染路径判空用，不克隆 `track_id`。
+    pub fn has_track(&self) -> bool {
+        self.snapshot
+            .lock()
+            .map(|snap| !snap.track_id.is_empty())
+            .unwrap_or(false)
+    }
+
     /// 播放一个**已经下载并解密**到本地的文件。
     /// 装载并播放：`quality` 是这次实际拉到的流音质（显示用）。
     pub fn load(&self, track: TrackItem, cached: CachedTrack) -> u64 {

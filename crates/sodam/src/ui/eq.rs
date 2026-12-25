@@ -111,12 +111,12 @@ pub(crate) fn bypassed_bands(sample_rate: u32) -> [bool; BAND_COUNT] {
 /// 否则显示引擎回读的 `applied_preamp_db`（0.1 dB 取整、U+2212）。
 pub(crate) fn preamp_display(
     eq: &EqSettings,
-    track_id: &str,
+    has_track: bool,
     eq_snapshot: EqSnapshot,
     loading: bool,
 ) -> String {
     let rate = eq_snapshot.decoder_sample_rate;
-    if track_id.is_empty() || loading || rate == 0 {
+    if !has_track || loading || rate == 0 {
         return "—".to_string();
     }
     let active =
@@ -680,14 +680,14 @@ mod tests {
             applied_preamp_db: -3.9,
             decoder_sample_rate: 48_000,
         };
-        assert_eq!(preamp_display(&eq, "track", active, false), "−3.9 dB");
+        assert_eq!(preamp_display(&eq, true, active, false), "−3.9 dB");
 
-        assert_eq!(preamp_display(&eq, "", active, false), "—");
-        assert_eq!(preamp_display(&eq, "track", active, true), "—");
+        assert_eq!(preamp_display(&eq, false, active, false), "—");
+        assert_eq!(preamp_display(&eq, true, active, true), "—");
         assert_eq!(
             preamp_display(
                 &eq,
-                "track",
+                true,
                 EqSnapshot {
                     applied_preamp_db: -3.9,
                     decoder_sample_rate: 0,
@@ -698,30 +698,30 @@ mod tests {
         );
 
         eq.enabled = false;
-        assert_eq!(preamp_display(&eq, "track", active, false), "0.0 dB");
+        assert_eq!(preamp_display(&eq, true, active, false), "0.0 dB");
 
         eq.enabled = true;
         eq.bands = BandGains::default();
-        assert_eq!(preamp_display(&eq, "track", active, false), "0.0 dB");
+        assert_eq!(preamp_display(&eq, true, active, false), "0.0 dB");
 
         eq.bands = BandGains([0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 6.0]);
         let at_8k = EqSnapshot {
             applied_preamp_db: -3.1,
             decoder_sample_rate: 8_000,
         };
-        assert_eq!(preamp_display(&eq, "track", at_8k, false), "0.0 dB");
+        assert_eq!(preamp_display(&eq, true, at_8k, false), "0.0 dB");
 
         eq.bands = rock_bands;
         let rounded = EqSnapshot {
             applied_preamp_db: -3.25,
             decoder_sample_rate: 48_000,
         };
-        assert_eq!(preamp_display(&eq, "track", rounded, false), "−3.3 dB");
+        assert_eq!(preamp_display(&eq, true, rounded, false), "−3.3 dB");
         let tiny = EqSnapshot {
             applied_preamp_db: -0.04,
             decoder_sample_rate: 48_000,
         };
-        assert_eq!(preamp_display(&eq, "track", tiny, false), "0.0 dB");
+        assert_eq!(preamp_display(&eq, true, tiny, false), "0.0 dB");
     }
 
     #[test]

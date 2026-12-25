@@ -141,8 +141,8 @@ fn cache_blocked_hint(
     })
 }
 
-/// 设置页的浅色小字提示：解释数字、原因或删不动的那几句共用一层样式。
-pub(crate) fn cache_hint_line(text: impl IntoElement) -> impl IntoElement {
+/// 设置页的浅色小字提示。
+pub(crate) fn hint_line(text: impl IntoElement) -> impl IntoElement {
     div()
         .text_size(theme::Text::Tiny.size())
         .text_color(theme::text_faint())
@@ -1401,7 +1401,7 @@ pub(crate) fn settings_view(
                         .text_color(theme::text_muted())
                         .child(cache_usage_line(root.language, usage)),
                 )
-                .children(usage_hint.map(cache_hint_line))
+                .children(usage_hint.map(hint_line))
                 .child(
                     // 合计里含封面，上限却只管音频：写在同一行里说清楚，别让用户以为上限坏了。
                     div()
@@ -1459,7 +1459,7 @@ pub(crate) fn settings_view(
                         }),
                     ),
                 )
-                .children(blocked_hint.map(cache_hint_line))
+                .children(blocked_hint.map(hint_line))
                 .child(
                     div()
                         .text_size(theme::Text::Small.size())
@@ -1494,7 +1494,7 @@ pub(crate) fn settings_view(
                         root.tr("清空缓存")
                     })
                 })
-                .child(cache_hint_line(
+                .child(hint_line(
                     root.tr("正在播放或下载的文件会保留，等它们停用后再清一次"),
                 ))
                 .child(

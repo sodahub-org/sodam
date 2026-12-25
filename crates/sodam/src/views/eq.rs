@@ -2,7 +2,7 @@
 //!
 //! 当前只提供开关、内置预设与恢复平直；canvas 拖动与自定义预设尚未接入。
 
-use super::settings::{cache_hint_line, small_button};
+use super::settings::{hint_line, small_button};
 use super::*;
 use crate::ui::eq::{band_opacity, bypassed_bands, canvas_box, preamp_display};
 use sodam_core::eq::{BAND_COUNT, BAND_LABELS, BUILTIN_PRESETS};
@@ -30,7 +30,6 @@ fn chip_base(selected: bool) -> gpui::Div {
 
 pub(crate) fn section(root: &mut Root, cx: &mut Context<Root>) -> AnyElement {
     let bands = root.settings.eq.bands;
-    let (track_id, _) = root.engine.quality_state();
     let eq_snapshot = root.engine.eq_snapshot();
     let curve = root
         .eq_curve_cache
@@ -44,7 +43,12 @@ pub(crate) fn section(root: &mut Root, cx: &mut Context<Root>) -> AnyElement {
         .filter(|(_, dim)| **dim)
         .map(|(index, _)| BAND_LABELS[index])
         .collect();
-    let preamp = preamp_display(eq, &track_id, eq_snapshot, root.pending_track.is_some());
+    let preamp = preamp_display(
+        eq,
+        root.engine.has_track(),
+        eq_snapshot,
+        root.pending_track.is_some(),
+    );
     let disabled_hint = (!enabled).then(|| root.tr("均衡器已关闭"));
     let bypass_hint = (!bypass_labels.is_empty())
         .then(|| root.localized("当前采样率下 {} 段不生效", &[bypass_labels.join(" / ")]));
@@ -167,7 +171,7 @@ pub(crate) fn section(root: &mut Root, cx: &mut Context<Root>) -> AnyElement {
                                 .child(switch),
                         ),
                 )
-                .child(cache_hint_line(
+                .child(hint_line(
                     root.tr("只把当前 10 段归零，保留开关状态和自定义预设"),
                 )),
         )
@@ -195,7 +199,7 @@ pub(crate) fn section(root: &mut Root, cx: &mut Context<Root>) -> AnyElement {
                         .text_color(theme::text_muted())
                         .child(root.localized("当前曲目自动前级 {}", &[preamp])),
                 )
-                .child(cache_hint_line(
+                .child(hint_line(
                     root.tr("自动前级按当前曲线峰值预留 1 dB 余量，降低削波风险"),
                 )),
         )
@@ -206,11 +210,11 @@ pub(crate) fn section(root: &mut Root, cx: &mut Context<Root>) -> AnyElement {
                 .gap(px(theme::space::XS))
                 .child(canvas_box(bands, curve, enabled, bypassed))
                 .child(div().flex().flex_row().w_full().children(labels))
-                .children(disabled_hint.map(cache_hint_line))
-                .children(bypass_hint.map(cache_hint_line))
-                .children(reference_hint.map(cache_hint_line))
-                .children(clipped_hint.map(cache_hint_line))
-                .child(cache_hint_line(root.tr("竖条是各段增益，曲线是合成频响"))),
+                .children(disabled_hint.map(hint_line))
+                .children(bypass_hint.map(hint_line))
+                .children(reference_hint.map(hint_line))
+                .children(clipped_hint.map(hint_line))
+                .child(hint_line(root.tr("竖条是各段增益，曲线是合成频响"))),
         )
         .into_any_element()
 }

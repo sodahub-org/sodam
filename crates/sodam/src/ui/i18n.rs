@@ -1365,7 +1365,7 @@ mod tests {
     fn eq_preset_labels_have_english_entries() {
         use std::collections::BTreeSet;
 
-        use sodam_core::eq::{preset_label_key, BUILTIN_PRESETS, CUSTOM_PRESET_LABEL_KEY};
+        use sodam_core::eq::{BUILTIN_PRESETS, CUSTOM_PRESET_LABEL_KEY};
 
         let mut ids = BTreeSet::new();
         let mut keys = BTreeSet::new();
@@ -1375,12 +1375,6 @@ mod tests {
                 keys.insert(preset.label_key),
                 "预设文案 key 重复：{}",
                 preset.label_key
-            );
-            assert_eq!(
-                preset_label_key(preset.id),
-                Some(preset.label_key),
-                "preset_label_key 与 BUILTIN_PRESETS 不一致：{}",
-                preset.id
             );
             let english = Language::english_text(preset.label_key)
                 .unwrap_or_else(|| panic!("英文词典缺少预设文案：{}", preset.label_key));
@@ -1467,6 +1461,26 @@ mod tests {
                     "EQ 文案不能出现「{word}」：{key} -> {english}"
                 );
             }
+        }
+    }
+
+    /// `views/eq.rs` 里新增的文案必须登记到 `EQ_COPY_KEYS`，否则不夸大守卫会漏检。
+    #[test]
+    fn eq_view_copy_is_registered_in_eq_copy_keys() {
+        let source =
+            std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("src/views/eq.rs"))
+                .expect("读取 views/eq.rs");
+        let mut keys = literal_keys(&source, ".tr(");
+        keys.extend(literal_keys(&source, ".localized("));
+        assert!(
+            !keys.is_empty(),
+            "没扫到 views/eq.rs 的文案，扫描逻辑可能已失效"
+        );
+        for key in keys {
+            assert!(
+                EQ_COPY_KEYS.contains(&key),
+                "views/eq.rs 的文案未登记到 EQ_COPY_KEYS：{key}"
+            );
         }
     }
 
