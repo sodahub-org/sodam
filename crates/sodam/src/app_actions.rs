@@ -1584,7 +1584,7 @@ impl Root {
         self.progress_drag.finish();
     }
 
-    /// 一次左键拖动收尾：音量补落盘、进度提交 seek。松手 / 拖出共用（失焦 / 关窗走 abort）。
+    /// 一次左键拖动收尾：音量 / EQ 补落盘、进度提交 seek。松手 / 拖出共用（失焦 / 关窗走 abort）。
     ///
     /// 返回这次是否真的收尾了一个会话，调用方据此决定要不要重绘。
     pub(crate) fn finish_slider_drags(&mut self) -> bool {
@@ -1594,7 +1594,7 @@ impl Root {
         volume || progress || eq
     }
 
-    /// 打断式收尾（失焦 / 关窗 / 隐藏）：音量补落盘，进度只丢预览、**不 seek**。
+    /// 打断式收尾（失焦 / 关窗 / 隐藏）：音量 / EQ 补落盘，进度只丢预览、**不 seek**。
     ///
     /// 和「松手」的 [`Self::finish_slider_drags`] 分开：被中途打断不该把播放位置跳到
     /// 预览处；只有真正松开鼠标才提交 seek。
@@ -1677,8 +1677,8 @@ impl Root {
         }
     }
 
-    /// 根元素上的左键按下：落点在哪条滑条上就保留那条的会话，另一条若还挂着
-    /// （上一次丢了松手的残留）就收掉——音量补落盘、进度只清预览不 seek。
+    /// 根元素上的左键按下：落点在哪条滑条 / EQ 画布上就保留那条的会话，其余若还挂着
+    /// （上一次丢了松手的残留）就收掉——音量 / EQ 补落盘、进度只清预览不 seek。
     pub(crate) fn on_root_left_press(
         &mut self,
         pos: gpui::Point<gpui::Pixels>,
@@ -1717,14 +1717,14 @@ impl Root {
         }
     }
 
-    /// 根元素上的左键松开：收尾两个滑条会话（音量落盘、进度提交 seek）。
+    /// 根元素上的左键松开：收尾三个拖动会话（音量 / EQ 落盘、进度提交 seek）。
     pub(crate) fn on_root_left_release(&mut self, cx: &mut Context<Self>) {
         if self.finish_slider_drags() {
             cx.notify();
         }
     }
 
-    /// 挂上窗口激活观察：窗口一失焦就把当时拖着的滑条会话收掉。
+    /// 挂上窗口激活观察：窗口一失焦就把当时拖着的滑条 / EQ 会话收掉。
     ///
     /// 用平台事件而不是 render 判断：窗口最小化 / 藏进托盘后可能不再刷帧，靠 render 判
     /// 「激活→失焦」会漏掉；这里由平台直接回调。每个新窗口打开时重挂，旧句柄随之丢弃。
@@ -1740,7 +1740,7 @@ impl Root {
         }));
     }
 
-    /// 失焦那一刻才收尾滑条拖动；窗口仍激活就什么都不做。抽出来便于单测。
+    /// 失焦那一刻才收尾滑条 / EQ 拖动；窗口仍激活就什么都不做。抽出来便于单测。
     pub(crate) fn finish_drags_on_deactivate(&mut self, window_active: bool) -> bool {
         if window_active {
             false
@@ -7529,22 +7529,8 @@ mod prefetch_policy_tests {
 
 #[cfg(test)]
 mod recommendation_gate_tests {
+    use super::source_guard::block_on;
     use super::*;
-
-    /// 一个极简的单线程阻塞执行器：只要能把 future 轮流 poll 到完成即可。
-    fn block_on<F: std::future::Future>(future: F) -> F::Output {
-        use std::task::{Context, Poll};
-
-        let waker = std::task::Waker::noop();
-        let mut cx = Context::from_waker(waker);
-        let mut future = std::pin::pin!(future);
-        loop {
-            if let Poll::Ready(value) = future.as_mut().poll(&mut cx) {
-                return value;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(1));
-        }
-    }
 
     /// 截止时间必须真的能打断「一直在等」的请求，而不是只写一个常量。（#55）
     #[test]
@@ -7626,9 +7612,24 @@ mod recommendation_gate_tests {
     }
 }
 
-/// 源码字符串守卫共用的工具：按函数切出函数体。
+/// 测试共用的小工具：源码守卫按函数切出函数体，阻塞等一次性回执。
 #[cfg(test)]
 mod source_guard {
+    /// 一个极简的单线程阻塞执行器：只要能把 future 轮流 poll 到完成即可。
+    pub(super) fn block_on<F: std::future::Future>(future: F) -> F::Output {
+        use std::task::{Context, Poll};
+
+        let waker = std::task::Waker::noop();
+        let mut cx = Context::from_waker(waker);
+        let mut future = std::pin::pin!(future);
+        loop {
+            if let Poll::Ready(value) = future.as_mut().poll(&mut cx) {
+                return value;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+    }
+
     /// 切出某个函数的函数体：源码字符串守卫都要按函数看，不然会扫到隔壁。
     pub(super) fn body_of<'a>(source: &'a str, owner: &str) -> &'a str {
         let body = source
@@ -9052,6 +9053,7 @@ mod scene_modes_gate_tests {
 /// 底下的滑条拖动几条用例也借这里的 `open_root` 造沙箱 Root（每条用例各造一个，不共享状态）。
 #[cfg(test)]
 mod queue_switch_callback_tests {
+    use super::source_guard::block_on;
     use super::*;
     use ctor::ctor;
     use gpui::{AppContext, TestAppContext};
@@ -9060,21 +9062,6 @@ mod queue_switch_callback_tests {
     /// 都从这里取，防止改一处漏一处。
     fn sandbox_dir() -> std::path::PathBuf {
         std::env::temp_dir().join(format!("sodam-test-config-{}", std::process::id()))
-    }
-
-    /// 把一次性回执 future 轮询到完成（只用来等设置写队列刷尾）。
-    fn block_on<F: std::future::Future>(future: F) -> F::Output {
-        use std::task::{Context, Poll};
-
-        let waker = std::task::Waker::noop();
-        let mut cx = Context::from_waker(waker);
-        let mut future = std::pin::pin!(future);
-        loop {
-            if let Poll::Ready(value) = future.as_mut().poll(&mut cx) {
-                return value;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(2));
-        }
     }
 
     /// 环境操作全部集中在 ctor：测试线程起来之前，全进程没有并发读者，
@@ -9861,7 +9848,7 @@ mod queue_switch_callback_tests {
     }
 
     #[gpui::test]
-    async fn eq_bounds_are_ignored_outside_settings(cx: &mut TestAppContext) {
+    async fn pressing_eq_bounds_outside_settings_clears_stale_drag(cx: &mut TestAppContext) {
         let root = open_root(cx);
         cx.update_entity(&root, |root, cx| {
             slider_test_bounds(&root.eq_bounds, 0.0, 100.0, 300.0, 180.0);

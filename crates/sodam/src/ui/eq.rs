@@ -101,9 +101,6 @@ pub(crate) fn draggable_band_at(
     bounds: Bounds<Pixels>,
     x: f32,
 ) -> Option<usize> {
-    if !enabled {
-        return None;
-    }
     let band = band_at_x(x, f32::from(bounds.left()), f32::from(bounds.size.width))?;
     band_draggable(enabled, sample_rate, band).then_some(band)
 }
