@@ -9887,6 +9887,7 @@ mod queue_switch_callback_tests {
                 status_text(root).as_deref(),
                 Some("已删除自定义预设：未清洗；已恢复平直")
             );
+            root.settings.eq.bands = zero;
 
             root.delete_eq_custom(3, cx);
             assert_eq!(root.settings.eq.preset, "flat", "删非当前不改 preset");
