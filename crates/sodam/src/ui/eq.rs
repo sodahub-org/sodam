@@ -12,14 +12,16 @@ use gpui::{
     PathBuilder, Pixels, Rgba, Window,
 };
 use sodam_core::audio_config::DEFAULT_SAMPLE_RATE;
+#[cfg(test)]
+use sodam_core::eq::sanitize_gain;
 use sodam_core::eq::{
-    is_band_active, peaking_magnitude_db, sanitize_gain, BandGains, EqSettings, EqSnapshot,
-    BAND_COUNT, BAND_FREQUENCIES_HZ, MAX_GAIN_DB, PREAMP_GRID_MAX_HZ, PREAMP_GRID_MIN_HZ,
+    is_band_active, peaking_magnitude_db, BandGains, EqSettings, EqSnapshot, BAND_COUNT,
+    BAND_FREQUENCIES_HZ, MAX_GAIN_DB, PREAMP_GRID_MAX_HZ, PREAMP_GRID_MIN_HZ,
 };
 
 use crate::ui::theme;
 
-/// canvas 高度 180px，0 dB 贴中线。
+/// canvas 高度 180px。
 pub(crate) const CANVAS_HEIGHT: f32 = 180.0;
 /// canvas 上下各留 10px，0 dB 在中线。
 pub(crate) const CANVAS_PAD_Y: f32 = 10.0;
