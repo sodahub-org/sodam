@@ -1450,6 +1450,7 @@ mod tests {
 
         let mut keys: Vec<&str> = EQ_COPY_KEYS.to_vec();
         keys.extend(BUILTIN_PRESETS.iter().map(|preset| preset.label_key));
+        keys.push(sodam_core::eq::CUSTOM_PRESET_LABEL_KEY);
         for key in keys {
             let english = Language::english_text(key)
                 .unwrap_or_else(|| panic!("英文词典缺少 EQ 文案：{key}"));
