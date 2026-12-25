@@ -1256,8 +1256,7 @@ impl Root {
         cx.on_app_quit(|root, _cx| {
             sodam_core::flush_global();
             // 正在拖音量 / EQ 就别让这次改动停在内存里：先收尾再刷尾（#259）。
-            root.finish_volume_drag();
-            root.finish_eq_drag();
+            root.finish_pending_drag_writes();
             // 退出只等这一条队列：启动回存、界面上排队的改动、登出摘 Cookie 都排在里头
             // （#259）。等它在后台线程里刷完，别在 UI 线程等磁盘。
             let flush = root.settings_writer.flush();
@@ -2224,8 +2223,7 @@ impl Root {
         cx.notify();
 
         // 正在拖音量 / EQ 就先收尾，否则这次改动还没排进队列，刷尾也刷不到它（#259）。
-        self.finish_volume_drag();
-        self.finish_eq_drag();
+        self.finish_pending_drag_writes();
         // 只等这一条队列刷完：排队中的改动、启动回存、登出摘 Cookie 都在里头（#259）。
         let flush = self.settings_writer.flush();
         let (done_tx, done_rx) = std::sync::mpsc::channel();

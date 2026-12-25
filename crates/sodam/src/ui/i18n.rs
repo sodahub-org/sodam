@@ -1483,7 +1483,7 @@ mod tests {
             !view_keys.is_empty(),
             "没扫到 views/eq.rs 的文案，扫描逻辑可能已失效"
         );
-        for key in view_keys {
+        for key in view_keys.iter().copied() {
             assert!(
                 EQ_COPY_KEYS.contains(&key),
                 "views/eq.rs 的文案未登记到 EQ_COPY_KEYS：{key}"
@@ -1491,7 +1491,7 @@ mod tests {
         }
         let mut action_keys = literal_keys(&actions, ".tr(");
         action_keys.extend(literal_keys(&actions, ".localized("));
-        for key in action_keys {
+        for key in action_keys.iter().copied() {
             if ["均衡器", "预设", "平直", "音效"]
                 .iter()
                 .any(|word| key.contains(word))
@@ -1503,9 +1503,8 @@ mod tests {
             }
         }
         for key in EQ_COPY_KEYS {
-            let needle = format!("\"{key}\"");
             assert!(
-                eq_view.contains(&needle) || actions.contains(&needle),
+                view_keys.contains(key) || action_keys.contains(key),
                 "EQ_COPY_KEYS 里的 key 在源码里没有调用点：{key}"
             );
         }

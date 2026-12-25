@@ -569,12 +569,16 @@ mod tests {
 
     #[test]
     fn eq_drag_changes_merge_into_one_write() {
-        let (writer, log) = writer_with(recording(false));
+        let (writer, log) = writer_with_window(recording(false), Duration::from_secs(5));
         let mut settings = Settings::default();
         for gain in [1.0, 2.0, 3.5, -1.5] {
             settings.eq.set_band(0, gain);
             writer.schedule(&settings);
         }
+        assert!(
+            log.lock().unwrap().writes.is_empty(),
+            "拖动中还没到静默窗口，不落盘"
+        );
         block_on(writer.flush());
         let log = log.lock().unwrap();
         assert_eq!(log.writes.len(), 1, "拖动中的多次 EQ 改动只写一次盘");

@@ -62,12 +62,15 @@ pub(crate) fn section(root: &mut Root, cx: &mut Context<Root>) -> AnyElement {
         .eq_drag_band
         .filter(|_| root.eq_drag.scrubbing())
         .map(|band| {
-            let label = BAND_LABELS.get(band).copied().unwrap_or("").to_string();
-            let gain = root.settings.eq.bands.0.get(band).copied().unwrap_or(0.0);
+            let label = BAND_LABELS[band].to_string();
+            let gain = root.settings.eq.bands.0[band];
             root.localized("{} 段增益 {}", &[label, format_gain_readout(gain)])
         });
+    let dragging_eq = drag_readout.is_some();
     let preamp_line =
         drag_readout.unwrap_or_else(|| root.localized("当前曲目自动前级 {}", &[preamp]));
+    let preamp_hint = (!dragging_eq)
+        .then(|| hint_line(root.tr("自动前级按当前曲线峰值预留 1 dB 余量，降低削波风险")));
 
     let reset_button = small_button("eq-reset-flat", root.tr("恢复平直").to_string()).on_click(
         cx.listener(|root, _event: &ClickEvent, _window, cx| {
@@ -211,9 +214,7 @@ pub(crate) fn section(root: &mut Root, cx: &mut Context<Root>) -> AnyElement {
                         .text_color(theme::text_muted())
                         .child(preamp_line),
                 )
-                .child(hint_line(
-                    root.tr("自动前级按当前曲线峰值预留 1 dB 余量，降低削波风险"),
-                )),
+                .children(preamp_hint),
         )
         .child(
             div()

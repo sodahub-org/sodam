@@ -1594,6 +1594,12 @@ impl Root {
         volume || progress || eq
     }
 
+    /// 退出 / 关窗前把音量与 EQ 的未落盘拖动补排进写队列（进度不落盘）。
+    pub(crate) fn finish_pending_drag_writes(&mut self) {
+        self.finish_volume_drag();
+        self.finish_eq_drag();
+    }
+
     /// 打断式收尾（失焦 / 关窗 / 隐藏）：音量 / EQ 补落盘，进度只丢预览、**不 seek**。
     ///
     /// 和「松手」的 [`Self::finish_slider_drags`] 分开：被中途打断不该把播放位置跳到
@@ -1650,7 +1656,8 @@ impl Root {
     ) -> (bool, bool, bool) {
         let on_volume = volume.is_some_and(|bounds| bounds.contains(&pos));
         let on_progress = progress.is_some_and(|bounds| bounds.contains(&pos));
-        let on_eq = eq.is_some_and(|bounds| bounds.contains(&pos));
+        // 画布 bounds 可能因滚动压在播放条下面；按下播放条时先收掉残留 EQ 会话。
+        let on_eq = !on_volume && !on_progress && eq.is_some_and(|bounds| bounds.contains(&pos));
         (!on_volume, !on_progress, !on_eq)
     }
 
@@ -6441,12 +6448,29 @@ impl Root {
             incoming.volume = old.volume;
             incoming.volume_before_mute = old.volume_before_mute;
         }
-        // 防回跳：用户正拖着 EQ 竖条时，外部重载不动 EQ。
+        // 防回跳：用户正拖着 EQ 竖条时，外部重载不动当前曲线，但保留外部新增的
+        // 自定义预设与 id 分配器；否则收尾落盘会把外部预设写没。
         if self.eq_drag.scrubbing() {
             if incoming.eq != old.eq {
                 self.eq_drag.mark_unsaved();
             }
-            incoming.eq = old.eq.clone();
+            let mut merged = old.eq.clone();
+            merged.custom_presets = incoming.eq.custom_presets.clone();
+            merged.next_custom_id = incoming.eq.next_custom_id;
+            let custom_id = merged
+                .preset
+                .strip_prefix("custom:")
+                .and_then(|value| value.parse::<u32>().ok());
+            if let Some(id) = custom_id {
+                let still_matches = merged
+                    .custom_presets
+                    .iter()
+                    .any(|preset| preset.id == id && preset.bands == merged.bands);
+                if !still_matches {
+                    merged.preset = "custom".to_string();
+                }
+            }
+            incoming.eq = merged;
         }
         // 设备身份不轮换：外部文件没带（或带坏了）身份时，沿用当前已生成的这份。
         if !incoming.login_device().is_valid() && old.login_device().is_valid() {
@@ -8466,6 +8490,11 @@ mod tests {
             x: px(150.0),
             y: px(200.0),
         };
+        let overlapping_eq = Some(bounds(200.0, 0.0, 300.0, 180.0));
+        let on_overlap = Point {
+            x: px(250.0),
+            y: px(5.0),
+        };
 
         assert_eq!(
             super::Root::slider_press_keep(volume, progress, eq, on_volume),
@@ -8476,6 +8505,11 @@ mod tests {
             super::Root::slider_press_keep(volume, progress, eq, on_progress),
             (true, false, true),
             "按进度条：保留进度，收掉残留音量与 EQ"
+        );
+        assert_eq!(
+            super::Root::slider_press_keep(volume, progress, overlapping_eq, on_overlap),
+            (true, false, true),
+            "进度条压在画布上：保留进度，收掉残留 EQ"
         );
         assert_eq!(
             super::Root::slider_press_keep(volume, progress, eq, on_eq),
@@ -9598,9 +9632,7 @@ mod queue_switch_callback_tests {
             let top = 100.0;
             let height = 180.0;
             slider_test_bounds(&root.eq_bounds, 0.0, top, 300.0, height);
-            assert!(root.settings.eq.select_builtin("rock").is_some());
-            root.settings.eq.enabled = true;
-            root.engine.set_eq(&root.settings.eq);
+            enable_rock_eq(root);
 
             let y_plus_3_5 = crate::ui::eq::y_for_gain(3.5, top, height);
             root.begin_eq_drag(150.0, y_plus_3_5);
@@ -9647,9 +9679,7 @@ mod queue_switch_callback_tests {
             let top = 100.0;
             let height = 180.0;
             slider_test_bounds(&root.eq_bounds, 0.0, top, 300.0, height);
-            assert!(root.settings.eq.select_builtin("rock").is_some());
-            root.settings.eq.enabled = true;
-            root.engine.set_eq(&root.settings.eq);
+            enable_rock_eq(root);
             let current = root.settings.eq.bands[0];
             let y = crate::ui::eq::y_for_gain(current, top, height);
             root.begin_eq_drag(15.0, y);
@@ -9676,9 +9706,7 @@ mod queue_switch_callback_tests {
             let top = 100.0;
             let height = 180.0;
             slider_test_bounds(&root.eq_bounds, 0.0, top, 300.0, height);
-            assert!(root.settings.eq.select_builtin("rock").is_some());
-            root.settings.eq.enabled = true;
-            root.engine.set_eq(&root.settings.eq);
+            enable_rock_eq(root);
             let y = crate::ui::eq::y_for_gain(4.0, top, height);
             root.begin_eq_drag(150.0, y);
             assert_eq!(root.settings.eq.bands[5], 4.0);
@@ -9707,9 +9735,7 @@ mod queue_switch_callback_tests {
         let root = open_root(cx);
         cx.update_entity(&root, |root, _cx| {
             slider_test_bounds(&root.eq_bounds, 0.0, 100.0, 300.0, 180.0);
-            assert!(root.settings.eq.select_builtin("rock").is_some());
-            root.settings.eq.enabled = true;
-            root.engine.set_eq(&root.settings.eq);
+            enable_rock_eq(root);
 
             root.begin_eq_drag(150.0, 190.0);
             assert!(root.eq_drag.scrubbing());
@@ -9747,9 +9773,7 @@ mod queue_switch_callback_tests {
         theme::set_theme(ThemeKind::Dark);
         cx.update_entity(&root, |root, _cx| {
             slider_test_bounds(&root.eq_bounds, 0.0, 100.0, 300.0, 180.0);
-            assert!(root.settings.eq.select_builtin("rock").is_some());
-            root.settings.eq.enabled = true;
-            root.engine.set_eq(&root.settings.eq);
+            enable_rock_eq(root);
 
             root.begin_eq_drag(150.0, 190.0);
             assert!(root.eq_drag.unsaved());
@@ -9776,9 +9800,7 @@ mod queue_switch_callback_tests {
         let root = open_root(cx);
         cx.update_entity(&root, |root, _cx| {
             slider_test_bounds(&root.eq_bounds, 0.0, 100.0, 300.0, 180.0);
-            assert!(root.settings.eq.select_builtin("rock").is_some());
-            root.settings.eq.enabled = true;
-            root.engine.set_eq(&root.settings.eq);
+            enable_rock_eq(root);
             root.begin_eq_drag(150.0, 190.0);
             assert!(root.eq_drag.unsaved());
             let now = std::time::Instant::now();
@@ -9829,9 +9851,7 @@ mod queue_switch_callback_tests {
             default_slider_tracks(root);
             slider_test_bounds(&root.eq_bounds, 0.0, 100.0, 300.0, 180.0);
             root.nav = Nav::Settings;
-            assert!(root.settings.eq.select_builtin("rock").is_some());
-            root.settings.eq.enabled = true;
-            root.engine.set_eq(&root.settings.eq);
+            enable_rock_eq(root);
             root.volume_drag.begin(std::time::Instant::now());
             root.volume_drag.touch(std::time::Instant::now());
             root.begin_progress_drag(300.0);
@@ -9853,9 +9873,7 @@ mod queue_switch_callback_tests {
         cx.update_entity(&root, |root, cx| {
             slider_test_bounds(&root.eq_bounds, 0.0, 100.0, 300.0, 180.0);
             root.nav = Nav::Home;
-            assert!(root.settings.eq.select_builtin("rock").is_some());
-            root.settings.eq.enabled = true;
-            root.engine.set_eq(&root.settings.eq);
+            enable_rock_eq(root);
             root.begin_eq_drag(150.0, 190.0);
             assert!(root.eq_drag.scrubbing());
 
@@ -9874,9 +9892,7 @@ mod queue_switch_callback_tests {
         cx.update_entity(&root, |root, cx| {
             slider_test_bounds(&root.eq_bounds, 0.0, 100.0, 300.0, 180.0);
             root.nav = Nav::Settings;
-            assert!(root.settings.eq.select_builtin("rock").is_some());
-            root.settings.eq.enabled = true;
-            root.engine.set_eq(&root.settings.eq);
+            enable_rock_eq(root);
             root.begin_eq_drag(150.0, 190.0);
             assert!(root.eq_drag.scrubbing());
             assert!(root.eq_drag.unsaved());
@@ -9902,9 +9918,7 @@ mod queue_switch_callback_tests {
             let top = 100.0;
             let height = 180.0;
             slider_test_bounds(&root.eq_bounds, 0.0, top, 300.0, height);
-            assert!(root.settings.eq.select_builtin("rock").is_some());
-            root.settings.eq.enabled = true;
-            root.engine.set_eq(&root.settings.eq);
+            enable_rock_eq(root);
             let current = root.settings.eq.bands[5];
             let y = crate::ui::eq::y_for_gain(current, top, height);
             root.begin_eq_drag(150.0, y);
@@ -9929,15 +9943,55 @@ mod queue_switch_callback_tests {
     }
 
     #[gpui::test]
+    async fn external_settings_keep_incoming_custom_presets_during_eq_drag(
+        cx: &mut TestAppContext,
+    ) {
+        let root = open_root(cx);
+        cx.update_entity(&root, |root, cx| {
+            let top = 100.0;
+            let height = 180.0;
+            slider_test_bounds(&root.eq_bounds, 0.0, top, 300.0, height);
+            enable_rock_eq(root);
+            let current = root.settings.eq.bands[5];
+            let y = crate::ui::eq::y_for_gain(current, top, height);
+            root.begin_eq_drag(150.0, y);
+            let dragged = root.settings.eq.clone();
+
+            let mut incoming = root.settings.clone();
+            incoming
+                .eq
+                .custom_presets
+                .push(sodam_core::eq::CustomPreset {
+                    id: 7,
+                    name: Some("外部预设".to_string()),
+                    bands: sodam_core::eq::BandGains([
+                        1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+                    ]),
+                });
+            incoming.eq.next_custom_id = 8;
+            root.apply_external_settings(incoming, cx);
+
+            assert_eq!(root.settings.eq.bands, dragged.bands, "拖动中的曲线不变");
+            assert_eq!(
+                root.settings.eq.custom_presets.len(),
+                1,
+                "外部新增的自定义预设要保留"
+            );
+            assert_eq!(root.settings.eq.custom_presets[0].id, 7);
+            assert_eq!(root.settings.eq.next_custom_id, 8);
+            assert!(root.eq_drag.unsaved(), "外部 eq 不同要标记待落盘");
+            root.finish_eq_drag();
+        });
+    }
+
+    #[gpui::test]
     async fn config_poll_defers_external_apply_while_eq_drag_changes_values(
         cx: &mut TestAppContext,
     ) {
         let root = open_root(cx);
         cx.update_entity(&root, |root, cx| {
             slider_test_bounds(&root.eq_bounds, 0.0, 100.0, 300.0, 180.0);
-            assert!(root.settings.eq.select_builtin("rock").is_some());
-            root.settings.eq.enabled = true;
-            root.engine.set_eq(&root.settings.eq);
+            enable_rock_eq(root);
             let snapshot = root.settings.clone();
             root.begin_eq_drag(150.0, 190.0);
             assert_ne!(root.settings, snapshot, "拖动改值后本地设置已变");
@@ -9988,9 +10042,7 @@ mod queue_switch_callback_tests {
             let top = 100.0;
             let height = 180.0;
             slider_test_bounds(&root.eq_bounds, 0.0, top, 300.0, height);
-            assert!(root.settings.eq.select_builtin("rock").is_some());
-            root.settings.eq.enabled = true;
-            root.engine.set_eq(&root.settings.eq);
+            enable_rock_eq(root);
             let current = root.settings.eq.bands[5];
             let y = crate::ui::eq::y_for_gain(current, top, height);
             root.begin_eq_drag(150.0, y);
@@ -10096,6 +10148,12 @@ mod queue_switch_callback_tests {
     fn slider_test_point(x: f32, y: f32) -> gpui::Point<gpui::Pixels> {
         use gpui::px;
         gpui::Point { x: px(x), y: px(y) }
+    }
+
+    fn enable_rock_eq(root: &mut Root) {
+        assert!(root.settings.eq.select_builtin("rock").is_some());
+        root.settings.eq.enabled = true;
+        root.engine.set_eq(&root.settings.eq);
     }
 
     /// 两条滑条都按默认尺寸量好（音量宽度/命中带取 widget 常量、进度 300×14），省得每条用例各抄两行。

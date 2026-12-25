@@ -164,24 +164,25 @@ fn round_tenth(value: f32) -> f32 {
     }
 }
 
-/// 自动前级 / 读数格式：0.1 dB 取整，负数用 U+2212，`-0.0 → 0.0`。
-pub(crate) fn format_db(value: f32) -> String {
+fn format_db_with_sign(value: f32, plus_sign: bool) -> String {
     let rounded = round_tenth(value);
     if rounded < 0.0 {
         format!("−{:.1} dB", -rounded)
+    } else if plus_sign && rounded > 0.0 {
+        format!("+{:.1} dB", rounded)
     } else {
         format!("{:.1} dB", rounded)
     }
 }
 
+/// 自动前级 / 读数格式：0.1 dB 取整，负数用 U+2212，`-0.0 → 0.0`。
+pub(crate) fn format_db(value: f32) -> String {
+    format_db_with_sign(value, false)
+}
+
 /// 拖动读数里的增益：正数带 `+`、负数用 U+2212、零写 `0.0 dB`（1 位小数）。
 pub(crate) fn format_gain_readout(value: f32) -> String {
-    let rounded = round_tenth(value);
-    if rounded > 0.0 {
-        format!("+{}", format_db(rounded))
-    } else {
-        format_db(rounded)
-    }
+    format_db_with_sign(value, true)
 }
 
 /// 曲线 knots：`(0, 20 Hz)`、`((i+0.5)/10, f_i)`、`(1, 20 kHz)`。
