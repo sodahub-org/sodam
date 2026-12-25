@@ -2,23 +2,23 @@
 //!
 //! 纯函数（`band_at_x` / `gain_at_y` / 量化 / 曲线点 / 自动前级文案）可直接单测；
 //! 曲线点按 `(bands, sample_rate)` 缓存在 `Root::eq_curve_cache`，避免每帧重算
-//! `tan` / `pow`。canvas 目前只负责绘制，拖动交互尚未接入。
+//! `tan` / `pow`。canvas 负责绘制并记录位置，透明 overlay 负责按下开始拖动。
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use gpui::prelude::*;
 use gpui::{
-    canvas, div, fill, point, px, size, AnyElement, Bounds, Corners, Edges, IntoElement, Path,
-    PathBuilder, Pixels, Rgba, Window,
+    canvas, div, fill, point, px, size, AnyElement, Bounds, Context, Corners, Edges, IntoElement,
+    MouseButton, MouseDownEvent, Path, PathBuilder, Pixels, Rgba, Window,
 };
 use sodam_core::audio_config::DEFAULT_SAMPLE_RATE;
-#[cfg(test)]
 use sodam_core::eq::sanitize_gain;
 use sodam_core::eq::{
     is_band_active, peaking_magnitude_db, BandGains, EqSettings, EqSnapshot, BAND_COUNT,
     BAND_FREQUENCIES_HZ, MAX_GAIN_DB, PREAMP_GRID_MAX_HZ, PREAMP_GRID_MIN_HZ,
 };
 
+use crate::app::Root;
 use crate::ui::theme;
 
 /// canvas 高度 180px。
@@ -35,7 +35,6 @@ const THUMB_SIZE: f32 = 10.0;
 const CURVE_STROKE: f32 = 1.5;
 
 /// 指针 x 落在哪一段：10 等宽列，x 出画布返回 `None`。
-#[cfg(test)]
 pub(crate) fn band_at_x(x: f32, left: f32, width: f32) -> Option<usize> {
     if width <= 0.0 || x < left || x > left + width {
         return None;
@@ -47,7 +46,6 @@ pub(crate) fn band_at_x(x: f32, left: f32, width: f32) -> Option<usize> {
 
 /// 指针 y 换算成增益（dB）：±12 dB、上下各 10px padding、0 dB 在中线，
 /// 钳位后按 0.5 dB 量化（half away from zero，`-0.0 → 0.0`）。
-#[cfg(test)]
 pub(crate) fn gain_at_y(y: f32, top: f32, height: f32) -> f32 {
     let usable = (height - CANVAS_PAD_Y * 2.0).max(1.0);
     let center = top + height / 2.0;
@@ -64,14 +62,12 @@ pub(crate) fn y_for_gain(db: f32, top: f32, height: f32) -> f32 {
 }
 
 /// 量化到 0.5 dB（half away from zero），钳位 ±12 dB，`-0.0 → 0.0`。
-#[cfg(test)]
 pub(crate) fn quantize_gain(db: f32) -> f32 {
     sanitize_gain(f64::from(db))
 }
 
 /// 量化后的新增益与当前值不同才调用 `set_band`；同值返回 `false`，
 /// 避免点一下没动就把内置预设切成 `custom`。
-#[cfg(test)]
 pub(crate) fn apply_band_gain(eq: &mut EqSettings, band: usize, db: f32) -> bool {
     let Some(current) = eq.bands.0.get(band).copied() else {
         return false;
@@ -91,6 +87,11 @@ pub(crate) fn band_opacity(enabled: bool, bypassed: bool) -> f32 {
     } else {
         DIMMED_OPACITY
     }
+}
+
+/// 该段此刻能不能拖：关闭态、越界下标、当前采样率下旁路的段都不能拖。
+pub(crate) fn band_draggable(enabled: bool, sample_rate: u32, band: usize) -> bool {
+    enabled && band < BAND_COUNT && !bypassed_bands(sample_rate)[band]
 }
 
 fn effective_sample_rate(sample_rate: u32) -> u32 {
@@ -149,6 +150,18 @@ pub(crate) fn format_db(value: f32) -> String {
         format!("−{:.1} dB", -rounded)
     } else {
         format!("{:.1} dB", rounded)
+    }
+}
+
+/// 拖动读数里的增益：正数带 `+`、负数用 U+2212、零写 `0.0 dB`（1 位小数）。
+pub(crate) fn format_gain_readout(value: f32) -> String {
+    let rounded = round_tenth(value);
+    if rounded > 0.0 {
+        format!("+{:.1} dB", rounded)
+    } else if rounded < 0.0 {
+        format!("−{:.1} dB", -rounded)
+    } else {
+        "0.0 dB".to_string()
     }
 }
 
@@ -433,15 +446,20 @@ fn paint_canvas(
     }
 }
 
-/// 180px 高的 canvas：网格 + 10 根竖条 + 真实合成响应曲线；目前只负责绘制。
+/// 180px 高的 canvas：网格 + 10 根竖条 + 真实合成响应曲线；绘制时把位置写进 `bounds_slot`。
 pub(crate) fn eq_canvas(
     bands: BandGains,
     curve: EqCurve,
     enabled: bool,
     bypassed: [bool; BAND_COUNT],
+    bounds_slot: Arc<Mutex<Option<Bounds<Pixels>>>>,
 ) -> impl IntoElement {
     canvas(
-        move |_bounds, _window, _cx| {},
+        move |bounds, _window, _cx| {
+            if let Ok(mut guard) = bounds_slot.lock() {
+                *guard = Some(bounds);
+            }
+        },
         move |bounds, _state, window, _cx| {
             paint_canvas(bounds, bands, &curve, enabled, &bypassed, window);
         },
@@ -450,18 +468,35 @@ pub(crate) fn eq_canvas(
     .size_full()
 }
 
-/// 设置页「音效」分区里 canvas 外层的容器（显式 180px 高）。
+/// 设置页「音效」分区里 canvas 外层的容器（显式 180px 高）：
+/// 画布记录位置，透明 overlay 负责按下开始拖动；关闭态不绑拖动、不显示手型。
 pub(crate) fn canvas_box(
     bands: BandGains,
     curve: EqCurve,
     enabled: bool,
     bypassed: [bool; BAND_COUNT],
+    bounds_slot: Arc<Mutex<Option<Bounds<Pixels>>>>,
+    cx: &mut Context<Root>,
 ) -> AnyElement {
+    let on_down = cx.listener(|root, event: &MouseDownEvent, _window, cx| {
+        root.begin_eq_drag(f32::from(event.position.x), f32::from(event.position.y));
+        cx.notify();
+    });
     div()
         .relative()
         .w_full()
         .h(px(CANVAS_HEIGHT))
-        .child(eq_canvas(bands, curve, enabled, bypassed))
+        .child(eq_canvas(bands, curve, enabled, bypassed, bounds_slot))
+        .child(
+            div()
+                .id("eq-canvas-overlay")
+                .absolute()
+                .size_full()
+                .when(enabled, |this| {
+                    this.cursor_pointer()
+                        .on_mouse_down(MouseButton::Left, on_down)
+                }),
+        )
         .into_any_element()
 }
 
@@ -551,6 +586,19 @@ mod tests {
         assert_eq!(band_opacity(false, false), DIMMED_OPACITY);
         assert_eq!(band_opacity(true, true), DIMMED_OPACITY);
         assert_eq!(band_opacity(false, true), DIMMED_OPACITY);
+    }
+
+    #[test]
+    fn band_draggable_requires_enabled_and_active_band() {
+        assert!(band_draggable(true, 48_000, 0));
+        assert!(band_draggable(true, 48_000, 9));
+        assert!(!band_draggable(false, 48_000, 0), "关闭态不可拖");
+        assert!(!band_draggable(true, 8_000, 7), "8k 下 8k 段旁路不可拖");
+        assert!(!band_draggable(true, 8_000, 8));
+        assert!(!band_draggable(true, 8_000, 9));
+        assert!(band_draggable(true, 8_000, 6), "8k 下 4k 段仍可拖");
+        assert!(!band_draggable(true, 48_000, BAND_COUNT), "越界下标不可拖");
+        assert!(band_draggable(true, 0, 9), "采样率未知按 48k 参考");
     }
 
     #[test]
@@ -730,5 +778,14 @@ mod tests {
         assert_eq!(format_db(-0.0), "0.0 dB");
         assert_eq!(format_db(-3.2), "−3.2 dB");
         assert_eq!(format_db(-3.25), "−3.3 dB");
+    }
+
+    #[test]
+    fn gain_readout_formats_positive_negative_and_zero() {
+        assert_eq!(format_gain_readout(3.5), "+3.5 dB");
+        assert_eq!(format_gain_readout(-3.5), "−3.5 dB");
+        assert_eq!(format_gain_readout(0.0), "0.0 dB");
+        assert_eq!(format_gain_readout(-0.0), "0.0 dB");
+        assert_eq!(format_gain_readout(0.5), "+0.5 dB");
     }
 }

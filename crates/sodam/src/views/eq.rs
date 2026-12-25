@@ -1,10 +1,12 @@
 //! 设置页「音效」分区：均衡器开关、9 个内置预设 chips、180px 响应曲线与自动前级显示。
 //!
-//! 当前只提供开关、内置预设与恢复平直；canvas 拖动与自定义预设尚未接入。
+//! 提供开关、内置预设、恢复平直与 canvas 拖动；自定义预设尚未接入。
 
 use super::settings::{hint_line, small_button};
 use super::*;
-use crate::ui::eq::{band_opacity, bypassed_bands, canvas_box, preamp_display};
+use crate::ui::eq::{
+    band_opacity, bypassed_bands, canvas_box, format_gain_readout, preamp_display,
+};
 use sodam_core::eq::{BAND_COUNT, BAND_LABELS, BUILTIN_PRESETS};
 
 fn chip_base(selected: bool) -> gpui::Div {
@@ -49,13 +51,23 @@ pub(crate) fn section(root: &mut Root, cx: &mut Context<Root>) -> AnyElement {
         eq_snapshot,
         root.pending_track.is_some(),
     );
-    let disabled_hint = (!enabled).then(|| root.tr("均衡器已关闭"));
+    let disabled_hint = (!enabled).then(|| root.tr("均衡器已关闭；开启后可调节曲线"));
     let bypass_hint = (!bypass_labels.is_empty())
         .then(|| root.localized("当前采样率下 {} 段不生效", &[bypass_labels.join(" / ")]));
     let reference_hint = curve
         .reference_rate
         .then(|| root.tr("曲线按 48 kHz 参考采样率示意"));
     let clipped_hint = curve.clipped.then(|| root.tr("曲线超出 ±12 dB 显示范围"));
+    let drag_readout = root
+        .eq_drag_band
+        .filter(|_| root.eq_drag.scrubbing())
+        .map(|band| {
+            let label = BAND_LABELS[band].to_string();
+            let gain = root.settings.eq.bands.0.get(band).copied().unwrap_or(0.0);
+            root.localized("{} 段增益 {}", &[label, format_gain_readout(gain)])
+        });
+    let preamp_line =
+        drag_readout.unwrap_or_else(|| root.localized("当前曲目自动前级 {}", &[preamp]));
 
     let reset_button = small_button("eq-reset-flat", root.tr("恢复平直").to_string()).on_click(
         cx.listener(|root, _event: &ClickEvent, _window, cx| {
@@ -197,7 +209,7 @@ pub(crate) fn section(root: &mut Root, cx: &mut Context<Root>) -> AnyElement {
                         .justify_end()
                         .text_size(theme::Text::Small.size())
                         .text_color(theme::text_muted())
-                        .child(root.localized("当前曲目自动前级 {}", &[preamp])),
+                        .child(preamp_line),
                 )
                 .child(hint_line(
                     root.tr("自动前级按当前曲线峰值预留 1 dB 余量，降低削波风险"),
@@ -208,13 +220,22 @@ pub(crate) fn section(root: &mut Root, cx: &mut Context<Root>) -> AnyElement {
                 .flex()
                 .flex_col()
                 .gap(px(theme::space::XS))
-                .child(canvas_box(bands, curve, enabled, bypassed))
+                .child(canvas_box(
+                    bands,
+                    curve,
+                    enabled,
+                    bypassed,
+                    root.eq_bounds.clone(),
+                    cx,
+                ))
                 .child(div().flex().flex_row().w_full().children(labels))
                 .children(disabled_hint.map(hint_line))
                 .children(bypass_hint.map(hint_line))
                 .children(reference_hint.map(hint_line))
                 .children(clipped_hint.map(hint_line))
-                .child(hint_line(root.tr("竖条是各段增益，曲线是合成频响"))),
+                .child(hint_line(
+                    root.tr("竖条是各段增益，曲线是合成频响；拖动竖条调节"),
+                )),
         )
         .into_any_element()
 }

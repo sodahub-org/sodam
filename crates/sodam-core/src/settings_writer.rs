@@ -568,6 +568,21 @@ mod tests {
     }
 
     #[test]
+    fn eq_drag_changes_merge_into_one_write() {
+        let (writer, log) = writer_with(recording(false));
+        let mut settings = Settings::default();
+        for gain in [1.0, 2.0, 3.5, -1.5] {
+            settings.eq.set_band(0, gain);
+            writer.schedule(&settings);
+        }
+        block_on(writer.flush());
+        let log = log.lock().unwrap();
+        assert_eq!(log.writes.len(), 1, "拖动中的多次 EQ 改动只写一次盘");
+        assert_eq!(log.writes[0].eq.bands[0], -1.5, "写的是最后那份");
+        assert_eq!(log.writes[0].eq.preset, "custom");
+    }
+
+    #[test]
     fn changes_after_the_last_write_start_a_new_batch() {
         let (writer, log) = writer_with(recording(false));
         writer.schedule(&settings_with_volume(0.5));

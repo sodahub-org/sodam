@@ -1064,9 +1064,12 @@ impl Root {
                             root.report_settings_failure(failure, cx);
                         }
                     }
-                    // 音量拖动停手够久就补一次落盘，但不结束手势（#185 的兜底）：
+                    // 音量 / EQ 拖动停手够久就补一次落盘，但不结束手势（#185 的兜底）：
                     // 丢了松手事件也不会漏写这次拖动，按住停一下再拖也照常接着算。
-                    if root.volume_drag.flush_due(std::time::Instant::now()) {
+                    let drag_now = std::time::Instant::now();
+                    let volume_due = root.volume_drag.flush_due(drag_now);
+                    let eq_due = root.eq_drag.flush_due(drag_now);
+                    if volume_due || eq_due {
                         root.save_settings();
                     }
                     // 预取巡检按真实时间算间隔，不数心跳拍子，队列增删不会把巡检往后拖；
@@ -1098,11 +1101,12 @@ impl Root {
                         root.check_cache_maintenance(cx);
                     }
                     root.load_more_recommendation(cx);
-                    next_interval = if hot || root.volume_drag.scrubbing() {
-                        HOT
-                    } else {
-                        IDLE
-                    };
+                    next_interval =
+                        if hot || root.volume_drag.scrubbing() || root.eq_drag.scrubbing() {
+                            HOT
+                        } else {
+                            IDLE
+                        };
                 });
                 if updated.is_err() {
                     break;
@@ -1476,6 +1480,66 @@ impl Root {
         active
     }
 
+    /// 在 EQ canvas 上按下：开始一次拖动会话，并把按到的频段挪到指针 y。
+    ///
+    /// 关闭态、旁路段、x 落在画布外都不开始；按下时捕获画布位置，拖动中只用它。
+    pub(crate) fn begin_eq_drag(&mut self, x: f32, y: f32) {
+        if !self.settings.eq.enabled {
+            return;
+        }
+        let Some(bounds) = self.eq_bounds.lock().ok().and_then(|value| *value) else {
+            return;
+        };
+        let left = f32::from(bounds.left());
+        let top = f32::from(bounds.top());
+        let width = f32::from(bounds.size.width);
+        let height = f32::from(bounds.size.height);
+        let Some(band) = crate::ui::eq::band_at_x(x, left, width) else {
+            return;
+        };
+        let sample_rate = self.engine.eq_snapshot().decoder_sample_rate;
+        if !crate::ui::eq::band_draggable(self.settings.eq.enabled, sample_rate, band) {
+            return;
+        }
+        self.eq_drag_bounds = Some(bounds);
+        self.eq_drag_band = Some(band);
+        self.eq_drag.begin(std::time::Instant::now());
+        self.wake_heartbeat();
+        let db = crate::ui::eq::gain_at_y(y, top, height);
+        self.set_eq_band(band, db);
+    }
+
+    /// 拖动中改某段增益：量化后同值不调 `set_band`（不把内置预设切成 `custom`）；
+    /// 值变了才推引擎并记一次拖动改动，拖动中不落盘，未拖动时直接保存。
+    pub(crate) fn set_eq_band(&mut self, band: usize, db: f32) -> bool {
+        if !crate::ui::eq::apply_band_gain(&mut self.settings.eq, band, db) {
+            return false;
+        }
+        self.engine.set_eq(&self.settings.eq);
+        if !self.eq_drag.touch(std::time::Instant::now()) {
+            self.save_settings();
+        }
+        true
+    }
+
+    /// EQ 拖动收尾（松手 / 切页 / 退出）：结束手势并清掉锁定的频段与画布位置；
+    /// 有未落盘改动就补排一次落盘。返回这次是否真的收尾了一个手势。
+    pub(crate) fn finish_eq_drag(&mut self) -> bool {
+        let unsaved = self.eq_drag.unsaved();
+        let active = self.eq_drag.finish();
+        self.eq_drag_band = None;
+        self.eq_drag_bounds = None;
+        if unsaved {
+            self.save_settings();
+        }
+        active
+    }
+
+    /// EQ 拖动打断（失焦 / 关窗 / 隐藏）：EQ 没有预览，打断也保留当前值并保存。
+    pub(crate) fn abort_eq_drag(&mut self) -> bool {
+        self.finish_eq_drag()
+    }
+
     /// 在进度条上按下：开始一次拖动会话，只更新预览、不 seek。
     ///
     /// 只有这里会开启会话——在别处长按拖进来不会触发，进度条不会跟着跳（#379）。
@@ -1531,7 +1595,8 @@ impl Root {
     pub(crate) fn finish_slider_drags(&mut self) -> bool {
         let volume = self.finish_volume_drag();
         let progress = self.finish_progress_drag();
-        volume || progress
+        let eq = self.finish_eq_drag();
+        volume || progress || eq
     }
 
     /// 打断式收尾（失焦 / 关窗 / 隐藏）：音量补落盘，进度只丢预览、**不 seek**。
@@ -1541,12 +1606,13 @@ impl Root {
     pub(crate) fn abort_slider_drags(&mut self) -> bool {
         let volume = self.finish_volume_drag();
         let progress = self.cancel_progress_drag();
-        volume || progress
+        let eq = self.abort_eq_drag();
+        volume || progress || eq
     }
 
     /// 左键拖动滑条时续跟：起点必须落在滑条上（`begin_*_drag` 已置位），
-    /// 这里用当前窗口 x 更新值。返回是否有值变化。
-    pub(crate) fn drag_sliders_move(&mut self, x: f32) -> bool {
+    /// 这里用当前窗口 x / y 更新值。返回是否有值变化。
+    pub(crate) fn drag_sliders_move(&mut self, x: f32, y: f32) -> bool {
         let mut changed = false;
         if self.volume_drag.scrubbing() {
             if let Some(ratio) = Self::track_fraction(&self.volume_track_bounds, x, VOLUME_THUMB) {
@@ -1560,22 +1626,38 @@ impl Root {
                 changed = true;
             }
         }
+        if self.eq_drag.scrubbing() {
+            if let (Some(bounds), Some(band)) = (self.eq_drag_bounds, self.eq_drag_band) {
+                let left = f32::from(bounds.left());
+                let top = f32::from(bounds.top());
+                let width = f32::from(bounds.size.width);
+                let height = f32::from(bounds.size.height);
+                if crate::ui::eq::band_at_x(x, left, width).is_some() {
+                    let db = crate::ui::eq::gain_at_y(y, top, height);
+                    if self.set_eq_band(band, db) {
+                        changed = true;
+                    }
+                }
+            }
+        }
         changed
     }
 
     /// 这次按下该保留谁的拖动会话：落点在哪条滑条上就留谁。
     ///
-    /// 返回 `(收不收音量, 收不收进度)`：没被按到的那条（可能是上一次丢松手后的残留）
+    /// 返回 `(收不收音量, 收不收进度, 收不收 EQ)`：没被按到的那条（可能是上一次丢松手后的残留）
     /// 收掉，被按到的交给它自己的 `on_mouse_down` 开新会话。`None` 表示那条轨道还没量到
     /// 位置，按「不在它上面」处理。
     fn slider_press_keep(
         volume: Option<gpui::Bounds<gpui::Pixels>>,
         progress: Option<gpui::Bounds<gpui::Pixels>>,
+        eq: Option<gpui::Bounds<gpui::Pixels>>,
         pos: gpui::Point<gpui::Pixels>,
-    ) -> (bool, bool) {
+    ) -> (bool, bool, bool) {
         let on_volume = volume.is_some_and(|bounds| bounds.contains(&pos));
         let on_progress = progress.is_some_and(|bounds| bounds.contains(&pos));
-        (!on_volume, !on_progress)
+        let on_eq = eq.is_some_and(|bounds| bounds.contains(&pos));
+        (!on_volume, !on_progress, !on_eq)
     }
 
     /// 根元素上的鼠标移动统一入口：中键拖动、左键滑条续跟都在这里分派。
@@ -1591,7 +1673,7 @@ impl Root {
             self.finish_middle_drag();
         }
         if event.pressed_button == Some(gpui::MouseButton::Left) {
-            if self.drag_sliders_move(f32::from(event.position.x)) {
+            if self.drag_sliders_move(f32::from(event.position.x), f32::from(event.position.y)) {
                 cx.notify();
             }
         } else if self.abort_slider_drags() {
@@ -1618,12 +1700,21 @@ impl Root {
             .lock()
             .ok()
             .and_then(|value| *value);
-        let (finish_volume, cancel_progress) = Self::slider_press_keep(volume, progress, pos);
+        let eq = if self.nav == Nav::Settings {
+            self.eq_bounds.lock().ok().and_then(|value| *value)
+        } else {
+            None
+        };
+        let (finish_volume, cancel_progress, finish_eq) =
+            Self::slider_press_keep(volume, progress, eq, pos);
         let mut changed = false;
         if finish_volume && self.finish_volume_drag() {
             changed = true;
         }
         if cancel_progress && self.cancel_progress_drag() {
+            changed = true;
+        }
+        if finish_eq && self.finish_eq_drag() {
             changed = true;
         }
         if changed {
@@ -5097,6 +5188,14 @@ impl Root {
         // 挂在 `set_nav` 上会漏掉返回，正是 #248 那个形状；后台装载回来时靠它判断
         // 界面有没有被换走。
         self.nav_seq = self.nav_seq.wrapping_add(1);
+        // 离开设置页时 canvas 会卸载：收尾正在拖的 EQ 手势并清掉旧位置，
+        // 免得回到别的页面后残留会话还挂着。
+        if !matches!(self.nav, Nav::Settings) {
+            self.finish_eq_drag();
+            if let Ok(mut guard) = self.eq_bounds.lock() {
+                *guard = None;
+            }
+        }
         // 进设置页要重扫缓存统计和升级预估。`set_nav` 和 `go_back` 都走这里；
         // 只挂在 `set_nav` 上会让「从详情页返回」那条路继续显示旧数字（#248）。
         if matches!(self.nav, Nav::Settings) {
@@ -6347,6 +6446,13 @@ impl Root {
             incoming.volume = old.volume;
             incoming.volume_before_mute = old.volume_before_mute;
         }
+        // 防回跳：用户正拖着 EQ 竖条时，外部重载不动 EQ。
+        if self.eq_drag.scrubbing() {
+            if incoming.eq != old.eq {
+                self.eq_drag.mark_unsaved();
+            }
+            incoming.eq = old.eq.clone();
+        }
         // 设备身份不轮换：外部文件没带（或带坏了）身份时，沿用当前已生成的这份。
         if !incoming.login_device().is_valid() && old.login_device().is_valid() {
             incoming.login_device_id = old.login_device_id.clone();
@@ -7561,6 +7667,70 @@ mod settings_reload_source_guards {
 }
 
 #[cfg(test)]
+mod eq_drag_source_guards {
+    use super::source_guard::body_of;
+
+    /// 心跳要补落盘 EQ 拖动，并在拖动期间保持热档。
+    #[test]
+    fn heartbeat_flushes_and_keeps_hot_for_eq_drag() {
+        let body = body_of(include_str!("app_actions.rs"), "fn start_heartbeat");
+        assert!(
+            body.contains("root.eq_drag.flush_due("),
+            "心跳要补落盘 EQ 拖动"
+        );
+        assert!(
+            body.contains("root.eq_drag.scrubbing()"),
+            "EQ 拖动中要保持热档"
+        );
+    }
+
+    /// 退出两条路都要在 flush 之前收尾 EQ 拖动，否则未落盘的改动刷不到。
+    #[test]
+    fn quit_paths_finish_eq_drag_before_flushing() {
+        let app = include_str!("app.rs");
+        let request_quit = body_of(app, "fn request_quit");
+        let finish_at = request_quit
+            .find("self.finish_eq_drag();")
+            .expect("request_quit 要收尾 EQ 拖动");
+        let flush_at = request_quit
+            .find("self.settings_writer.flush()")
+            .expect("request_quit 要刷尾");
+        assert!(
+            finish_at < flush_at,
+            "request_quit 的 EQ 收尾必须在 flush 之前"
+        );
+
+        let on_quit = body_of(app, "cx.on_app_quit");
+        let finish_at = on_quit
+            .find("root.finish_eq_drag();")
+            .expect("on_app_quit 要收尾 EQ 拖动");
+        let flush_at = on_quit
+            .find("root.settings_writer.flush()")
+            .expect("on_app_quit 要刷尾");
+        assert!(
+            finish_at < flush_at,
+            "on_app_quit 的 EQ 收尾必须在 flush 之前"
+        );
+    }
+
+    /// 收进托盘的两条路都要走 abort_slider_drags（含 EQ）。
+    #[test]
+    fn hide_paths_abort_slider_drags() {
+        let app = include_str!("app.rs");
+        let handle = body_of(app, "fn handle_close_request");
+        assert!(
+            handle.contains("self.abort_slider_drags();"),
+            "收进托盘要收尾滑条拖动"
+        );
+        let resolve = body_of(app, "fn resolve_close_prompt");
+        assert!(
+            resolve.contains("self.abort_slider_drags();"),
+            "弹窗选隐藏要收尾滑条拖动"
+        );
+    }
+}
+
+#[cfg(test)]
 mod view_takeover_tests {
     use super::source_guard::body_of;
 
@@ -8283,6 +8453,7 @@ mod tests {
             crate::ui::player_bar::VOLUME_HIT_H,
         ));
         let progress = Some(bounds(200.0, 0.0, 300.0, 14.0));
+        let eq = Some(bounds(0.0, 300.0, 300.0, 180.0));
         let on_volume = Point {
             x: px(50.0),
             y: px(8.0),
@@ -8291,30 +8462,39 @@ mod tests {
             x: px(300.0),
             y: px(5.0),
         };
+        let on_eq = Point {
+            x: px(150.0),
+            y: px(350.0),
+        };
         let elsewhere = Point {
             x: px(150.0),
             y: px(200.0),
         };
 
         assert_eq!(
-            super::Root::slider_press_keep(volume, progress, on_volume),
-            (false, true),
-            "按音量条：保留音量，收掉残留进度"
+            super::Root::slider_press_keep(volume, progress, eq, on_volume),
+            (false, true, true),
+            "按音量条：保留音量，收掉残留进度与 EQ"
         );
         assert_eq!(
-            super::Root::slider_press_keep(volume, progress, on_progress),
-            (true, false),
-            "按进度条：保留进度，收掉残留音量"
+            super::Root::slider_press_keep(volume, progress, eq, on_progress),
+            (true, false, true),
+            "按进度条：保留进度，收掉残留音量与 EQ"
         );
         assert_eq!(
-            super::Root::slider_press_keep(volume, progress, elsewhere),
-            (true, true),
-            "点别处：两条残留都收"
+            super::Root::slider_press_keep(volume, progress, eq, on_eq),
+            (true, true, false),
+            "按 EQ 画布：保留 EQ，收掉残留音量与进度"
         );
         assert_eq!(
-            super::Root::slider_press_keep(None, None, elsewhere),
-            (true, true),
-            "量不到位置就当两条都不在"
+            super::Root::slider_press_keep(volume, progress, eq, elsewhere),
+            (true, true, true),
+            "点别处：三条残留都收"
+        );
+        assert_eq!(
+            super::Root::slider_press_keep(None, None, None, elsewhere),
+            (true, true, true),
+            "量不到位置就当三条都不在"
         );
     }
 
@@ -9395,6 +9575,362 @@ mod queue_switch_callback_tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[gpui::test]
+    async fn eq_drag_ignores_disabled_and_out_of_canvas_presses(cx: &mut TestAppContext) {
+        let root = open_root(cx);
+        cx.update_entity(&root, |root, _cx| {
+            slider_test_bounds(&root.eq_bounds, 0.0, 100.0, 300.0, 180.0);
+            root.settings.eq = sodam_core::eq::EqSettings::default();
+            root.begin_eq_drag(150.0, 190.0);
+            assert!(!root.eq_drag.scrubbing(), "关闭态不可拖");
+            assert_eq!(root.eq_drag_band, None);
+
+            root.settings.eq.enabled = true;
+            root.begin_eq_drag(-1.0, 190.0);
+            assert!(!root.eq_drag.scrubbing(), "x 出画布左边忽略");
+            root.begin_eq_drag(301.0, 190.0);
+            assert!(!root.eq_drag.scrubbing(), "x 出画布右边忽略");
+            assert_eq!(root.eq_drag_band, None);
+        });
+    }
+
+    #[gpui::test]
+    async fn eq_drag_maps_press_locks_band_and_clamps_edges(cx: &mut TestAppContext) {
+        let root = open_root(cx);
+        cx.update_entity(&root, |root, _cx| {
+            let top = 100.0;
+            let height = 180.0;
+            slider_test_bounds(&root.eq_bounds, 0.0, top, 300.0, height);
+            assert!(root.settings.eq.select_builtin("rock").is_some());
+            root.settings.eq.enabled = true;
+            root.engine.set_eq(&root.settings.eq);
+
+            let y_plus_3_5 = crate::ui::eq::y_for_gain(3.5, top, height);
+            root.begin_eq_drag(150.0, y_plus_3_5);
+            assert!(root.eq_drag.scrubbing(), "按下即开始拖动");
+            assert_eq!(root.eq_drag_band, Some(5), "x=150 落在第 6 段（1k）");
+            assert_eq!(root.settings.eq.bands[5], 3.5, "按下即跳到指针 y");
+            assert_eq!(root.settings.eq.preset, "custom");
+            assert_eq!(
+                root.engine.eq_control_params(),
+                (root.settings.eq.enabled, root.settings.eq.bands.0)
+            );
+            assert!(root.eq_drag.unsaved(), "拖动改值后有待落盘改动");
+
+            let y_minus_2 = crate::ui::eq::y_for_gain(-2.0, top, height);
+            assert!(root.drag_sliders_move(30.0, y_minus_2), "x 换列但频段锁定");
+            assert_eq!(root.eq_drag_band, Some(5), "拖动中不随 x 换段");
+            assert_eq!(root.settings.eq.bands[5], -2.0);
+            assert_eq!(root.settings.eq.bands[0], 2.5, "别的段不动");
+
+            assert!(
+                root.drag_sliders_move(150.0, -100.0),
+                "y 出画布上沿钳到 +12"
+            );
+            assert_eq!(root.settings.eq.bands[5], 12.0);
+            assert!(root.drag_sliders_move(150.0, 500.0), "y 出画布下沿钳到 -12");
+            assert_eq!(root.settings.eq.bands[5], -12.0);
+
+            assert!(!root.drag_sliders_move(-5.0, y_minus_2), "x 出画布忽略");
+            assert_eq!(root.settings.eq.bands[5], -12.0);
+
+            assert!(root.finish_eq_drag(), "收尾一次");
+            assert!(!root.eq_drag.scrubbing());
+            assert_eq!(root.eq_drag_band, None);
+            assert_eq!(root.eq_drag_bounds, None);
+            assert!(!root.eq_drag.unsaved());
+            assert!(!root.finish_eq_drag(), "重复收尾只报一次");
+        });
+    }
+
+    #[gpui::test]
+    async fn eq_drag_same_value_keeps_builtin_preset(cx: &mut TestAppContext) {
+        let root = open_root(cx);
+        cx.update_entity(&root, |root, _cx| {
+            let top = 100.0;
+            let height = 180.0;
+            slider_test_bounds(&root.eq_bounds, 0.0, top, 300.0, height);
+            assert!(root.settings.eq.select_builtin("rock").is_some());
+            root.settings.eq.enabled = true;
+            root.engine.set_eq(&root.settings.eq);
+            let current = root.settings.eq.bands[0];
+            let y = crate::ui::eq::y_for_gain(current, top, height);
+            root.begin_eq_drag(15.0, y);
+            assert!(root.eq_drag.scrubbing());
+            assert_eq!(root.settings.eq.preset, "rock", "同值按下不切 preset");
+            assert_eq!(root.settings.eq.bands[0], current);
+            assert!(!root.eq_drag.unsaved(), "同值按下不算改动");
+            assert!(!root.set_eq_band(0, current), "同值 set_eq_band 返回 false");
+            assert_eq!(root.settings.eq.preset, "rock");
+
+            let y_changed = crate::ui::eq::y_for_gain(current + 1.0, top, height);
+            assert!(root.drag_sliders_move(15.0, y_changed));
+            assert_eq!(root.settings.eq.preset, "custom", "值变了才切 custom");
+            assert_eq!(root.settings.eq.bands[0], current + 1.0);
+            assert!(root.eq_drag.unsaved());
+            root.finish_eq_drag();
+        });
+    }
+
+    #[gpui::test]
+    async fn eq_drag_uses_captured_bounds_when_scrolled(cx: &mut TestAppContext) {
+        let root = open_root(cx);
+        cx.update_entity(&root, |root, _cx| {
+            let top = 100.0;
+            let height = 180.0;
+            slider_test_bounds(&root.eq_bounds, 0.0, top, 300.0, height);
+            assert!(root.settings.eq.select_builtin("rock").is_some());
+            root.settings.eq.enabled = true;
+            root.engine.set_eq(&root.settings.eq);
+            let y = crate::ui::eq::y_for_gain(4.0, top, height);
+            root.begin_eq_drag(150.0, y);
+            assert_eq!(root.settings.eq.bands[5], 4.0);
+            assert_eq!(
+                root.eq_drag_bounds.map(|bounds| f32::from(bounds.origin.y)),
+                Some(top),
+                "按下时捕获画布位置"
+            );
+
+            // 模拟滚动：画布在窗口里挪了位置，拖动中仍按按下时捕获的位置换算。
+            slider_test_bounds(&root.eq_bounds, 0.0, 400.0, 300.0, height);
+            let y_after_scroll = crate::ui::eq::y_for_gain(-1.0, top, height);
+            assert!(root.drag_sliders_move(150.0, y_after_scroll));
+            assert_eq!(root.settings.eq.bands[5], -1.0, "按捕获的位置换算");
+            assert_eq!(
+                root.eq_drag_bounds.map(|bounds| f32::from(bounds.origin.y)),
+                Some(top),
+                "捕获的位置不变"
+            );
+            root.finish_eq_drag();
+        });
+    }
+
+    #[gpui::test]
+    async fn finish_and_abort_eq_drag_clear_state_once(cx: &mut TestAppContext) {
+        let root = open_root(cx);
+        cx.update_entity(&root, |root, _cx| {
+            slider_test_bounds(&root.eq_bounds, 0.0, 100.0, 300.0, 180.0);
+            assert!(root.settings.eq.select_builtin("rock").is_some());
+            root.settings.eq.enabled = true;
+            root.engine.set_eq(&root.settings.eq);
+
+            root.begin_eq_drag(150.0, 190.0);
+            assert!(root.eq_drag.scrubbing());
+            assert!(root.eq_drag.unsaved());
+            assert!(root.finish_eq_drag());
+            assert!(!root.eq_drag.scrubbing());
+            assert!(!root.eq_drag.unsaved());
+            assert_eq!(root.eq_drag_band, None);
+            assert_eq!(root.eq_drag_bounds, None);
+            assert!(!root.finish_eq_drag(), "重复收尾只报一次");
+
+            root.begin_eq_drag(150.0, 190.0);
+            assert!(root.eq_drag.scrubbing());
+            assert!(root.abort_eq_drag(), "打断也收尾一次");
+            assert!(!root.eq_drag.scrubbing());
+            assert!(!root.eq_drag.unsaved());
+            assert!(!root.abort_eq_drag());
+        });
+    }
+
+    #[gpui::test]
+    async fn pressing_eq_keeps_eq_drag_and_clears_stale_sliders(cx: &mut TestAppContext) {
+        let root = open_root(cx);
+        cx.update_entity(&root, |root, cx| {
+            default_slider_tracks(root);
+            slider_test_bounds(&root.eq_bounds, 0.0, 100.0, 300.0, 180.0);
+            root.nav = Nav::Settings;
+            assert!(root.settings.eq.select_builtin("rock").is_some());
+            root.settings.eq.enabled = true;
+            root.engine.set_eq(&root.settings.eq);
+            root.volume_drag.begin(std::time::Instant::now());
+            root.volume_drag.touch(std::time::Instant::now());
+            root.begin_progress_drag(300.0);
+            root.begin_eq_drag(150.0, 190.0);
+            assert!(root.eq_drag.scrubbing());
+
+            root.on_root_left_press(slider_test_point(150.0, 190.0), cx);
+
+            assert!(!root.volume_drag.scrubbing(), "按 EQ 时残留音量要收");
+            assert!(!root.progress_drag.scrubbing(), "按 EQ 时残留进度要收");
+            assert_eq!(root.progress_preview, None, "残留进度预览要清空");
+            assert!(root.eq_drag.scrubbing(), "被按到的 EQ 会话要保留");
+        });
+    }
+
+    #[gpui::test]
+    async fn eq_bounds_are_ignored_outside_settings(cx: &mut TestAppContext) {
+        let root = open_root(cx);
+        cx.update_entity(&root, |root, cx| {
+            slider_test_bounds(&root.eq_bounds, 0.0, 100.0, 300.0, 180.0);
+            root.nav = Nav::Home;
+            assert!(root.settings.eq.select_builtin("rock").is_some());
+            root.settings.eq.enabled = true;
+            root.engine.set_eq(&root.settings.eq);
+            root.begin_eq_drag(150.0, 190.0);
+            assert!(root.eq_drag.scrubbing());
+
+            root.on_root_left_press(slider_test_point(150.0, 190.0), cx);
+
+            assert!(
+                !root.eq_drag.scrubbing(),
+                "不在设置页时不认 eq bounds，残留会话要收掉"
+            );
+        });
+    }
+
+    #[gpui::test]
+    async fn leaving_settings_finishes_eq_drag_and_clears_bounds(cx: &mut TestAppContext) {
+        let root = open_root(cx);
+        cx.update_entity(&root, |root, cx| {
+            slider_test_bounds(&root.eq_bounds, 0.0, 100.0, 300.0, 180.0);
+            root.nav = Nav::Settings;
+            assert!(root.settings.eq.select_builtin("rock").is_some());
+            root.settings.eq.enabled = true;
+            root.engine.set_eq(&root.settings.eq);
+            root.begin_eq_drag(150.0, 190.0);
+            assert!(root.eq_drag.scrubbing());
+            assert!(root.eq_drag.unsaved());
+
+            root.nav = Nav::Home;
+            root.on_nav_changed(cx);
+
+            assert!(!root.eq_drag.scrubbing(), "离开设置页要收尾 EQ 拖动");
+            assert!(!root.eq_drag.unsaved());
+            assert_eq!(root.eq_drag_band, None);
+            assert_eq!(root.eq_drag_bounds, None);
+            assert!(
+                root.eq_bounds.lock().unwrap().is_none(),
+                "离开设置页要清 eq_bounds"
+            );
+        });
+    }
+
+    #[gpui::test]
+    async fn external_settings_do_not_bounce_an_active_eq_drag(cx: &mut TestAppContext) {
+        let root = open_root(cx);
+        cx.update_entity(&root, |root, cx| {
+            let top = 100.0;
+            let height = 180.0;
+            slider_test_bounds(&root.eq_bounds, 0.0, top, 300.0, height);
+            assert!(root.settings.eq.select_builtin("rock").is_some());
+            root.settings.eq.enabled = true;
+            root.engine.set_eq(&root.settings.eq);
+            let current = root.settings.eq.bands[5];
+            let y = crate::ui::eq::y_for_gain(current, top, height);
+            root.begin_eq_drag(150.0, y);
+            assert!(root.eq_drag.scrubbing());
+            assert!(!root.eq_drag.unsaved(), "同值按下还没改动");
+            let dragged = root.settings.eq.clone();
+            let engine_before = root.engine.eq_control_params();
+
+            let mut incoming = root.settings.clone();
+            incoming.eq = sodam_core::eq::EqSettings {
+                enabled: true,
+                preset: "pop".to_string(),
+                ..Default::default()
+            };
+            root.apply_external_settings(incoming, cx);
+
+            assert_eq!(root.settings.eq, dragged, "拖动中外部重载不能把曲线弹回去");
+            assert_eq!(root.engine.eq_control_params(), engine_before);
+            assert!(root.eq_drag.unsaved(), "外部 eq 不同要标记待落盘");
+            root.finish_eq_drag();
+        });
+    }
+
+    #[gpui::test]
+    async fn config_poll_defers_external_apply_while_eq_drag_changes_values(
+        cx: &mut TestAppContext,
+    ) {
+        let root = open_root(cx);
+        cx.update_entity(&root, |root, cx| {
+            slider_test_bounds(&root.eq_bounds, 0.0, 100.0, 300.0, 180.0);
+            assert!(root.settings.eq.select_builtin("rock").is_some());
+            root.settings.eq.enabled = true;
+            root.engine.set_eq(&root.settings.eq);
+            let snapshot = root.settings.clone();
+            root.begin_eq_drag(150.0, 190.0);
+            assert_ne!(root.settings, snapshot, "拖动改值后本地设置已变");
+
+            let mut incoming = snapshot.clone();
+            incoming.eq = sodam_core::eq::EqSettings {
+                enabled: true,
+                preset: "pop".to_string(),
+                ..Default::default()
+            };
+            let fingerprint = (std::time::SystemTime::now(), 1);
+            root.finish_config_poll(
+                sodam_core::config_watch::ReloadEvent::Apply {
+                    settings: Box::new(incoming.clone()),
+                    fingerprint,
+                },
+                snapshot,
+                cx,
+            );
+            assert_eq!(
+                root.settings.eq.preset, "custom",
+                "拖动改值期间丢弃外部 Apply"
+            );
+            assert_ne!(root.settings.eq, incoming.eq);
+
+            root.finish_eq_drag();
+            let next_snapshot = root.settings.clone();
+            root.finish_config_poll(
+                sodam_core::config_watch::ReloadEvent::Apply {
+                    settings: Box::new(incoming),
+                    fingerprint,
+                },
+                next_snapshot,
+                cx,
+            );
+            assert_eq!(root.settings.eq.preset, "pop", "下一轮外部 Apply 生效");
+            assert_eq!(
+                root.engine.eq_control_params(),
+                (root.settings.eq.enabled, root.settings.eq.bands.0)
+            );
+        });
+    }
+
+    #[gpui::test]
+    async fn config_poll_apply_during_clean_eq_drag_keeps_dragged_curve(cx: &mut TestAppContext) {
+        let root = open_root(cx);
+        cx.update_entity(&root, |root, cx| {
+            let top = 100.0;
+            let height = 180.0;
+            slider_test_bounds(&root.eq_bounds, 0.0, top, 300.0, height);
+            assert!(root.settings.eq.select_builtin("rock").is_some());
+            root.settings.eq.enabled = true;
+            root.engine.set_eq(&root.settings.eq);
+            let current = root.settings.eq.bands[5];
+            let y = crate::ui::eq::y_for_gain(current, top, height);
+            root.begin_eq_drag(150.0, y);
+            assert!(!root.eq_drag.unsaved(), "同值按下还没改动");
+            let snapshot = root.settings.clone();
+            let mut incoming = snapshot.clone();
+            incoming.eq = sodam_core::eq::EqSettings {
+                enabled: true,
+                preset: "pop".to_string(),
+                ..Default::default()
+            };
+            let fingerprint = (std::time::SystemTime::now(), 1);
+            root.finish_config_poll(
+                sodam_core::config_watch::ReloadEvent::Apply {
+                    settings: Box::new(incoming),
+                    fingerprint,
+                },
+                snapshot,
+                cx,
+            );
+            assert_eq!(
+                root.settings.eq.preset, "rock",
+                "拖动中外部 Apply 不弹回曲线"
+            );
+            assert!(root.eq_drag.unsaved(), "外部 eq 不同标记待落盘");
+            root.finish_eq_drag();
+        });
+    }
+
     /// 一次性弹窗焦点标记：打开置位、取消/关闭复位；漏一处就会出现「弹窗开着但 Esc 收不到」。
     #[gpui::test]
     async fn modal_focus_pending_lifecycle(cx: &mut TestAppContext) {
@@ -9494,9 +10030,11 @@ mod queue_switch_callback_tests {
         let root = open_root(cx);
         cx.update_entity(&root, |root, cx| {
             default_slider_tracks(root);
-            // 上次音量拖动丢了松手：会话还挂着、还有未落盘的改动。
+            // 上次音量 / EQ 拖动丢了松手：会话还挂着、还有未落盘的改动。
             root.volume_drag.begin(std::time::Instant::now());
             root.volume_drag.touch(std::time::Instant::now());
+            root.eq_drag.begin(std::time::Instant::now());
+            root.eq_drag.touch(std::time::Instant::now());
             // 这次按在进度条上，进度条自己开新会话。
             root.begin_progress_drag(300.0);
             assert!(root.progress_drag.scrubbing(), "进度条自己开了会话");
@@ -9504,6 +10042,7 @@ mod queue_switch_callback_tests {
             root.on_root_left_press(slider_test_point(300.0, 5.0), cx);
 
             assert!(!root.volume_drag.scrubbing(), "残留音量会话要被收掉");
+            assert!(!root.eq_drag.scrubbing(), "残留 EQ 会话要被收掉");
             assert!(root.progress_drag.scrubbing(), "进度会话要保留");
             assert!(root.progress_preview.is_some(), "进度预览照常");
         });
@@ -9519,12 +10058,22 @@ mod queue_switch_callback_tests {
             assert!(root.progress_preview.is_some(), "进度预览已开");
             root.volume_drag.begin(std::time::Instant::now());
             root.volume_drag.touch(std::time::Instant::now());
+            root.eq_drag.begin(std::time::Instant::now());
+            root.eq_drag.touch(std::time::Instant::now());
+            root.eq_drag_band = Some(2);
+            root.eq_drag_bounds = Some(gpui::Bounds {
+                origin: slider_test_point(0.0, 100.0),
+                size: gpui::size(gpui::px(300.0), gpui::px(180.0)),
+            });
 
             root.on_root_left_press(slider_test_point(150.0, 200.0), cx);
 
             assert!(!root.progress_drag.scrubbing(), "点别处：进度残留要收");
             assert_eq!(root.progress_preview, None, "点别处：预览要清空");
             assert!(!root.volume_drag.scrubbing(), "点别处：音量残留要收");
+            assert!(!root.eq_drag.scrubbing(), "点别处：EQ 残留要收");
+            assert_eq!(root.eq_drag_band, None, "点别处：锁定的频段要清");
+            assert_eq!(root.eq_drag_bounds, None, "点别处：捕获的画布位置要清");
         });
     }
 
@@ -9536,6 +10085,8 @@ mod queue_switch_callback_tests {
             default_slider_tracks(root);
             root.begin_progress_drag(300.0);
             assert!(root.progress_preview.is_some(), "进度预览已开");
+            root.eq_drag.begin(std::time::Instant::now());
+            root.eq_drag.touch(std::time::Instant::now());
             // 这次按在音量条上，音量条自己开新会话。
             root.begin_volume_drag(50.0);
             assert!(root.volume_drag.scrubbing(), "音量条自己开了会话");
@@ -9547,6 +10098,7 @@ mod queue_switch_callback_tests {
                 "按音量条时残留进度会话要收"
             );
             assert_eq!(root.progress_preview, None, "残留进度预览要清空");
+            assert!(!root.eq_drag.scrubbing(), "按音量条时残留 EQ 会话要收");
             assert!(root.volume_drag.scrubbing(), "被按到的音量会话要保留");
         });
     }
@@ -9636,11 +10188,22 @@ mod queue_switch_callback_tests {
             root.volume_drag.touch(std::time::Instant::now());
             root.begin_progress_drag(300.0);
             assert!(root.progress_preview.is_some(), "先造一个进度预览");
+            root.eq_drag.begin(std::time::Instant::now());
+            root.eq_drag.touch(std::time::Instant::now());
+            root.eq_drag_band = Some(5);
+            root.eq_drag_bounds = Some(gpui::Bounds {
+                origin: slider_test_point(0.0, 100.0),
+                size: gpui::size(gpui::px(300.0), gpui::px(180.0)),
+            });
             assert!(!root.finish_drags_on_deactivate(true), "仍激活：不收尾");
             assert!(root.volume_drag.scrubbing(), "仍激活：音量会话还在");
+            assert!(root.eq_drag.scrubbing(), "仍激活：EQ 会话还在");
             assert!(root.finish_drags_on_deactivate(false), "失焦：收尾一次");
             assert!(!root.volume_drag.scrubbing(), "失焦：音量会话收掉");
             assert!(!root.progress_drag.scrubbing(), "失焦：进度会话收掉");
+            assert!(!root.eq_drag.scrubbing(), "失焦：EQ 会话收掉");
+            assert_eq!(root.eq_drag_band, None, "失焦：锁定的频段要清");
+            assert_eq!(root.eq_drag_bounds, None, "失焦：捕获的画布位置要清");
             assert_eq!(root.progress_preview, None, "失焦：进度预览丢弃");
             assert!(
                 !root.finish_drags_on_deactivate(false),
@@ -9660,10 +10223,13 @@ mod queue_switch_callback_tests {
             // 只造一个「按住但没改值」的会话：不需要落盘，免得把 close_action 写进共享沙箱配置。
             root.volume_drag.begin(std::time::Instant::now());
             assert!(root.volume_drag.scrubbing(), "先造一个音量会话");
+            root.eq_drag.begin(std::time::Instant::now());
+            assert!(root.eq_drag.scrubbing(), "先造一个 EQ 会话");
 
             let should_close = root.handle_close_request(cx);
             assert!(should_close, "收进托盘：放行关窗");
             assert!(!root.volume_drag.scrubbing(), "隐藏前音量会话要收掉");
+            assert!(!root.eq_drag.scrubbing(), "隐藏前 EQ 会话要收掉");
         });
     }
 

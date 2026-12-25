@@ -872,6 +872,14 @@ pub struct Root {
     pub(crate) volume_drag: sodam_core::drag_session::DragSession,
     /// 设置页 EQ 响应曲线缓存：按 `(bands, sample_rate)` 缓存 128 个点，避免每帧重算。
     pub(crate) eq_curve_cache: crate::ui::eq::EqCurveCache,
+    /// EQ 竖条的拖动会话：拖动中不排落盘，停手或松手时补一次；期间外部重载不回弹曲线。
+    pub(crate) eq_drag: sodam_core::drag_session::DragSession,
+    /// 正在拖的 EQ 频段（0..10）；拖动中锁定，不随 x 换段。
+    pub(crate) eq_drag_band: Option<usize>,
+    /// EQ canvas 在窗口里的位置（画布测量，鼠标事件据此换算频段与增益）。
+    pub eq_bounds: Arc<Mutex<Option<gpui::Bounds<gpui::Pixels>>>>,
+    /// 按下时捕获的 EQ canvas 位置：拖动中只用它，防滚动 / 窗口 resize 导致映射跳变。
+    pub(crate) eq_drag_bounds: Option<gpui::Bounds<gpui::Pixels>>,
     /// 进度条的拖动会话：只有从进度条上按下的拖动才更新预览，松手提交一次 seek。
     pub(crate) progress_drag: sodam_core::drag_session::DragSession,
     /// 窗口激活状态观察句柄：窗口失焦时收尾滑条拖动。每个新窗口打开时重挂一次。
@@ -1236,6 +1244,10 @@ impl Root {
             env_cookie_opted_out: false,
             volume_drag: sodam_core::drag_session::DragSession::default(),
             eq_curve_cache: crate::ui::eq::EqCurveCache::default(),
+            eq_drag: sodam_core::drag_session::DragSession::default(),
+            eq_drag_band: None,
+            eq_bounds: Arc::new(Mutex::new(None)),
+            eq_drag_bounds: None,
             progress_drag: sodam_core::drag_session::DragSession::default(),
             activation_sub: None,
             settings_writer,
@@ -1243,8 +1255,9 @@ impl Root {
         };
         cx.on_app_quit(|root, _cx| {
             sodam_core::flush_global();
-            // 正在拖音量就别让这次改动停在内存里：先收尾再刷尾（#259）。
+            // 正在拖音量 / EQ 就别让这次改动停在内存里：先收尾再刷尾（#259）。
             root.finish_volume_drag();
+            root.finish_eq_drag();
             // 退出只等这一条队列：启动回存、界面上排队的改动、登出摘 Cookie 都排在里头
             // （#259）。等它在后台线程里刷完，别在 UI 线程等磁盘。
             let flush = root.settings_writer.flush();
@@ -2210,8 +2223,9 @@ impl Root {
         self.set_status_text(self.tr("正在保存…"));
         cx.notify();
 
-        // 正在拖音量就先收尾，否则这次改动还没排进队列，刷尾也刷不到它（#259）。
+        // 正在拖音量 / EQ 就先收尾，否则这次改动还没排进队列，刷尾也刷不到它（#259）。
         self.finish_volume_drag();
+        self.finish_eq_drag();
         // 只等这一条队列刷完：排队中的改动、启动回存、登出摘 Cookie 都在里头（#259）。
         let flush = self.settings_writer.flush();
         let (done_tx, done_rx) = std::sync::mpsc::channel();
