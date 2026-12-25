@@ -94,6 +94,30 @@ pub(crate) fn band_draggable(enabled: bool, sample_rate: u32, band: usize) -> bo
     enabled && band < BAND_COUNT && !bypassed_bands(sample_rate)[band]
 }
 
+/// 按在画布上的 x 落在哪一段、且此刻能不能拖：关闭态 / 旁路段 / x 出画布返回 `None`。
+pub(crate) fn draggable_band_at(
+    enabled: bool,
+    sample_rate: u32,
+    bounds: Bounds<Pixels>,
+    x: f32,
+) -> Option<usize> {
+    if !enabled {
+        return None;
+    }
+    let band = band_at_x(x, f32::from(bounds.left()), f32::from(bounds.size.width))?;
+    band_draggable(enabled, sample_rate, band).then_some(band)
+}
+
+/// 指针 x 是否落在画布横向范围内（拖动中锁定频段时只用来判断 x 出没出画布）。
+pub(crate) fn x_in_bounds(bounds: Bounds<Pixels>, x: f32) -> bool {
+    band_at_x(x, f32::from(bounds.left()), f32::from(bounds.size.width)).is_some()
+}
+
+/// 指针 y 按画布位置换算成增益（dB）。
+pub(crate) fn gain_at_bounds(bounds: Bounds<Pixels>, y: f32) -> f32 {
+    gain_at_y(y, f32::from(bounds.top()), f32::from(bounds.size.height))
+}
+
 fn effective_sample_rate(sample_rate: u32) -> u32 {
     if sample_rate == 0 {
         DEFAULT_SAMPLE_RATE
@@ -157,11 +181,9 @@ pub(crate) fn format_db(value: f32) -> String {
 pub(crate) fn format_gain_readout(value: f32) -> String {
     let rounded = round_tenth(value);
     if rounded > 0.0 {
-        format!("+{:.1} dB", rounded)
-    } else if rounded < 0.0 {
-        format!("−{:.1} dB", -rounded)
+        format!("+{}", format_db(rounded))
     } else {
-        "0.0 dB".to_string()
+        format_db(rounded)
     }
 }
 
@@ -596,9 +618,43 @@ mod tests {
         assert!(!band_draggable(true, 8_000, 7), "8k 下 8k 段旁路不可拖");
         assert!(!band_draggable(true, 8_000, 8));
         assert!(!band_draggable(true, 8_000, 9));
-        assert!(band_draggable(true, 8_000, 6), "8k 下 4k 段仍可拖");
+        assert!(band_draggable(true, 8_000, 6), "8k 下 2k 段仍可拖");
         assert!(!band_draggable(true, 48_000, BAND_COUNT), "越界下标不可拖");
         assert!(band_draggable(true, 0, 9), "采样率未知按 48k 参考");
+    }
+
+    #[test]
+    fn draggable_band_at_rejects_disabled_bypassed_and_outside() {
+        let bounds = Bounds {
+            origin: point(px(0.0), px(100.0)),
+            size: size(px(300.0), px(180.0)),
+        };
+        assert_eq!(draggable_band_at(true, 48_000, bounds, 150.0), Some(5));
+        assert_eq!(
+            draggable_band_at(false, 48_000, bounds, 150.0),
+            None,
+            "关闭态不可拖"
+        );
+        assert_eq!(
+            draggable_band_at(true, 8_000, bounds, 225.0),
+            None,
+            "8k 下 4k 段旁路不可拖"
+        );
+        assert_eq!(
+            draggable_band_at(true, 8_000, bounds, 195.0),
+            Some(6),
+            "8k 下 2k 段仍可拖"
+        );
+        assert_eq!(
+            draggable_band_at(true, 48_000, bounds, -1.0),
+            None,
+            "x 出画布忽略"
+        );
+        assert_eq!(
+            draggable_band_at(true, 48_000, bounds, 301.0),
+            None,
+            "x 出画布忽略"
+        );
     }
 
     #[test]

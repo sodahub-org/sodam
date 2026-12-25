@@ -1484,28 +1484,20 @@ impl Root {
     ///
     /// 关闭态、旁路段、x 落在画布外都不开始；按下时捕获画布位置，拖动中只用它。
     pub(crate) fn begin_eq_drag(&mut self, x: f32, y: f32) {
-        if !self.settings.eq.enabled {
-            return;
-        }
         let Some(bounds) = self.eq_bounds.lock().ok().and_then(|value| *value) else {
             return;
         };
-        let left = f32::from(bounds.left());
-        let top = f32::from(bounds.top());
-        let width = f32::from(bounds.size.width);
-        let height = f32::from(bounds.size.height);
-        let Some(band) = crate::ui::eq::band_at_x(x, left, width) else {
+        let sample_rate = self.engine.eq_snapshot().decoder_sample_rate;
+        let Some(band) =
+            crate::ui::eq::draggable_band_at(self.settings.eq.enabled, sample_rate, bounds, x)
+        else {
             return;
         };
-        let sample_rate = self.engine.eq_snapshot().decoder_sample_rate;
-        if !crate::ui::eq::band_draggable(self.settings.eq.enabled, sample_rate, band) {
-            return;
-        }
         self.eq_drag_bounds = Some(bounds);
         self.eq_drag_band = Some(band);
         self.eq_drag.begin(std::time::Instant::now());
         self.wake_heartbeat();
-        let db = crate::ui::eq::gain_at_y(y, top, height);
+        let db = crate::ui::eq::gain_at_bounds(bounds, y);
         self.set_eq_band(band, db);
     }
 
@@ -1628,12 +1620,8 @@ impl Root {
         }
         if self.eq_drag.scrubbing() {
             if let (Some(bounds), Some(band)) = (self.eq_drag_bounds, self.eq_drag_band) {
-                let left = f32::from(bounds.left());
-                let top = f32::from(bounds.top());
-                let width = f32::from(bounds.size.width);
-                let height = f32::from(bounds.size.height);
-                if crate::ui::eq::band_at_x(x, left, width).is_some() {
-                    let db = crate::ui::eq::gain_at_y(y, top, height);
+                if crate::ui::eq::x_in_bounds(bounds, x) {
+                    let db = crate::ui::eq::gain_at_bounds(bounds, y);
                     if self.set_eq_band(band, db) {
                         changed = true;
                     }
@@ -1700,8 +1688,18 @@ impl Root {
             .lock()
             .ok()
             .and_then(|value| *value);
+        let eq_bounds = self.eq_bounds.lock().ok().and_then(|value| *value);
         let eq = if self.nav == Nav::Settings {
-            self.eq_bounds.lock().ok().and_then(|value| *value)
+            let sample_rate = self.engine.eq_snapshot().decoder_sample_rate;
+            eq_bounds.filter(|bounds| {
+                crate::ui::eq::draggable_band_at(
+                    self.settings.eq.enabled,
+                    sample_rate,
+                    *bounds,
+                    f32::from(pos.x),
+                )
+                .is_some()
+            })
         } else {
             None
         };
@@ -9067,6 +9065,21 @@ mod queue_switch_callback_tests {
         std::env::temp_dir().join(format!("sodam-test-config-{}", std::process::id()))
     }
 
+    /// 把一次性回执 future 轮询到完成（只用来等设置写队列刷尾）。
+    fn block_on<F: std::future::Future>(future: F) -> F::Output {
+        use std::task::{Context, Poll};
+
+        let waker = std::task::Waker::noop();
+        let mut cx = Context::from_waker(waker);
+        let mut future = std::pin::pin!(future);
+        loop {
+            if let Poll::Ready(value) = future.as_mut().poll(&mut cx) {
+                return value;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+    }
+
     /// 环境操作全部集中在 ctor：测试线程起来之前，全进程没有并发读者，
     /// 这是唯一能安全改环境的时刻。
     ///
@@ -9730,6 +9743,98 @@ mod queue_switch_callback_tests {
             assert!(!root.eq_drag.scrubbing());
             assert!(!root.eq_drag.unsaved());
             assert!(!root.abort_eq_drag());
+        });
+    }
+
+    #[gpui::test]
+    async fn finish_and_abort_eq_drag_save_to_disk(cx: &mut TestAppContext) {
+        let dir = sandbox_dir().join("eq-drag-save-test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.json");
+        std::fs::write(&path, r#"{"signer_url":"http://127.0.0.1:1","cookie":""}"#).unwrap();
+        let root = cx.new(|cx| {
+            Root::build(
+                cx,
+                path.clone(),
+                sodam_core::audio::PlaybackEngine::with_no_device,
+            )
+        });
+        theme::set_theme(ThemeKind::Dark);
+        cx.update_entity(&root, |root, _cx| {
+            slider_test_bounds(&root.eq_bounds, 0.0, 100.0, 300.0, 180.0);
+            assert!(root.settings.eq.select_builtin("rock").is_some());
+            root.settings.eq.enabled = true;
+            root.engine.set_eq(&root.settings.eq);
+
+            root.begin_eq_drag(150.0, 190.0);
+            assert!(root.eq_drag.unsaved());
+            assert!(root.finish_eq_drag());
+            block_on(root.settings_writer.flush());
+            let saved = sodam_core::config::load_for_startup(&path).settings;
+            assert_eq!(saved.eq.bands[5], 0.0, "松手收尾要把拖动值落盘");
+            assert_eq!(saved.eq.preset, "custom");
+
+            let y = crate::ui::eq::y_for_gain(-2.0, 100.0, 180.0);
+            root.begin_eq_drag(150.0, y);
+            assert!(root.eq_drag.unsaved());
+            assert!(root.abort_eq_drag());
+            block_on(root.settings_writer.flush());
+            let saved = sodam_core::config::load_for_startup(&path).settings;
+            assert_eq!(saved.eq.bands[5], -2.0, "打断收尾也要把当前值落盘");
+        });
+        drop(root);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[gpui::test]
+    async fn eq_drag_idle_flush_marks_unsaved_clean(cx: &mut TestAppContext) {
+        let root = open_root(cx);
+        cx.update_entity(&root, |root, _cx| {
+            slider_test_bounds(&root.eq_bounds, 0.0, 100.0, 300.0, 180.0);
+            assert!(root.settings.eq.select_builtin("rock").is_some());
+            root.settings.eq.enabled = true;
+            root.engine.set_eq(&root.settings.eq);
+            root.begin_eq_drag(150.0, 190.0);
+            assert!(root.eq_drag.unsaved());
+            let now = std::time::Instant::now();
+            assert!(
+                !root
+                    .eq_drag
+                    .flush_due(now + std::time::Duration::from_millis(100)),
+                "才 100ms，不落盘"
+            );
+            assert!(
+                root.eq_drag
+                    .flush_due(now + std::time::Duration::from_millis(600)),
+                "停手够久补一次落盘"
+            );
+            assert!(!root.eq_drag.unsaved(), "补落盘后不再算待落盘");
+            assert!(root.eq_drag.scrubbing(), "补落盘不结束手势");
+            root.finish_eq_drag();
+        });
+    }
+
+    #[gpui::test]
+    async fn pressing_disabled_eq_canvas_clears_stale_eq_drag(cx: &mut TestAppContext) {
+        let root = open_root(cx);
+        cx.update_entity(&root, |root, cx| {
+            slider_test_bounds(&root.eq_bounds, 0.0, 100.0, 300.0, 180.0);
+            root.nav = Nav::Settings;
+            root.settings.eq.enabled = false;
+            root.eq_drag.begin(std::time::Instant::now());
+            root.eq_drag.touch(std::time::Instant::now());
+            root.eq_drag_band = Some(2);
+            root.eq_drag_bounds = Some(gpui::Bounds {
+                origin: slider_test_point(0.0, 100.0),
+                size: gpui::size(gpui::px(300.0), gpui::px(180.0)),
+            });
+
+            root.on_root_left_press(slider_test_point(150.0, 190.0), cx);
+
+            assert!(!root.eq_drag.scrubbing(), "按关闭态画布要收掉残留 EQ 会话");
+            assert_eq!(root.eq_drag_band, None);
+            assert_eq!(root.eq_drag_bounds, None);
         });
     }
 

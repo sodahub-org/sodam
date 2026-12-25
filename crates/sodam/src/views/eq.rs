@@ -62,7 +62,7 @@ pub(crate) fn section(root: &mut Root, cx: &mut Context<Root>) -> AnyElement {
         .eq_drag_band
         .filter(|_| root.eq_drag.scrubbing())
         .map(|band| {
-            let label = BAND_LABELS[band].to_string();
+            let label = BAND_LABELS.get(band).copied().unwrap_or("").to_string();
             let gain = root.settings.eq.bands.0.get(band).copied().unwrap_or(0.0);
             root.localized("{} 段增益 {}", &[label, format_gain_readout(gain)])
         });
