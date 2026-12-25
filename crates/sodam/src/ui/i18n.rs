@@ -474,6 +474,44 @@ impl Language {
             "电子" => "Electronic",
             "高音增强" => "Treble Boost",
             "自定义预设 {}" => "Custom preset {}",
+            "音效" => "Audio Effects",
+            "均衡器" => "Equalizer",
+            "调整播放时的声音风格，不改变音质档位" => {
+                "Shape the sound during playback; doesn't change the audio quality tier."
+            }
+            "开启均衡器" => "Enable Equalizer",
+            "关闭或平直时 EQ 不改变样本" => {
+                "When off or flat, the EQ doesn't change the samples."
+            }
+            "恢复平直" => "Reset to Flat",
+            "只把当前 10 段归零，保留开关状态和自定义预设" => {
+                "Resets the 10 bands to flat; keeps the switch state and custom presets."
+            }
+            "均衡器已关闭" => "Equalizer is off.",
+            "自定义（未保存）" => "Custom (unsaved)",
+            "当前曲目自动前级 {}" => "Current track auto preamp: {}",
+            "自动前级按当前曲线峰值预留 1 dB 余量，降低削波风险" => {
+                "Auto preamp reserves 1 dB headroom above the current curve peak to reduce clipping risk."
+            }
+            "曲线按 48 kHz 参考采样率示意" => "Curve shown at 48 kHz reference (schematic).",
+            "竖条是各段增益，曲线是合成频响" => {
+                "Bars are band gains; the curve is the combined response."
+            }
+            "当前采样率下 {} 段不生效" => "{} bands are inactive at the current sample rate.",
+            "曲线超出 ±12 dB 显示范围" => "Curve exceeds the ±12 dB display range.",
+            "已开启均衡器" => "Equalizer on",
+            "已关闭均衡器（曲线保留）" => "Equalizer off (curve kept)",
+            "已切换到预设：{}" => "Switched to preset: {}",
+            "已开启均衡器并切换到预设：{}" => "Equalizer on; switched to preset: {}",
+            "已切换到预设：{}（未保存的修改已丢弃）" => {
+                "Switched to preset: {} (unsaved changes discarded)"
+            }
+            "已开启均衡器并切换到预设：{}（未保存的修改已丢弃）" => {
+                "Equalizer on; switched to preset: {} (unsaved changes discarded)"
+            }
+            "已恢复平直" => "Reset to flat",
+            "已恢复平直（均衡器仍关闭）" => "Reset to flat (equalizer still off)",
+            "当前已是平直" => "Already flat",
             "音质：从下一首生效" => "Quality: applies from the next track",
             "已降档：所选 {}，实际 {}" => "Lower tier than selected: chose {}, got {}",
             "高于所选：所选 {}，实际 {}" => "Higher tier than selected: chose {}, got {}",
@@ -1292,13 +1330,41 @@ mod tests {
         }
     }
 
+    /// EQ 相关文案 key 清单：只给不夸大守卫用；预设标签守卫单独查 `CUSTOM_PRESET_LABEL_KEY`。
+    const EQ_COPY_KEYS: &[&str] = &[
+        "音效",
+        "均衡器",
+        "调整播放时的声音风格，不改变音质档位",
+        "开启均衡器",
+        "关闭或平直时 EQ 不改变样本",
+        "恢复平直",
+        "只把当前 10 段归零，保留开关状态和自定义预设",
+        "均衡器已关闭",
+        "自定义（未保存）",
+        "当前曲目自动前级 {}",
+        "自动前级按当前曲线峰值预留 1 dB 余量，降低削波风险",
+        "曲线按 48 kHz 参考采样率示意",
+        "竖条是各段增益，曲线是合成频响",
+        "当前采样率下 {} 段不生效",
+        "曲线超出 ±12 dB 显示范围",
+        "已开启均衡器",
+        "已关闭均衡器（曲线保留）",
+        "已切换到预设：{}",
+        "已开启均衡器并切换到预设：{}",
+        "已切换到预设：{}（未保存的修改已丢弃）",
+        "已开启均衡器并切换到预设：{}（未保存的修改已丢弃）",
+        "已恢复平直",
+        "已恢复平直（均衡器仍关闭）",
+        "当前已是平直",
+    ];
+
     /// EQ 预设显示名来自 `sodam-core::eq` 的单一来源，必须都有英文翻译，
     /// 且模板占位符个数一致。
     #[test]
     fn eq_preset_labels_have_english_entries() {
         use std::collections::BTreeSet;
 
-        use sodam_core::eq::{preset_label_key, BUILTIN_PRESETS, CUSTOM_PRESET_LABEL_KEY};
+        use sodam_core::eq::{BUILTIN_PRESETS, CUSTOM_PRESET_LABEL_KEY};
 
         let mut ids = BTreeSet::new();
         let mut keys = BTreeSet::new();
@@ -1308,12 +1374,6 @@ mod tests {
                 keys.insert(preset.label_key),
                 "预设文案 key 重复：{}",
                 preset.label_key
-            );
-            assert_eq!(
-                preset_label_key(preset.id),
-                Some(preset.label_key),
-                "preset_label_key 与 BUILTIN_PRESETS 不一致：{}",
-                preset.id
             );
             let english = Language::english_text(preset.label_key)
                 .unwrap_or_else(|| panic!("英文词典缺少预设文案：{}", preset.label_key));
@@ -1327,6 +1387,124 @@ mod tests {
         let english = Language::english_text(key).expect("英文词典缺少自定义预设模板");
         assert_ne!(english, key);
         assert_eq!(key.matches("{}").count(), english.matches("{}").count());
+    }
+
+    /// EQ 文案不夸大：只扫 EQ 相关 key，不扫全词典（现有「适合 24/96 无损」会误伤）。
+    #[test]
+    fn eq_copy_avoids_overclaiming() {
+        use sodam_core::eq::BUILTIN_PRESETS;
+
+        const FORBIDDEN: &[&str] = &[
+            "无损",
+            "原音",
+            "原声",
+            "Hi-Fi",
+            "发烧",
+            "录音室",
+            "母带",
+            "bit-perfect",
+            "零延迟",
+            "无延迟",
+            "零削波",
+            "绝不削波",
+            "无失真",
+            "高保真",
+            "响度归一化",
+            "音量平衡",
+            "自动音量",
+            "等响",
+            "官方同款",
+            "汽水官方",
+            "云端同步",
+            "恢复默认",
+            "恢复出厂",
+            "旁路",
+            "不影响音质",
+            "实测频响",
+            "增益补偿",
+            "lossless",
+            "zero latency",
+            "no latency",
+            "zero clipping",
+            "never clips",
+            "no distortion",
+            "high fidelity",
+            "loudness normalization",
+            "volume leveling",
+            "auto volume",
+            "equal loudness",
+            "official",
+            "cloud sync",
+            "reset to default",
+            "restore defaults",
+            "factory reset",
+            "bypass",
+            "no impact on quality",
+            "measured response",
+            "gain compensation",
+            "studio",
+            "mastering",
+            "audiophile",
+            "original sound",
+        ];
+
+        let mut keys: Vec<&str> = EQ_COPY_KEYS.to_vec();
+        keys.extend(BUILTIN_PRESETS.iter().map(|preset| preset.label_key));
+        keys.push(sodam_core::eq::CUSTOM_PRESET_LABEL_KEY);
+        for key in keys {
+            let english = Language::english_text(key)
+                .unwrap_or_else(|| panic!("英文词典缺少 EQ 文案：{key}"));
+            let haystack = format!("{key} {english}").to_lowercase();
+            for word in FORBIDDEN {
+                assert!(
+                    !haystack.contains(word.to_lowercase().as_str()),
+                    "EQ 文案不能出现「{word}」：{key} -> {english}"
+                );
+            }
+        }
+    }
+
+    /// `views/eq.rs` 与 `app_actions.rs` 里的 EQ 文案必须登记到 `EQ_COPY_KEYS`，
+    /// 清单里的 key 也必须能在源码里找到调用点，防止漏检和死文案。
+    #[test]
+    fn eq_view_copy_is_registered_in_eq_copy_keys() {
+        let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let eq_view =
+            std::fs::read_to_string(manifest.join("src/views/eq.rs")).expect("读取 views/eq.rs");
+        let actions = std::fs::read_to_string(manifest.join("src/app_actions.rs"))
+            .expect("读取 app_actions.rs");
+        let mut view_keys = literal_keys(&eq_view, ".tr(");
+        view_keys.extend(literal_keys(&eq_view, ".localized("));
+        assert!(
+            !view_keys.is_empty(),
+            "没扫到 views/eq.rs 的文案，扫描逻辑可能已失效"
+        );
+        for key in view_keys {
+            assert!(
+                EQ_COPY_KEYS.contains(&key),
+                "views/eq.rs 的文案未登记到 EQ_COPY_KEYS：{key}"
+            );
+        }
+        let mut action_keys = literal_keys(&actions, ".tr(");
+        action_keys.extend(literal_keys(&actions, ".localized("));
+        for key in action_keys {
+            if ["均衡器", "预设", "平直", "音效"]
+                .iter()
+                .any(|word| key.contains(word))
+            {
+                assert!(
+                    EQ_COPY_KEYS.contains(&key),
+                    "app_actions.rs 的 EQ 文案未登记到 EQ_COPY_KEYS：{key}"
+                );
+            }
+        }
+        for key in EQ_COPY_KEYS {
+            let needle = format!("\"{key}\"");
+            assert!(
+                eq_view.contains(&needle) || actions.contains(&needle),
+                "EQ_COPY_KEYS 里的 key 在源码里没有调用点：{key}"
+            );
+        }
     }
 
     /// 不符文案的模板放在核心层（状态行与档位菜单共用），也必须进词典：

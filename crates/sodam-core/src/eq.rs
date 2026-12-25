@@ -308,11 +308,6 @@ pub fn builtin_preset(id: &str) -> Option<&'static BuiltinPreset> {
     BUILTIN_PRESETS.iter().find(|preset| preset.id == id)
 }
 
-/// 内置预设的中文文案 key（i18n 词典 key）。
-pub fn preset_label_key(id: &str) -> Option<&'static str> {
-    builtin_preset(id).map(|preset| preset.label_key)
-}
-
 fn normalize_custom_name(name: Option<String>) -> Option<String> {
     let name = name?;
     let truncated: String = name.trim().chars().take(MAX_CUSTOM_NAME_CHARS).collect();
@@ -394,13 +389,15 @@ impl EqSettings {
         }
     }
 
-    pub fn select_builtin(&mut self, id: &str) -> bool {
-        let Some(preset) = builtin_preset(id) else {
-            return false;
-        };
+    /// 选中内置预设：复制曲线并记录 preset id。
+    ///
+    /// 未知 id 不改任何状态并返回 `None`；选中时返回预设，调用方可用
+    /// `label_key` 取文案 key。
+    pub fn select_builtin(&mut self, id: &str) -> Option<&'static BuiltinPreset> {
+        let preset = builtin_preset(id)?;
         self.bands = preset.bands;
         self.preset = preset.id.to_string();
-        true
+        Some(preset)
     }
 
     pub fn select_custom(&mut self, id: u32) -> bool {
@@ -688,9 +685,15 @@ impl EqControl {
         (enabled, gains)
     }
 
-    #[cfg(test)]
-    fn load_params(&self) -> (bool, [f64; BAND_COUNT]) {
-        Self::decode_params(self.load_packed())
+    /// 读回控制块里的 `enabled` 与 10 段增益；测试专用，不参与音频链路。
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) fn control_params(&self) -> (bool, [f32; BAND_COUNT]) {
+        let (enabled, gains) = Self::decode_params(self.load_packed());
+        let mut out = [0.0f32; BAND_COUNT];
+        for (slot, gain) in out.iter_mut().zip(gains.iter()) {
+            *slot = *gain as f32;
+        }
+        (enabled, out)
     }
 
     fn next_generation(&self) -> u64 {
@@ -1670,14 +1673,12 @@ mod tests {
             assert_eq!(preset.id, *id);
             assert_eq!(preset.label_key, *label_key);
             assert_eq!(preset.bands, BandGains(*bands));
-            assert_eq!(preset_label_key(preset.id), Some(preset.label_key));
             let found = builtin_preset(preset.id).expect("内置预设应能查到");
             assert_eq!(found.id, preset.id);
             assert_eq!(found.label_key, preset.label_key);
             assert_eq!(found.bands, preset.bands);
         }
         assert_eq!(builtin_preset("unknown"), None);
-        assert_eq!(preset_label_key("unknown"), None);
 
         assert_eq!(
             BAND_FREQUENCIES_HZ,
@@ -2071,14 +2072,14 @@ mod tests {
         assert!(eq.bands[3].is_sign_positive());
 
         let mut eq = EqSettings::default();
-        assert!(eq.select_builtin("rock"));
+        assert!(eq.select_builtin("rock").is_some());
         assert_eq!(eq.preset, "rock");
         assert_eq!(eq.bands, builtin_preset("rock").unwrap().bands);
         let rock_bands = eq.bands;
         eq.set_band(99, 6.0);
         assert_eq!(eq.preset, "rock", "越界不改 preset");
         assert_eq!(eq.bands, rock_bands, "越界不改曲线");
-        assert!(!eq.select_builtin("nope"));
+        assert!(eq.select_builtin("nope").is_none());
         assert_eq!(eq.preset, "rock");
 
         let custom_bands = BandGains([1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]);
@@ -3227,18 +3228,15 @@ mod tests {
             next_custom_id: 2,
         };
         control.set_eq(&eq);
-        let (enabled, gains) = control.load_params();
+        let (enabled, gains) = control.control_params();
         assert!(enabled);
         for (index, expected) in eq.bands.0.iter().enumerate() {
-            assert!(
-                (gains[index] - f64::from(*expected)).abs() < 1e-12,
-                "band {index}"
-            );
+            assert!((gains[index] - *expected).abs() < 1e-6, "band {index}");
         }
         eq.preset = "flat".into();
         eq.custom_presets.clear();
         control.set_eq(&eq);
-        let (enabled, gains_again) = control.load_params();
+        let (enabled, gains_again) = control.control_params();
         assert!(enabled);
         assert_eq!(gains, gains_again);
         control.set_params(
@@ -3256,11 +3254,11 @@ mod tests {
                 11.9,
             ]),
         );
-        let (_, gains) = control.load_params();
-        let expected: [f64; BAND_COUNT] = [12.0, -12.0, 0.5, -0.5, 1.0, -1.0, 0.0, 0.0, 0.0, 12.0];
+        let (_, gains) = control.control_params();
+        let expected: [f32; BAND_COUNT] = [12.0, -12.0, 0.5, -0.5, 1.0, -1.0, 0.0, 0.0, 0.0, 12.0];
         for (index, value) in expected.iter().enumerate() {
             assert!(
-                (gains[index] - *value).abs() < 1e-12,
+                (gains[index] - *value).abs() < 1e-6,
                 "band {index}: {}",
                 gains[index]
             );
@@ -3269,7 +3267,7 @@ mod tests {
             true,
             &BandGains([1e30, -1e30, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]),
         );
-        let (_, gains) = control.load_params();
+        let (_, gains) = control.control_params();
         assert_eq!(gains[0], 12.0, "超大有限增益应钳到 +12 dB 而不是溢出");
         assert_eq!(gains[1], -12.0, "超小有限增益应钳到 -12 dB 而不是溢出");
     }
@@ -3291,10 +3289,10 @@ mod tests {
             done_writer.store(true, Ordering::Release);
         });
         loop {
-            let (enabled, gains) = control.load_params();
+            let (enabled, gains) = control.control_params();
             assert!(enabled);
-            let all_high = gains.iter().all(|gain| (*gain - 12.0).abs() < 1e-12);
-            let all_low = gains.iter().all(|gain| (*gain + 12.0).abs() < 1e-12);
+            let all_high = gains.iter().all(|gain| (*gain - 12.0).abs() < 1e-6);
+            let all_low = gains.iter().all(|gain| (*gain + 12.0).abs() < 1e-6);
             assert!(all_high || all_low, "读到撕裂参数：{gains:?}");
             if done.load(Ordering::Acquire) {
                 break;

@@ -1329,6 +1329,64 @@ impl Root {
         cx.notify();
     }
 
+    /// EQ 设置改动后的统一收尾：推给引擎、落盘、写状态行并重绘。
+    fn commit_eq_change(&mut self, message: impl Into<String>, cx: &mut Context<Self>) {
+        self.engine.set_eq(&self.settings.eq);
+        self.save_settings();
+        self.set_status_text(message);
+        cx.notify();
+    }
+
+    /// 设置页「开启均衡器」开关：只改 `enabled`，保留曲线与预设。
+    pub fn set_eq_enabled(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        self.settings.eq.set_enabled(enabled);
+        let message = if enabled {
+            self.tr("已开启均衡器")
+        } else {
+            self.tr("已关闭均衡器（曲线保留）")
+        };
+        self.commit_eq_change(message, cx);
+    }
+
+    /// 设置页内置预设 chip：复制预设曲线、自动开启均衡器并落盘。
+    pub fn select_eq_builtin(&mut self, id: &str, cx: &mut Context<Self>) {
+        let was_enabled = self.settings.eq.enabled;
+        let was_custom = self.settings.eq.preset == "custom";
+        let Some(preset) = self.settings.eq.select_builtin(id) else {
+            return;
+        };
+        self.settings.eq.set_enabled(true);
+        let label = self.tr(preset.label_key).to_string();
+        let message = match (was_enabled, was_custom) {
+            (true, false) => self.localized("已切换到预设：{}", &[label]),
+            (true, true) => self.localized("已切换到预设：{}（未保存的修改已丢弃）", &[label]),
+            (false, false) => self.localized("已开启均衡器并切换到预设：{}", &[label]),
+            (false, true) => self.localized(
+                "已开启均衡器并切换到预设：{}（未保存的修改已丢弃）",
+                &[label],
+            ),
+        };
+        self.commit_eq_change(message, cx);
+    }
+
+    /// 设置页「恢复平直」：只把当前 10 段归零、`preset = "flat"`，
+    /// 保留开关状态和自定义预设；已经平直时只提示、不改配置。
+    pub fn reset_eq_flat(&mut self, cx: &mut Context<Self>) {
+        if self.settings.eq.preset == "flat" && self.settings.eq.bands.is_all_zero() {
+            self.set_status_text(self.tr("当前已是平直"));
+            cx.notify();
+            return;
+        }
+        let enabled = self.settings.eq.enabled;
+        self.settings.eq.reset_flat();
+        let message = if enabled {
+            self.tr("已恢复平直")
+        } else {
+            self.tr("已恢复平直（均衡器仍关闭）")
+        };
+        self.commit_eq_change(message, cx);
+    }
+
     /// 按比例跳转播放位置（0.0~1.0）。
     pub fn seek_fraction(&mut self, fraction: f32) {
         let snapshot = self.engine.snapshot();
@@ -6273,6 +6331,8 @@ impl Root {
     ///   不断，下一次取流/搜索/上报用新值；Cookie 变更视为换身份；
     /// * 其余（搜索历史、titlebar 等）——随 `settings` 整体替换自然生效。
     fn apply_external_settings(&mut self, mut incoming: Settings, cx: &mut Context<Self>) {
+        // 热重载的 Loaded 分支已在 try_load_from 归一；这里再归一一次，防直接调用或未来新入口传入未归一数据。
+        sodam_core::eq::normalize_eq(&mut incoming.eq);
         let old = self.settings.clone();
 
         // 防回跳：用户正拖着音量滑条时，外部重载不动音量。
@@ -8890,7 +8950,13 @@ mod queue_switch_callback_tests {
         write_sandbox_config();
         // 不接真实音频设备：Windows 上 cpal 的 COM 初始化/析构撞车会让整个测试
         // 进程崩掉（STATUS_ACCESS_VIOLATION）。生产构造走 `Root::new`。
-        let root = cx.new(Root::new_without_audio);
+        let root = cx.new(|cx| {
+            Root::build(
+                cx,
+                Settings::config_path(),
+                sodam_core::audio::PlaybackEngine::with_no_device,
+            )
+        });
         // 构造根视图会按窗口外观把全局主题写掉（生产行为），而 theme.rs 的测试
         // 读的就是这个全局——构造完立刻恢复进程默认值，别让并行的 theme 用例
         // 撞上被改掉的全局。
@@ -9113,6 +9179,220 @@ mod queue_switch_callback_tests {
             }
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
+    }
+
+    fn status_text(root: &Root) -> Option<String> {
+        root.status_line
+            .visible(std::time::Instant::now())
+            .map(str::to_string)
+    }
+
+    fn rock_eq() -> sodam_core::eq::EqSettings {
+        let mut eq = sodam_core::eq::EqSettings::default();
+        assert!(eq.select_builtin("rock").is_some());
+        eq
+    }
+
+    #[gpui::test]
+    async fn eq_toggle_keeps_curve_and_preset(cx: &mut TestAppContext) {
+        let root = open_root(cx);
+        cx.update_entity(&root, |root, cx| {
+            root.language = Language::Chinese;
+            let mut eq = rock_eq();
+            eq.enabled = false;
+            root.settings.eq = eq;
+            root.set_eq_enabled(true, cx);
+            assert!(root.settings.eq.enabled);
+            assert_eq!(root.settings.eq.preset, "rock");
+            assert_eq!(
+                root.settings.eq.bands,
+                sodam_core::eq::builtin_preset("rock").unwrap().bands
+            );
+            assert_eq!(
+                root.engine.eq_control_params(),
+                (root.settings.eq.enabled, root.settings.eq.bands.0)
+            );
+            assert_eq!(status_text(root).as_deref(), Some("已开启均衡器"));
+
+            root.set_eq_enabled(false, cx);
+            assert!(!root.settings.eq.enabled);
+            assert_eq!(root.settings.eq.preset, "rock", "关闭只改开关，保留预设");
+            assert_eq!(
+                root.settings.eq.bands,
+                sodam_core::eq::builtin_preset("rock").unwrap().bands,
+                "关闭只改开关，保留曲线"
+            );
+            assert_eq!(
+                root.engine.eq_control_params(),
+                (root.settings.eq.enabled, root.settings.eq.bands.0)
+            );
+            assert_eq!(
+                status_text(root).as_deref(),
+                Some("已关闭均衡器（曲线保留）")
+            );
+        });
+    }
+
+    #[gpui::test]
+    async fn eq_builtin_chips_auto_enable_including_flat(cx: &mut TestAppContext) {
+        let root = open_root(cx);
+        cx.update_entity(&root, |root, cx| {
+            root.language = Language::Chinese;
+            root.settings.eq = sodam_core::eq::EqSettings::default();
+            root.select_eq_builtin("flat", cx);
+            assert!(root.settings.eq.enabled, "平直 chip 也要自动开启");
+            assert_eq!(root.settings.eq.preset, "flat");
+            assert!(root.settings.eq.bands.is_all_zero());
+            assert_eq!(
+                root.engine.eq_control_params(),
+                (root.settings.eq.enabled, root.settings.eq.bands.0)
+            );
+            assert_eq!(
+                status_text(root).as_deref(),
+                Some("已开启均衡器并切换到预设：平直")
+            );
+
+            root.settings.eq = sodam_core::eq::EqSettings::default();
+            root.select_eq_builtin("rock", cx);
+            assert!(root.settings.eq.enabled);
+            assert_eq!(root.settings.eq.preset, "rock");
+            assert_eq!(
+                root.settings.eq.bands,
+                sodam_core::eq::builtin_preset("rock").unwrap().bands
+            );
+            assert_eq!(
+                root.engine.eq_control_params(),
+                (root.settings.eq.enabled, root.settings.eq.bands.0)
+            );
+            assert_eq!(
+                status_text(root).as_deref(),
+                Some("已开启均衡器并切换到预设：摇滚")
+            );
+
+            root.select_eq_builtin("pop", cx);
+            assert_eq!(root.settings.eq.preset, "pop");
+            assert_eq!(status_text(root).as_deref(), Some("已切换到预设：流行"));
+
+            root.settings.eq.preset = "custom".to_string();
+            root.select_eq_builtin("jazz", cx);
+            assert_eq!(root.settings.eq.preset, "jazz");
+            assert_eq!(
+                status_text(root).as_deref(),
+                Some("已切换到预设：爵士（未保存的修改已丢弃）")
+            );
+
+            root.settings.eq.enabled = false;
+            root.settings.eq.preset = "custom".to_string();
+            root.select_eq_builtin("electronic", cx);
+            assert!(root.settings.eq.enabled);
+            assert_eq!(root.settings.eq.preset, "electronic");
+            assert_eq!(
+                status_text(root).as_deref(),
+                Some("已开启均衡器并切换到预设：电子（未保存的修改已丢弃）")
+            );
+        });
+    }
+
+    #[gpui::test]
+    async fn eq_reset_flat_keeps_switch_and_custom_presets(cx: &mut TestAppContext) {
+        let root = open_root(cx);
+        cx.update_entity(&root, |root, cx| {
+            root.language = Language::Chinese;
+            let custom = sodam_core::eq::CustomPreset {
+                id: 1,
+                name: None,
+                bands: sodam_core::eq::BandGains([
+                    1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+                ]),
+            };
+            let mut eq = rock_eq();
+            eq.enabled = true;
+            eq.custom_presets = vec![custom.clone()];
+            eq.next_custom_id = 2;
+            root.settings.eq = eq;
+            root.reset_eq_flat(cx);
+            assert_eq!(root.settings.eq.preset, "flat");
+            assert!(root.settings.eq.bands.is_all_zero());
+            assert!(root.settings.eq.enabled, "恢复平直保留开关");
+            assert_eq!(
+                root.settings.eq.custom_presets,
+                vec![custom],
+                "恢复平直保留自定义预设"
+            );
+            assert_eq!(
+                root.engine.eq_control_params(),
+                (root.settings.eq.enabled, root.settings.eq.bands.0)
+            );
+            assert_eq!(status_text(root).as_deref(), Some("已恢复平直"));
+
+            root.reset_eq_flat(cx);
+            assert_eq!(status_text(root).as_deref(), Some("当前已是平直"));
+
+            let mut eq = rock_eq();
+            eq.enabled = false;
+            root.settings.eq = eq;
+            root.reset_eq_flat(cx);
+            assert!(!root.settings.eq.enabled, "关闭态恢复平直仍保持关闭");
+            assert_eq!(root.settings.eq.preset, "flat");
+            assert!(root.settings.eq.bands.is_all_zero());
+            assert_eq!(
+                status_text(root).as_deref(),
+                Some("已恢复平直（均衡器仍关闭）")
+            );
+        });
+    }
+
+    #[gpui::test]
+    async fn apply_external_settings_normalizes_and_syncs_eq(cx: &mut TestAppContext) {
+        let root = open_root(cx);
+        cx.update_entity(&root, |root, cx| {
+            let mut incoming = root.settings.clone();
+            incoming.eq = sodam_core::eq::EqSettings {
+                enabled: true,
+                preset: "ROCK".to_string(),
+                bands: sodam_core::eq::BandGains([0.0; 10]),
+                ..Default::default()
+            };
+            root.apply_external_settings(incoming, cx);
+            assert_eq!(root.settings.eq.preset, "rock");
+            assert_eq!(
+                root.settings.eq.bands,
+                sodam_core::eq::builtin_preset("rock").unwrap().bands
+            );
+            assert!(root.settings.eq.enabled);
+            assert_eq!(
+                root.engine.eq_control_params(),
+                (root.settings.eq.enabled, root.settings.eq.bands.0)
+            );
+        });
+    }
+
+    #[gpui::test]
+    async fn root_build_pushes_saved_eq_to_engine(cx: &mut TestAppContext) {
+        let dir = sandbox_dir().join("eq-build-test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.json");
+        std::fs::write(
+            &path,
+            r#"{"signer_url":"http://127.0.0.1:1","cookie":"","eq":{"enabled":true,"preset":"rock","bands":[0,0,0,0,0,0,0,0,0,0]}}"#,
+        )
+        .unwrap();
+        let root =
+            cx.new(|cx| Root::build(cx, path, sodam_core::audio::PlaybackEngine::with_no_device));
+        theme::set_theme(ThemeKind::Dark);
+        cx.update_entity(&root, |root, _cx| {
+            let (enabled, gains) = root.engine.eq_control_params();
+            assert!(enabled, "启动时要把 enabled 推给引擎");
+            assert_eq!(
+                gains,
+                sodam_core::eq::builtin_preset("rock").unwrap().bands.0,
+                "启动时要把归一后的曲线推给引擎"
+            );
+            assert_eq!(root.settings.eq.preset, "rock");
+        });
+        drop(root);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// 一次性弹窗焦点标记：打开置位、取消/关闭复位；漏一处就会出现「弹窗开着但 Esc 收不到」。

@@ -222,12 +222,12 @@ fn start_tray_service(
                         tray_probe.engine_snapshot();
                         let snapshot = root.engine.snapshot();
                         let track = root.queue.current();
-                        let title = if snapshot.track_id.is_empty() {
+                        let title = if !snapshot.has_track() {
                             "SodaM".to_string()
                         } else {
                             snapshot.title.clone()
                         };
-                        let subtitle = if snapshot.track_id.is_empty() {
+                        let subtitle = if !snapshot.has_track() {
                             root.tr("就绪").to_string()
                         } else {
                             track.map(|track| track.artist.clone()).unwrap_or_default()
@@ -237,7 +237,7 @@ fn start_tray_service(
                             title,
                             subtitle,
                             playing: snapshot.playing,
-                            has_track: !snapshot.track_id.is_empty(),
+                            has_track: snapshot.has_track(),
                             cover_path: track.and_then(|track| root.cover_of(&track.cover)),
                         });
                         media::NowPlaying {

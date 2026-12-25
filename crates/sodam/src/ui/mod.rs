@@ -5,6 +5,7 @@ use gpui::{div, px, svg, AnyElement};
 
 pub mod artwork;
 pub mod cover_cache;
+pub mod eq;
 pub mod i18n;
 pub mod icons;
 pub mod message;

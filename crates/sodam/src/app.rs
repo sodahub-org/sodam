@@ -870,6 +870,8 @@ pub struct Root {
     pub(crate) env_cookie_opted_out: bool,
     /// 音量滑条的拖动会话：拖动中不排落盘，停手或松手时补一次；期间外部重载不回弹音量。
     pub(crate) volume_drag: sodam_core::drag_session::DragSession,
+    /// 设置页 EQ 响应曲线缓存：按 `(bands, sample_rate)` 缓存 128 个点，避免每帧重算。
+    pub(crate) eq_curve_cache: crate::ui::eq::EqCurveCache,
     /// 进度条的拖动会话：只有从进度条上按下的拖动才更新预览，松手提交一次 seek。
     pub(crate) progress_drag: sodam_core::drag_session::DragSession,
     /// 窗口激活状态观察句柄：窗口失焦时收尾滑条拖动。每个新窗口打开时重挂一次。
@@ -906,22 +908,15 @@ impl ConfigPollRequest {
 impl Root {
     /// 构造根视图：加载配置、建立会话、恢复播放模式并起心跳。
     pub fn new(cx: &mut Context<Self>) -> Self {
-        Self::build(cx, PlaybackEngine::with_volume)
+        Self::build(cx, Settings::config_path(), PlaybackEngine::with_volume)
     }
 
-    /// 测试用构造：不接真实音频设备。
-    ///
-    /// Windows 上 cpal 的 COM 初始化/析构在进程退出时撞车，会把整个测试进程带走
-    /// （STATUS_ACCESS_VIOLATION）。core 的音频单测早就在走同一个注入缝
-    /// （`PlaybackEngine::with_output`），这次把它收成公开的 `with_no_device`，
-    /// 应用层测试用它。
-    #[cfg(test)]
-    pub fn new_without_audio(cx: &mut Context<Self>) -> Self {
-        Self::build(cx, PlaybackEngine::with_no_device)
-    }
-
-    fn build(cx: &mut Context<Self>, make_engine: impl FnOnce(f32) -> PlaybackEngine) -> Self {
-        let config_path = Settings::config_path();
+    /// 带配置路径与引擎工厂的内部构造。
+    pub(crate) fn build(
+        cx: &mut Context<Self>,
+        config_path: PathBuf,
+        make_engine: impl FnOnce(f32) -> PlaybackEngine,
+    ) -> Self {
         // 安全加载：坏文件绝不覆盖。备份可用就从备份继续、坏文件改名保留并告诉
         // 用户在哪；否则默认值启动并提示出错的大致位置。恢复编排收在领域层（#185）。
         // 读盘阶段只做内存修正，备份 / 回存 / 隔离改名全部交给写队列在后台做（#191）。
@@ -1240,6 +1235,7 @@ impl Root {
             config_poll_busy: false,
             env_cookie_opted_out: false,
             volume_drag: sodam_core::drag_session::DragSession::default(),
+            eq_curve_cache: crate::ui::eq::EqCurveCache::default(),
             progress_drag: sodam_core::drag_session::DragSession::default(),
             activation_sub: None,
             settings_writer,

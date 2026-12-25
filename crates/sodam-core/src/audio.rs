@@ -94,6 +94,11 @@ pub struct PlaybackSnapshot {
 }
 
 impl PlaybackSnapshot {
+    /// 当前快照是否已有曲目身份。
+    pub fn has_track(&self) -> bool {
+        !self.track_id.is_empty()
+    }
+
     /// 播放进度比例（0.0~1.0），时长未知时返回 0。
     pub fn progress_fraction(&self) -> f32 {
         if self.duration_seconds <= 0.0 {
@@ -324,6 +329,14 @@ impl PlaybackEngine {
             .unwrap_or_default()
     }
 
+    /// 当前是否已有曲目身份；渲染路径判空用，不克隆 `track_id`。
+    pub fn has_track(&self) -> bool {
+        self.snapshot
+            .lock()
+            .map(|snap| snap.has_track())
+            .unwrap_or(false)
+    }
+
     /// 播放一个**已经下载并解密**到本地的文件。
     /// 装载并播放：`quality` 是这次实际拉到的流音质（显示用）。
     pub fn load(&self, track: TrackItem, cached: CachedTrack) -> u64 {
@@ -418,6 +431,13 @@ impl PlaybackEngine {
     /// 无锁、不进 `PlaybackSnapshot`。
     pub fn eq_snapshot(&self) -> EqSnapshot {
         self.eq.snapshot()
+    }
+
+    /// 测试专用：读回控制块里的 `enabled` 与 10 段增益，确认 `set_eq` 已推入。
+    #[cfg(any(test, feature = "test-support"))]
+    #[doc(hidden)]
+    pub fn eq_control_params(&self) -> (bool, [f32; crate::eq::BAND_COUNT]) {
+        self.eq.control_params()
     }
 
     /// 输出方式/采样率变化后重建音频输出；音频线程会复用当前续播点。

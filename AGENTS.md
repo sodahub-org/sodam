@@ -38,8 +38,8 @@ crates/sodam/src/        GPUI 应用
   app_search.rs          搜索、艺人页、专辑页动作
   app_text.rs            搜索框编辑键的 actions、键位绑定与处理器
   tray.rs                StatusNotifier 托盘
-  ui/                    theme、sidebar、player_bar、artwork、icons、i18n、text_field
-  views/                 Discover、Scenes、Search、Artist、Album、Library、Lyrics、Settings
+  ui/                    theme、sidebar、player_bar、artwork、icons、i18n、text_field、eq（EQ 曲线与 canvas）
+  views/                 Discover、Scenes、Search、Artist、Album、Library、Lyrics、Settings、eq（设置页音效分区）
 docs/ARCHITECTURE.md     架构与线程模型
 docs/ROADMAP.md          当前状态与剩余工作
 docs/UI-SPEC.md          UI 约束与主题规范

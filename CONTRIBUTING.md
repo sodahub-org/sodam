@@ -36,6 +36,7 @@ scripts/run.sh     # 启动 GUI（带 MemoryMax 护栏）
 - 编译时不跑 GUI，跑 GUI 时不编译；
 - 卡顿时先看 `journalctl -k | grep -iE "drm|flip_done|oom"`。
 - Linux 原生 PipeWire 真机用例：`cargo test -p sodam-core --features pipewire pipewire_ -- --ignored`（`sodam-core` 默认不启用 `pipewire` feature，不带 `--features pipewire` 时这两个 `#[ignore]` 用例会被整个 cfg 掉）。
+- `sodam-core` 的 `test-support` feature 只给 `sodam` 测试读回 EQ 控制块，不是对外契约；默认构建不启用。
 
 ## 代码结构
 

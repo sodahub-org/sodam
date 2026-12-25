@@ -85,7 +85,9 @@ pending_track（正在装载的新歌）
 保证 `preset` 与 `bands` 一致（内置 id 或存在的 `custom:<id>` 以预设曲线为准，`custom`
 或未知值保留手改曲线）；归一化改动不计入 `needs_write_back`，避免热重载写盘循环。
 热重载走 `try_load_from`，外部改 `eq` 同样归一后生效；启动加载（含备份恢复与默认值
-回退）也先归一，内存与后续写盘口径一致。
+回退）也先归一，内存与后续写盘口径一致。启动时 `Root::build` 在 `make_engine` 后、首次
+`engine.load` 前调用 `engine.set_eq(&settings.eq)`；热重载在 `apply_external_settings`
+入口先 `normalize_eq`，`old.eq != incoming.eq` 时再 `engine.set_eq(&incoming.eq)`。
 
 ## 线程与异步
 
