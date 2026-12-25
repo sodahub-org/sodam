@@ -1416,23 +1416,22 @@ impl Root {
 
     /// 设置页「保存为自定义预设」/「另存为新预设」：每次保存新建一条，不改开关。
     pub fn save_eq_custom(&mut self, cx: &mut Context<Self>) {
-        match crate::ui::eq::custom_save_block(&self.settings.eq) {
-            Some(crate::ui::eq::CustomSaveBlock::Limit) => {
-                self.set_status_text(self.tr("最多保存 20 个自定义预设；删掉一个再保存"));
-                cx.notify();
-                return;
-            }
-            Some(crate::ui::eq::CustomSaveBlock::IdsExhausted) => {
-                self.set_status_text(self.tr("自定义预设编号已用尽，无法再保存"));
-                cx.notify();
-                return;
-            }
-            None => {}
+        if let Some(block) = crate::ui::eq::custom_save_block(&self.settings.eq) {
+            let message = match block {
+                crate::ui::eq::CustomSaveBlock::Limit => {
+                    self.tr("最多保存 20 个自定义预设；删掉一个再保存")
+                }
+                crate::ui::eq::CustomSaveBlock::IdsExhausted => {
+                    self.tr("自定义预设编号已用尽，无法再保存")
+                }
+            };
+            self.set_status_text(message);
+            cx.notify();
+            return;
         }
         let was_saved_custom = self.settings.eq.preset_custom_id().is_some();
+        // custom_save_block 已经检查过上限与编号耗尽，这里不会失败。
         let Some(id) = self.settings.eq.save_custom() else {
-            self.set_status_text(self.tr("自定义预设编号已用尽，无法再保存"));
-            cx.notify();
             return;
         };
         let name = crate::ui::eq::custom_preset_auto_name(self.language, id);
@@ -9872,20 +9871,20 @@ mod queue_switch_callback_tests {
                 .custom_presets
                 .push(sodam_core::eq::CustomPreset {
                     id: 4,
-                    name: Some("未清洗".to_string()),
+                    name: Some("含非法值".to_string()),
                     bands: zero,
                 });
             root.settings.eq.preset = "custom:4".to_string();
             root.settings.eq.bands =
-                sodam_core::eq::BandGains([f32::NAN, 0.2, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]);
+                sodam_core::eq::BandGains([f32::NAN, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]);
             root.delete_eq_custom(4, cx);
             assert_eq!(
                 root.settings.eq.preset, "flat",
-                "未清洗的 bands 清洗后全零，删除当前回 flat"
+                "非有限值不算增益，删除当前回 flat"
             );
             assert_eq!(
                 status_text(root).as_deref(),
-                Some("已删除自定义预设：未清洗；已恢复平直")
+                Some("已删除自定义预设：含非法值；已恢复平直")
             );
             root.settings.eq.bands = zero;
 

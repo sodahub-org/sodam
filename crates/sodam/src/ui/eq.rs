@@ -259,11 +259,6 @@ pub(crate) fn custom_save_block(eq: &EqSettings) -> Option<CustomSaveBlock> {
     }
 }
 
-/// 保存按钮是否该置灰。
-pub(crate) fn custom_save_blocked(eq: &EqSettings) -> bool {
-    custom_save_block(eq).is_some()
-}
-
 /// 自动前级 / 读数格式：0.1 dB 取整，负数用 U+2212，`-0.0 → 0.0`。
 pub(crate) fn format_db(value: f32) -> String {
     format_db_with_sign(value, false)
@@ -1055,28 +1050,24 @@ mod tests {
     }
 
     #[test]
-    fn custom_save_blocked_checks_count_then_exhausted_ids() {
+    fn custom_save_block_checks_count_then_exhausted_ids() {
         let mut eq = EqSettings::default();
         assert_eq!(custom_save_block(&eq), None);
-        assert!(!custom_save_blocked(&eq));
         for _ in 0..MAX_CUSTOM_PRESETS {
             assert!(eq.save_custom().is_some());
         }
         assert_eq!(custom_save_block(&eq), Some(CustomSaveBlock::Limit));
-        assert!(custom_save_blocked(&eq), "满 20 条置灰");
 
         let mut exhausted = EqSettings {
             next_custom_id: u32::MAX,
             ..EqSettings::default()
         };
-        assert_eq!(custom_save_block(&exhausted), None);
-        assert!(!custom_save_blocked(&exhausted), "还能分配一次 u32::MAX");
+        assert_eq!(custom_save_block(&exhausted), None, "还能分配一次 u32::MAX");
         assert_eq!(exhausted.save_custom(), Some(u32::MAX));
         assert_eq!(
             custom_save_block(&exhausted),
             Some(CustomSaveBlock::IdsExhausted)
         );
-        assert!(custom_save_blocked(&exhausted), "编号耗尽置灰");
 
         let mut both = EqSettings::default();
         for _ in 0..MAX_CUSTOM_PRESETS {

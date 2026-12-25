@@ -4,7 +4,7 @@
 use super::settings::{badge_pill, hint_line, small_button, small_button_blocked};
 use super::*;
 use crate::ui::eq::{
-    band_opacity, bypassed_bands, canvas_box, custom_preset_display_name, custom_save_blocked,
+    band_opacity, bypassed_bands, canvas_box, custom_preset_display_name, custom_save_block,
     format_gain_readout, preamp_display, preset_summary, shows_unsaved_custom_pill,
     visible_custom_presets, CUSTOM_PRESET_PREVIEW_LIMIT,
 };
@@ -184,7 +184,7 @@ pub(crate) fn section(root: &mut Root, cx: &mut Context<Root>) -> AnyElement {
     } else {
         root.tr("保存为自定义预设")
     };
-    let save_button = if custom_save_blocked(eq) {
+    let save_button = if custom_save_block(eq).is_some() {
         small_button_blocked("eq-save-custom", save_label.to_string())
     } else {
         small_button("eq-save-custom", save_label.to_string())

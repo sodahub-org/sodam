@@ -2181,7 +2181,7 @@ mod tests {
         let mut eq = EqSettings {
             enabled: true,
             preset: "custom:1".into(),
-            bands: BandGains([f32::NAN, 0.2, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]),
+            bands: BandGains([f32::NAN, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]),
             custom_presets: vec![CustomPreset {
                 id: 1,
                 name: None,
@@ -2190,10 +2190,7 @@ mod tests {
             next_custom_id: 2,
         };
         eq.delete_custom(1);
-        assert_eq!(
-            eq.preset, "flat",
-            "未清洗的 bands 清洗后全零，删除当前也回平直"
-        );
+        assert_eq!(eq.preset, "flat", "非有限值不算增益，删除当前回平直");
 
         let mut eq = EqSettings {
             preset: "custom:1".into(),

@@ -1431,21 +1431,21 @@ mod tests {
         assert_eq!(key.matches("{}").count(), english.matches("{}").count());
     }
 
-    /// 上限文案里的 20 是写死的：常量改了要让测试提醒同步文案。
+    /// 上限文案里的数字必须和 `MAX_CUSTOM_PRESETS` 对得上：常量改了要让测试提醒同步文案。
     #[test]
     fn eq_custom_preset_limit_copy_matches_core_constant() {
         use sodam_core::eq::MAX_CUSTOM_PRESETS;
 
-        assert_eq!(
-            MAX_CUSTOM_PRESETS, 20,
-            "MAX_CUSTOM_PRESETS 改了要同步上限文案（已保存 {{}} / 20、最多保存 20 个…）"
-        );
+        let limit = MAX_CUSTOM_PRESETS.to_string();
         for key in ["已保存 {} / 20", "最多保存 20 个自定义预设；删掉一个再保存"]
         {
             let english = Language::english_text(key)
                 .unwrap_or_else(|| panic!("英文词典缺少上限文案：{key}"));
-            assert!(key.contains("20"), "中文上限文案要写 20：{key}");
-            assert!(english.contains("20"), "英文上限文案要写 20：{english}");
+            assert!(key.contains(&limit), "中文上限文案要写 {limit}：{key}");
+            assert!(
+                english.contains(&limit),
+                "英文上限文案要写 {limit}：{english}"
+            );
         }
     }
 
