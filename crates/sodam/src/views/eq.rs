@@ -69,8 +69,7 @@ pub(crate) fn section(root: &mut Root, cx: &mut Context<Root>) -> AnyElement {
     let dragging_eq = drag_readout.is_some();
     let preamp_line =
         drag_readout.unwrap_or_else(|| root.localized("当前曲目自动前级 {}", &[preamp]));
-    let preamp_hint = (!dragging_eq)
-        .then(|| hint_line(root.tr("自动前级按当前曲线峰值预留 1 dB 余量，降低削波风险")));
+    let preamp_hint = hint_line(root.tr("自动前级按当前曲线峰值预留 1 dB 余量，降低削波风险"));
 
     let reset_button = small_button("eq-reset-flat", root.tr("恢复平直").to_string()).on_click(
         cx.listener(|root, _event: &ClickEvent, _window, cx| {
@@ -214,7 +213,11 @@ pub(crate) fn section(root: &mut Root, cx: &mut Context<Root>) -> AnyElement {
                         .text_color(theme::text_muted())
                         .child(preamp_line),
                 )
-                .children(preamp_hint),
+                .child(
+                    div()
+                        .opacity(if dragging_eq { 0.0 } else { 1.0 })
+                        .child(preamp_hint),
+                ),
         )
         .child(
             div()

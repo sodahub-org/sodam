@@ -6455,6 +6455,7 @@ impl Root {
                 self.eq_drag.mark_unsaved();
             }
             let mut merged = old.eq.clone();
+            merged.enabled = incoming.eq.enabled;
             merged.custom_presets = incoming.eq.custom_presets.clone();
             merged.next_custom_id = incoming.eq.next_custom_id;
             let custom_id = merged
@@ -7704,32 +7705,41 @@ mod eq_drag_source_guards {
         );
     }
 
-    /// 退出两条路都要在 flush 之前收尾 EQ 拖动，否则未落盘的改动刷不到。
+    /// 退出两条路都要在 flush 之前收尾待落盘拖动，否则未落盘的改动刷不到。
     #[test]
     fn quit_paths_finish_eq_drag_before_flushing() {
         let app = include_str!("app.rs");
         let request_quit = body_of(app, "fn request_quit");
         let finish_at = request_quit
-            .find("self.finish_eq_drag();")
-            .expect("request_quit 要收尾 EQ 拖动");
+            .find("self.finish_pending_drag_writes();")
+            .expect("request_quit 要收尾待落盘拖动");
         let flush_at = request_quit
             .find("self.settings_writer.flush()")
             .expect("request_quit 要刷尾");
         assert!(
             finish_at < flush_at,
-            "request_quit 的 EQ 收尾必须在 flush 之前"
+            "request_quit 的拖动收尾必须在 flush 之前"
         );
 
         let on_quit = body_of(app, "cx.on_app_quit");
         let finish_at = on_quit
-            .find("root.finish_eq_drag();")
-            .expect("on_app_quit 要收尾 EQ 拖动");
+            .find("root.finish_pending_drag_writes();")
+            .expect("on_app_quit 要收尾待落盘拖动");
         let flush_at = on_quit
             .find("root.settings_writer.flush()")
             .expect("on_app_quit 要刷尾");
         assert!(
             finish_at < flush_at,
-            "on_app_quit 的 EQ 收尾必须在 flush 之前"
+            "on_app_quit 的拖动收尾必须在 flush 之前"
+        );
+
+        let helper = body_of(
+            include_str!("app_actions.rs"),
+            "fn finish_pending_drag_writes",
+        );
+        assert!(
+            helper.contains("self.finish_eq_drag();"),
+            "收尾助手要收尾 EQ 拖动"
         );
     }
 
