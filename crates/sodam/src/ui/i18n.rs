@@ -1356,7 +1356,6 @@ mod tests {
         "已恢复平直",
         "已恢复平直（均衡器仍关闭）",
         "当前已是平直",
-        sodam_core::eq::CUSTOM_PRESET_LABEL_KEY,
     ];
 
     /// EQ 预设显示名来自 `sodam-core::eq` 的单一来源，必须都有英文翻译，
@@ -1473,8 +1472,6 @@ mod tests {
             std::fs::read_to_string(manifest.join("src/views/eq.rs")).expect("读取 views/eq.rs");
         let actions = std::fs::read_to_string(manifest.join("src/app_actions.rs"))
             .expect("读取 app_actions.rs");
-        let core_eq = std::fs::read_to_string(manifest.join("../sodam-core/src/eq.rs"))
-            .expect("读取 sodam-core/src/eq.rs");
         let mut view_keys = literal_keys(&eq_view, ".tr(");
         view_keys.extend(literal_keys(&eq_view, ".localized("));
         assert!(
@@ -1503,7 +1500,7 @@ mod tests {
         for key in EQ_COPY_KEYS {
             let needle = format!("\"{key}\"");
             assert!(
-                eq_view.contains(&needle) || actions.contains(&needle) || core_eq.contains(&needle),
+                eq_view.contains(&needle) || actions.contains(&needle),
                 "EQ_COPY_KEYS 里的 key 在源码里没有调用点：{key}"
             );
         }
