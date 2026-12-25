@@ -487,15 +487,18 @@ impl Language {
             "只把当前 10 段归零，保留开关状态和自定义预设" => {
                 "Resets the 10 bands to flat; keeps the switch state and custom presets."
             }
-            "均衡器已关闭" => "Equalizer is off.",
+            "均衡器已关闭；开启后可调节曲线" => {
+                "Equalizer is off. Turn it on to adjust the curve."
+            }
             "自定义（未保存）" => "Custom (unsaved)",
             "当前曲目自动前级 {}" => "Current track auto preamp: {}",
+            "{} 段增益 {}" => "{} band gain {}",
             "自动前级按当前曲线峰值预留 1 dB 余量，降低削波风险" => {
                 "Auto preamp reserves 1 dB headroom above the current curve peak to reduce clipping risk."
             }
             "曲线按 48 kHz 参考采样率示意" => "Curve shown at 48 kHz reference (schematic).",
-            "竖条是各段增益，曲线是合成频响" => {
-                "Bars are band gains; the curve is the combined response."
+            "竖条是各段增益，曲线是合成频响；拖动竖条调节" => {
+                "Bars are band gains; the curve is the combined response. Drag a bar to adjust."
             }
             "当前采样率下 {} 段不生效" => "{} bands are inactive at the current sample rate.",
             "曲线超出 ±12 dB 显示范围" => "Curve exceeds the ±12 dB display range.",
@@ -1339,12 +1342,13 @@ mod tests {
         "关闭或平直时 EQ 不改变样本",
         "恢复平直",
         "只把当前 10 段归零，保留开关状态和自定义预设",
-        "均衡器已关闭",
+        "均衡器已关闭；开启后可调节曲线",
         "自定义（未保存）",
         "当前曲目自动前级 {}",
+        "{} 段增益 {}",
         "自动前级按当前曲线峰值预留 1 dB 余量，降低削波风险",
         "曲线按 48 kHz 参考采样率示意",
-        "竖条是各段增益，曲线是合成频响",
+        "竖条是各段增益，曲线是合成频响；拖动竖条调节",
         "当前采样率下 {} 段不生效",
         "曲线超出 ±12 dB 显示范围",
         "已开启均衡器",
@@ -1479,29 +1483,28 @@ mod tests {
             !view_keys.is_empty(),
             "没扫到 views/eq.rs 的文案，扫描逻辑可能已失效"
         );
-        for key in view_keys {
+        for key in view_keys.iter() {
             assert!(
-                EQ_COPY_KEYS.contains(&key),
+                EQ_COPY_KEYS.contains(key),
                 "views/eq.rs 的文案未登记到 EQ_COPY_KEYS：{key}"
             );
         }
         let mut action_keys = literal_keys(&actions, ".tr(");
         action_keys.extend(literal_keys(&actions, ".localized("));
-        for key in action_keys {
+        for key in action_keys.iter() {
             if ["均衡器", "预设", "平直", "音效"]
                 .iter()
                 .any(|word| key.contains(word))
             {
                 assert!(
-                    EQ_COPY_KEYS.contains(&key),
+                    EQ_COPY_KEYS.contains(key),
                     "app_actions.rs 的 EQ 文案未登记到 EQ_COPY_KEYS：{key}"
                 );
             }
         }
         for key in EQ_COPY_KEYS {
-            let needle = format!("\"{key}\"");
             assert!(
-                eq_view.contains(&needle) || actions.contains(&needle),
+                view_keys.contains(key) || action_keys.contains(key),
                 "EQ_COPY_KEYS 里的 key 在源码里没有调用点：{key}"
             );
         }
