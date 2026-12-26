@@ -67,10 +67,9 @@ fn embedded_app_icon() -> Arc<gpui::BgraImage> {
         .expect("内置应用图标应为有效 PNG")
         .to_rgba8();
     let (width, height) = rgba.dimensions();
-    let mut bgra = Vec::with_capacity((width * height * 4) as usize);
-    for pixel in rgba.pixels() {
-        let [r, g, b, a] = pixel.0;
-        bgra.extend_from_slice(&[b, g, r, a]);
+    let mut bgra = rgba.into_raw();
+    for pixel in bgra.as_chunks_mut::<4>().0 {
+        pixel.swap(0, 2);
     }
     Arc::new(
         gpui::BgraImage::from_bgra(width, height, bgra).expect("内置应用图标尺寸应为有效 BGRA"),
@@ -269,8 +268,18 @@ fn start_tray_service(
 }
 
 thread_local! {
-    /// 开窗现在是异步 Task：请求落地前再点托盘 / 再收一次单实例激活，不能再开第二个窗口。
+    /// 开窗是异步任务：请求落地前再点托盘或再来一次单实例激活，不会开第二个窗口。
     static WINDOW_OPEN_PENDING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// 开窗请求挂起期间置着的标记：任务正常结束、失败或中途被丢弃都会清零，
+/// 不会因为 await 之后的代码没跑到就把托盘 / 单实例激活永久堵死。
+struct WindowOpenGuard;
+
+impl Drop for WindowOpenGuard {
+    fn drop(&mut self) {
+        WINDOW_OPEN_PENDING.with(|pending| pending.set(false));
+    }
 }
 
 /// 打开或激活主窗口；由托盘的 Show 命令和单实例激活调用。
@@ -280,10 +289,10 @@ fn show_window(cx: &mut App, app: &Entity<app::Root>) {
         if WINDOW_OPEN_PENDING.with(|pending| pending.replace(true)) {
             return;
         }
-        open_main_window(cx, app);
+        open_main_window(cx, app, WindowOpenGuard);
         return;
     }
-    // 复用的窗口：Windows 上新开的窗口不保证直接到前台。
+    // Windows 上窗口不保证直接到前台，显式激活一次。
     if let Some(window) = cx.windows().first() {
         let _ = window.update(cx, |_, window, _| window.activate_window());
     }
@@ -294,7 +303,7 @@ fn show_window(cx: &mut App, app: &Entity<app::Root>) {
 ///
 /// 关窗钩子是窗口级的，窗口每次重建都要重新注册。首次启动和托盘恢复
 /// 必须共用这一个入口，否则恢复出来的窗口又变回「关窗即消失」。
-fn open_main_window(cx: &mut App, app: &Entity<app::Root>) {
+fn open_main_window(cx: &mut App, app: &Entity<app::Root>, open_guard: WindowOpenGuard) {
     let options = main_window_options(cx);
     let root = app.clone();
     let error_app = app.clone();
@@ -315,20 +324,17 @@ fn open_main_window(cx: &mut App, app: &Entity<app::Root>) {
                 root
             })
             .await;
-        WINDOW_OPEN_PENDING.with(|pending| pending.set(false));
+        drop(open_guard);
         match opened {
-            Ok(_) => {
-                // 刚重建的窗口也走这一句：Windows 上新开的窗口不保证直接到前台。
+            Ok(window) => {
+                // 新开的窗口同样显式激活一次。
                 cx.update(|cx| {
-                    if let Some(window) = cx.windows().first() {
-                        let _ = window.update(cx, |_, window, _| window.activate_window());
-                    }
+                    let _ = window.update(cx, |_, window, _| window.activate_window());
                     cx.activate(true);
                 });
             }
             Err(error) => {
-                // 点了没反应最容易被当成卡死。日志写一条；界面这边没有窗口可画，
-                // 所以发一条 Error 级轻提示——它会在下次开窗时补弹一次。
+                // 开窗失败时没有窗口可画：记日志，并排队一条 Error 级轻提示，下次开窗补弹一次。
                 let detail = format!("{error:#}");
                 sodam_core::log_outlet::log_event(
                     sodam_core::log_outlet::LogLevel::Error,
@@ -342,7 +348,6 @@ fn open_main_window(cx: &mut App, app: &Entity<app::Root>) {
                         root.notify_error_once("open-main-window-failed", text);
                         cx.notify();
                     });
-                    cx.activate(true);
                 });
             }
         }

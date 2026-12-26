@@ -16,7 +16,10 @@ use gpui::{
 };
 
 use crate::app::Root;
-use sodam_core::Settings;
+use sodam_core::{
+    log_outlet::{log_event, LogLevel, LogTopic},
+    Settings,
+};
 
 actions!(
     sodam,
@@ -161,19 +164,25 @@ pub fn canonical_keystroke(keystroke: &Keystroke) -> String {
     keystroke.unparse(host_os())
 }
 
-/// gpui 新版把平台相关的按键写法（`secondary-`、显示形式）显式交给调用方传 OS。
-fn host_os() -> OperatingSystem {
-    if cfg!(target_os = "macos") {
-        OperatingSystem::Mac
-    } else if cfg!(target_os = "windows") {
-        OperatingSystem::Windows
-    } else if cfg!(target_os = "linux") {
-        OperatingSystem::Linux
-    } else if cfg!(target_os = "freebsd") {
-        OperatingSystem::FreeBsd
-    } else {
-        OperatingSystem::Unknown
-    }
+#[cfg(target_os = "macos")]
+const HOST_OS: OperatingSystem = OperatingSystem::Mac;
+#[cfg(target_os = "windows")]
+const HOST_OS: OperatingSystem = OperatingSystem::Windows;
+#[cfg(target_os = "linux")]
+const HOST_OS: OperatingSystem = OperatingSystem::Linux;
+#[cfg(target_os = "freebsd")]
+const HOST_OS: OperatingSystem = OperatingSystem::FreeBsd;
+#[cfg(not(any(
+    target_os = "macos",
+    target_os = "windows",
+    target_os = "linux",
+    target_os = "freebsd"
+)))]
+compile_error!("sodam 只支持 macOS / Windows / Linux / FreeBSD");
+
+/// 把编译目标映射成 gpui 的 OS 枚举，供键位解析和规范化用。
+const fn host_os() -> OperatingSystem {
+    HOST_OS
 }
 
 /// 这个串能不能当应用内快捷键绑定。
@@ -322,27 +331,22 @@ fn modal_bindings() -> Vec<KeyBinding> {
 /// 撞车时音量键让路给播放键；播放键之间同键时靠前的保留。
 fn bindings(settings: &Settings, cx: &App) -> Vec<KeyBinding> {
     let mut bindings = Vec::with_capacity(Slot::ALL.len());
-    let context = Some(Rc::new(
-        KeyBindingContextPredicate::parse(GLOBAL_CONTEXT).expect("固定上下文应可解析"),
-    ));
+    let Some(context) = context_predicate(GLOBAL_CONTEXT) else {
+        return bindings;
+    };
     for slot in Slot::ALL {
         if !matches!(slot_state(settings, slot), SlotState::Active) {
             continue;
         }
         let source = keystroke_of(settings, slot);
-        match slot {
-            Slot::Toggle => {
-                push_binding(cx, &mut bindings, context.clone(), source, TogglePlayback)
-            }
-            Slot::Previous => {
-                push_binding(cx, &mut bindings, context.clone(), source, SongPrevious)
-            }
-            Slot::Next => push_binding(cx, &mut bindings, context.clone(), source, SongNext),
-            Slot::VolumeUp => push_binding(cx, &mut bindings, context.clone(), source, VolumeUp),
-            Slot::VolumeDown => {
-                push_binding(cx, &mut bindings, context.clone(), source, VolumeDown)
-            }
-        }
+        let action: Box<dyn Action> = match slot {
+            Slot::Toggle => Box::new(TogglePlayback),
+            Slot::Previous => Box::new(SongPrevious),
+            Slot::Next => Box::new(SongNext),
+            Slot::VolumeUp => Box::new(VolumeUp),
+            Slot::VolumeDown => Box::new(VolumeDown),
+        };
+        push_binding(cx, &mut bindings, context.clone(), source, action);
     }
     bindings
 }
@@ -386,16 +390,59 @@ pub fn reset_shortcut(settings: &mut Settings, slot: Slot) -> Result<(), Shortcu
         }
     }
 }
-fn push_binding<A: Action>(
+/// 解析上下文谓词；固定上下文解析失败只记日志跳过，不 panic。
+pub(crate) fn context_predicate(context: &str) -> Option<Rc<KeyBindingContextPredicate>> {
+    match KeyBindingContextPredicate::parse(context) {
+        Ok(predicate) => Some(Rc::new(predicate)),
+        Err(error) => {
+            let detail = error.to_string();
+            log_event(
+                LogLevel::Warn,
+                LogTopic::App,
+                "key_binding_context_invalid",
+                &[("context", context), ("detail", detail.as_str())],
+            );
+            None
+        }
+    }
+}
+
+/// 加载一条键位；配置串或平台解释失败时记日志跳过，不 panic。
+///
+/// `KeyBinding::load` 的参数：`use_key_equivalents = false`（和 `KeyBinding::new` 一致），
+/// `action_input = None`；`secondary-` 由 `load` 从 `cx` 的平台信息取 OS 来解析，和这两个
+/// 参数无关。
+pub(crate) fn load_binding(
+    cx: &App,
+    source: &str,
+    action: Box<dyn Action>,
+    context: Option<Rc<KeyBindingContextPredicate>>,
+) -> Option<KeyBinding> {
+    let source = source.trim();
+    match KeyBinding::load(source, action, context, false, None, cx) {
+        Ok(binding) => Some(binding),
+        Err(error) => {
+            let detail = error.to_string();
+            log_event(
+                LogLevel::Warn,
+                LogTopic::App,
+                "key_binding_load_failed",
+                &[("source", source), ("detail", detail.as_str())],
+            );
+            None
+        }
+    }
+}
+
+fn push_binding(
     cx: &App,
     bindings: &mut Vec<KeyBinding>,
     context: Option<Rc<KeyBindingContextPredicate>>,
     source: &str,
-    action: A,
+    action: Box<dyn Action>,
 ) {
-    // 动态配置串只能用可失败的 load；坏值跳过，不 panic（is_bindable_source 已先挡过）。
-    if let Ok(binding) = KeyBinding::load(source.trim(), Box::new(action), context, false, None, cx)
-    {
+    // 动态配置串只能用可失败的 load；失败时由 load_binding 记日志并跳过，不 panic。
+    if let Some(binding) = load_binding(cx, source, action, context) {
         bindings.push(binding);
     }
 }
