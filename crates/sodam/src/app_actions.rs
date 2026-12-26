@@ -5301,6 +5301,9 @@ impl Root {
             if let Ok(mut guard) = self.eq_bounds.lock() {
                 *guard = None;
             }
+            self.settings_select = None;
+            self.settings_eq_expanded = false;
+            self.settings_more_menu = None;
         }
         // 进设置页要重扫缓存统计和升级预估。`set_nav` 和 `go_back` 都走这里；
         // 只挂在 `set_nav` 上会让「从详情页返回」那条路继续显示旧数字（#248）。

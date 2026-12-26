@@ -9,6 +9,13 @@ pub enum Language {
 }
 
 impl Language {
+    pub(crate) fn settings_tab_label(self, tab: crate::app::SettingsTab) -> &'static str {
+        if tab == crate::app::SettingsTab::Playback && !self.resolved().is_zh() {
+            return "Playback";
+        }
+        self.text(tab.label_key())
+    }
+
     pub fn from_key(key: &str) -> Option<Self> {
         match key.trim().to_ascii_lowercase().as_str() {
             "auto" | "system" => Some(Self::System),
@@ -89,6 +96,8 @@ impl Language {
             "音乐人" => "Artists",
             "专辑" => "Albums",
             "设置" => "Settings",
+            "常规" => "General",
+            "高级" => "Advanced",
             "等待扫码" => "Waiting for scan",
             "已扫码" => "Scanned",
             "登录成功" => "Signed in",
@@ -420,6 +429,10 @@ impl Language {
             "主题" => "Theme",
             "语言" => "Language",
             "跟随系统" => "System",
+            "点击关闭按钮时" => "When clicking the close button",
+            "窗口按钮" => "Window controls",
+            "窗口与搜索" => "Window & Search",
+            "音质与输出" => "Audio Quality & Output",
             "音质偏好" => "Audio Quality",
             "音质已设为 {}，从下一首生效" => "Quality set to {}; applies from the next track",
             "音频输出" => "Audio Output",
@@ -500,6 +513,7 @@ impl Language {
             }
             "显示全部 {} 条" => "Show all {}",
             "收起" => "Show less",
+            "调节" => "Adjust",
             "最大 {} dB · 最小 {} dB" => "Max {} dB · Min {} dB",
             "最多保存 20 个自定义预设；删掉一个再保存" => {
                 "Keeps up to 20 custom presets. Remove one to save another."
@@ -545,6 +559,7 @@ impl Language {
             "存储" => "Storage",
             "高级与关于" => "Advanced & About",
             "缓存占用" => "Cache usage",
+            "缓存上限" => "Cache limit",
             "容量上限" => "Cache limit",
             "缓存详情" => "Cache details",
             "诊断日志详情" => "Diagnostic log details",
@@ -1370,6 +1385,7 @@ mod tests {
         "还没有自定义预设；调好曲线后点「保存为自定义预设」",
         "显示全部 {} 条",
         "收起",
+        "调节",
         "最大 {} dB · 最小 {} dB",
         "平直",
         "当前",
@@ -1664,5 +1680,22 @@ mod tests {
             Language::english_text("图没出来，点一下重试"),
             Some("Image didn't load. Click to retry.")
         );
+    }
+
+    /// 设置页顶部六个分类经 `root.tr(tab.label_key())` 动态查表，字面量扫描器看不到。
+    #[test]
+    fn settings_tab_labels_have_english_entries() {
+        assert_eq!(
+            Language::English.settings_tab_label(crate::app::SettingsTab::Playback),
+            "Playback"
+        );
+        assert_eq!(Language::English.text("播放"), "Play");
+        for tab in crate::app::SettingsTab::ALL {
+            let key = tab.label_key();
+            assert!(
+                Language::english_text(key).is_some(),
+                "英文词典缺少设置页分类名：{key}"
+            );
+        }
     }
 }

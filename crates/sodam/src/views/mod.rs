@@ -1277,7 +1277,7 @@ pub fn render(root: &mut Root, window: &Window, cx: &mut Context<Root>) -> impl 
         .when(
             !matches!(
                 root.nav,
-                Nav::Lyrics | Nav::Search | Nav::Artist | Nav::Album
+                Nav::Lyrics | Nav::Search | Nav::Artist | Nav::Album | Nav::Settings
             ),
             |this| {
                 let title = if root.nav == Nav::Scenes {

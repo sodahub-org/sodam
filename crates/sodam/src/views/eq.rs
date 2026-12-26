@@ -1,7 +1,7 @@
 //! 设置页「音效」分区：均衡器开关、9 个内置预设 chips、180px 响应曲线与自动前级显示、
 //! 保存按钮与自定义预设列表。
 
-use super::settings::{badge_pill, hint_line, small_button, small_button_blocked};
+use super::settings::{badge_pill, hint_line, section_caption, small_button, small_button_blocked};
 use super::*;
 use crate::ui::eq::{
     band_opacity, bypassed_bands, canvas_box, custom_preset_display_name, custom_save_block,
@@ -106,7 +106,121 @@ fn custom_preset_row(
     row.into_any_element()
 }
 
+/// 当前预设的显示名：未保存自定义 / 自定义预设 / 内置预设。
+fn eq_preset_label(root: &Root) -> String {
+    let eq = &root.settings.eq;
+    if shows_unsaved_custom_pill(eq) {
+        return root.tr("自定义（未保存）").to_string();
+    }
+    if let Some(id) = eq.preset_custom_id() {
+        if let Some(preset) = eq.custom_presets.iter().find(|preset| preset.id == id) {
+            return custom_preset_display_name(root.language, preset);
+        }
+    }
+    sodam_core::eq::builtin_preset(&eq.preset)
+        .map(|preset| root.tr(preset.label_key).to_string())
+        .unwrap_or_else(|| root.tr("平直").to_string())
+}
+
+/// 均衡器摘要行：预设名 + 展开/收起 + 开关。收起时只画这一行。
+fn eq_header(
+    root: &Root,
+    cx: &mut Context<Root>,
+    preset_label: String,
+    expanded: bool,
+) -> AnyElement {
+    let switch = crate::ui::switch::render(
+        "eq-enabled-toggle",
+        root.settings.eq.enabled,
+        |root, _window, cx| {
+            let next = !root.settings.eq.enabled;
+            root.set_eq_enabled(next, cx);
+        },
+        cx,
+    );
+    let toggle_label = if expanded {
+        root.tr("收起")
+    } else {
+        root.tr("调节")
+    };
+    let toggle = div()
+        .id("eq-expand-toggle")
+        .flex()
+        .flex_row()
+        .items_center()
+        .justify_center()
+        .flex_none()
+        .h(px(theme::size::CONTROL_SM))
+        .px(px(theme::space::MD))
+        .rounded(px(theme::radius::ROW))
+        .cursor_pointer()
+        .hover(|style| style.bg(theme::surface_hover()))
+        .text_size(theme::Text::Small.size())
+        .text_color(theme::accent())
+        .on_click(cx.listener(|root, _event: &ClickEvent, _window, cx| {
+            // 收起编辑器时 canvas 会卸载：先收掉进行中的拖动并清掉旧位置。
+            root.finish_eq_drag();
+            if let Ok(mut guard) = root.eq_bounds.lock() {
+                *guard = None;
+            }
+            root.settings_eq_expanded = !root.settings_eq_expanded;
+            cx.notify();
+        }))
+        .child(toggle_label);
+    div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .gap(px(theme::space::LG))
+        .min_h(px(theme::size::CONTROL + theme::space::SM))
+        .px(px(theme::space::SM))
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .flex_none()
+                .text_size(theme::Text::Body.size())
+                .text_color(theme::text())
+                .child(root.tr("均衡器")),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(theme::space::SM))
+                .flex_1()
+                .min_w(px(0.0))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .truncate()
+                        .text_right()
+                        .text_size(theme::Text::Small.size())
+                        .text_color(theme::text_muted())
+                        .child(preset_label),
+                )
+                .child(toggle)
+                .child(div().flex_none().child(switch)),
+        )
+        .into_any_element()
+}
+
 pub(crate) fn section(root: &mut Root, cx: &mut Context<Root>) -> AnyElement {
+    let expanded = root.settings_eq_expanded;
+    let preset_label = eq_preset_label(root);
+    let header = eq_header(root, cx, preset_label, expanded);
+    if !expanded {
+        return div()
+            .flex()
+            .flex_col()
+            .child(section_caption(root.tr("音效")))
+            .child(header)
+            .into_any_element();
+    }
+
     let bands = root.settings.eq.bands;
     let eq_snapshot = root.engine.eq_snapshot();
     let curve = root
@@ -151,15 +265,6 @@ pub(crate) fn section(root: &mut Root, cx: &mut Context<Root>) -> AnyElement {
         cx.listener(|root, _event: &ClickEvent, _window, cx| {
             root.reset_eq_flat(cx);
         }),
-    );
-    let switch = crate::ui::switch::render(
-        "eq-enabled-toggle",
-        enabled,
-        |root, _window, cx| {
-            let next = !root.settings.eq.enabled;
-            root.set_eq_enabled(next, cx);
-        },
-        cx,
     );
 
     let labels = (0..BAND_COUNT).map(|index| {
@@ -220,37 +325,15 @@ pub(crate) fn section(root: &mut Root, cx: &mut Context<Root>) -> AnyElement {
         .flex()
         .flex_col()
         .gap(px(theme::space::SM))
+        .child(section_caption(root.tr("音效")))
+        .child(header)
         .child(
             div()
                 .flex()
                 .flex_col()
                 .gap(px(theme::space::XS))
-                .child(
-                    div()
-                        .text_size(theme::Text::Large.size())
-                        .font_weight(gpui::FontWeight::SEMIBOLD)
-                        .text_color(theme::text())
-                        .child(root.tr("音效")),
-                )
-                .child(
-                    div()
-                        .text_size(theme::Text::Small.size())
-                        .text_color(theme::text_muted())
-                        .child(root.tr("调整播放时的声音风格，不改变音质档位")),
-                ),
-        )
-        .child(
-            div()
-                .flex()
-                .flex_col()
-                .gap(px(theme::space::XS))
-                .child(
-                    div()
-                        .text_size(theme::Text::Body.size())
-                        .font_weight(gpui::FontWeight::MEDIUM)
-                        .text_color(theme::text())
-                        .child(root.tr("均衡器")),
-                )
+                .px(px(theme::space::SM))
+                .child(hint_line(root.tr("调整播放时的声音风格，不改变音质档位")))
                 .child(
                     div()
                         .flex()
@@ -276,15 +359,7 @@ pub(crate) fn section(root: &mut Root, cx: &mut Context<Root>) -> AnyElement {
                                         .child(root.tr("关闭或平直时 EQ 不改变样本")),
                                 ),
                         )
-                        .child(
-                            div()
-                                .flex()
-                                .flex_row()
-                                .items_center()
-                                .gap(px(theme::space::SM))
-                                .child(reset_button)
-                                .child(switch),
-                        ),
+                        .child(reset_button),
                 )
                 .child(hint_line(
                     root.tr("只把当前 10 段归零，保留开关状态和自定义预设"),
