@@ -5818,7 +5818,7 @@ dependencies = [
 
 [[package]]
 name = "sodam"
-version = "0.4.3"
+version = "0.4.4"
 dependencies = [
  "anyhow",
  "ctor",
@@ -5841,7 +5841,7 @@ dependencies = [
 
 [[package]]
 name = "sodam-core"
-version = "0.4.3"
+version = "0.4.4"
 dependencies = [
  "anyhow",
  "dirs 6.0.0",
