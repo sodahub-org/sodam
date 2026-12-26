@@ -437,12 +437,12 @@ pub(crate) fn load_binding(
 fn push_binding(
     cx: &App,
     bindings: &mut Vec<KeyBinding>,
-    context: Option<Rc<KeyBindingContextPredicate>>,
+    context: Rc<KeyBindingContextPredicate>,
     source: &str,
     action: Box<dyn Action>,
 ) {
     // 动态配置串只能用可失败的 load；失败时由 load_binding 记日志并跳过，不 panic。
-    if let Some(binding) = load_binding(cx, source, action, context) {
+    if let Some(binding) = load_binding(cx, source, action, Some(context)) {
         bindings.push(binding);
     }
 }
