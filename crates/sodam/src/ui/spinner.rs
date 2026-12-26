@@ -6,7 +6,7 @@
 use std::time::Duration;
 
 use gpui::prelude::*;
-use gpui::{percentage, px, svg, Animation, AnimationExt as _, IntoElement, Rgba, Transformation};
+use gpui::{px, svg, turns, Animation, AnimationExt as _, IntoElement, Rgba, Transformation};
 
 use crate::ui::{icons, theme};
 
@@ -20,7 +20,7 @@ pub fn spinner(size: f32, color: Rgba) -> impl IntoElement {
         .with_animation(
             "sodam-spinner",
             Animation::new(Duration::from_millis(900)).repeat(),
-            |svg, delta| svg.with_transformation(Transformation::rotate(percentage(delta))),
+            |svg, delta| svg.with_transformation(Transformation::rotate(turns(delta))),
         )
         .into_any_element()
 }
