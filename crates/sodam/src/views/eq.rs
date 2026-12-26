@@ -179,8 +179,7 @@ fn eq_header(
             div()
                 .flex()
                 .flex_col()
-                .min_w(px(0.0))
-                .flex_1()
+                .flex_none()
                 .text_size(theme::Text::Body.size())
                 .text_color(theme::text())
                 .child(root.tr("均衡器")),
@@ -191,17 +190,20 @@ fn eq_header(
                 .flex_row()
                 .items_center()
                 .gap(px(theme::space::SM))
-                .flex_none()
+                .flex_1()
+                .min_w(px(0.0))
                 .child(
                     div()
+                        .flex_1()
                         .min_w(px(0.0))
                         .truncate()
+                        .text_right()
                         .text_size(theme::Text::Small.size())
                         .text_color(theme::text_muted())
                         .child(preset_label),
                 )
                 .child(toggle)
-                .child(switch),
+                .child(div().flex_none().child(switch)),
         )
         .into_any_element()
 }

@@ -396,6 +396,7 @@ impl Root {
                 return;
             }
             self.settings_signers_open = false;
+            window.focus(&self.workspace_focus, cx);
             cx.notify();
             return;
         }
