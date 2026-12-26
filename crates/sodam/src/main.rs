@@ -272,8 +272,8 @@ thread_local! {
     static WINDOW_OPEN_PENDING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-/// 开窗请求挂起期间置着的标记：任务正常结束、失败或中途被丢弃都会清零，
-/// 不会因为 await 之后的代码没跑到就把托盘 / 单实例激活永久堵死。
+/// 开窗请求挂起期间置着的标记。任务正常结束、失败或中途被取消丢弃都会在 Drop 里清零；
+/// 不依赖 await 之后的代码一定执行，避免托盘 / 单实例激活被永久堵死。
 struct WindowOpenGuard;
 
 impl Drop for WindowOpenGuard {
@@ -324,6 +324,8 @@ fn open_main_window(cx: &mut App, app: &Entity<app::Root>, open_guard: WindowOpe
                 root
             })
             .await;
+        // 先清 pending 再处理激活/提示，避免 `cx.update` 里的重入被标记挡住。
+        drop(open_guard);
         match opened {
             Ok(window) => {
                 // 新开的窗口同样显式激活一次。
@@ -350,8 +352,6 @@ fn open_main_window(cx: &mut App, app: &Entity<app::Root>, open_guard: WindowOpe
                 });
             }
         }
-        // 成功激活或失败提示都处理完再清零；再点托盘 / 单实例就能重新尝试开窗。
-        drop(open_guard);
     })
     .detach();
 }

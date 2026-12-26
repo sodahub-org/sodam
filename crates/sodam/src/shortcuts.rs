@@ -178,12 +178,11 @@ const HOST_OS: OperatingSystem = OperatingSystem::FreeBsd;
     target_os = "linux",
     target_os = "freebsd"
 )))]
-const HOST_OS: OperatingSystem = OperatingSystem::Unknown;
+compile_error!("sodam 只支持 macOS / Windows / Linux / FreeBSD");
 
-/// 把编译目标映射成 gpui 的 OS 枚举，供键位解析和规范化共用。
-///
-/// 没列出的平台退回 `Unknown`，gpui 按非 macOS 处理（`secondary-` 用 Ctrl），
-/// 解析和规范化走同一个值，不会出现能存不能按的串。
+/// 把编译目标映射成 gpui 的 OS 枚举，只用于 `canonical_keystroke` / `is_bindable_source`
+/// 这侧的键位解析和规范化；keymap 里的实际绑定由 `KeyBinding::load` 从 `cx` 的运行时
+/// 平台信息取 OS。
 const fn host_os() -> OperatingSystem {
     HOST_OS
 }
@@ -413,8 +412,8 @@ pub(crate) fn context_predicate(context: &str) -> Option<Rc<KeyBindingContextPre
 /// 加载一条键位；配置串或平台解释失败时记日志跳过，不 panic。
 ///
 /// `KeyBinding::load` 的参数：`use_key_equivalents = false`（和 `KeyBinding::new` 一致），
-/// `action_input = None`；`secondary-` 由 `load` 从 `cx` 的平台信息取 OS 来解析，和这两个
-/// 参数无关。
+/// `action_input = None`；`secondary-` 由 `load` 从 `cx` 的平台信息取 OS 来解析
+/// （macOS 是 ⌘，其他平台是 Ctrl），和这两个参数无关。
 pub(crate) fn load_binding(
     cx: &App,
     source: &str,

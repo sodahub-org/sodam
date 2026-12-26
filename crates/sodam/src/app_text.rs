@@ -53,9 +53,7 @@ actions!(
     ]
 );
 
-/// 加载一条键位。`KeyBinding::load` 从 `cx` 里的 gpui 平台信息取 OS 来解析 `secondary-`
-/// （macOS 是 ⌘，其它平台是 Ctrl），也能吃设置里存下来的动态串；解析失败记日志跳过，
-/// 不在重建 keymap 的时候 panic。
+/// 经 `shortcuts::load_binding` 加载键位；解析失败记日志跳过，不 panic。
 fn bind<A: Action>(
     cx: &App,
     bindings: &mut Vec<KeyBinding>,
@@ -68,7 +66,7 @@ fn bind<A: Action>(
     }
 }
 
-/// 搜索框的全部键位绑定。
+/// 挂 `input` 上下文的输入框键位绑定（搜索框、设置页签名服务表单）。
 ///
 /// [`crate::shortcuts::apply`] 每次重建 keymap（`clear_key_bindings` 是整表擦除，
 /// gpui 没有按作用域清除的 API）之后都必须把这份重新绑上，否则编辑键会静默失效。
@@ -90,7 +88,6 @@ pub fn bindings(cx: &App) -> Vec<KeyBinding> {
     bind(cx, &mut bindings, "shift-right", SelectRight, &context);
     bind(cx, &mut bindings, "shift-home", SelectHome, &context);
     bind(cx, &mut bindings, "shift-end", SelectEnd, &context);
-    // 全选与剪贴板：`secondary-` 由 `load_binding` 按平台解析。
     bind(cx, &mut bindings, "secondary-a", SelectAll, &context);
     bind(cx, &mut bindings, "secondary-c", Copy, &context);
     bind(cx, &mut bindings, "secondary-x", Cut, &context);
@@ -159,8 +156,7 @@ pub fn bindings(cx: &App) -> Vec<KeyBinding> {
 
 /// 「聚焦搜索框」的固定绑定（不可在设置页重绑，见 `shortcuts::reserved_feature`）。
 ///
-/// 固定绑定同样经 `load_binding`，`secondary-` 不用分平台写两条。
-/// [`crate::shortcuts::apply`] 重建 keymap 之后必须一起重发，理由同 [`bindings()`]。
+/// 固定绑定同样经 `load_binding`；重建 keymap 之后必须一起重发，理由同 [`bindings()`]。
 pub fn focus_bindings(cx: &App) -> Vec<KeyBinding> {
     let Some(context) = context_predicate(GLOBAL_CONTEXT) else {
         return Vec::new();
@@ -522,13 +518,14 @@ mod tests {
         assert_secondary_resolves_per_platform(bindings[0].keystrokes()[0].inner(), "聚焦搜索");
     }
 
-    /// 搜索框整组绑定都要能按；`secondary-*` 还要按平台真的解析成 ⌘ / Ctrl。
+    /// `input` 上下文整组绑定都要能按；`secondary-*` 还要按平台真的解析成 ⌘ / Ctrl。
     #[test]
-    fn search_bindings_resolve_and_secondary_follows_host_os() {
+    fn input_bindings_resolve_and_secondary_follows_host_os() {
         let cx = gpui::TestAppContext::single();
         let bindings = cx.update(|cx| bindings(cx));
+        // 默认键位表增删时同步改这里；条数不对说明有静态绑定在 load 阶段被跳过。
         let expected = if cfg!(target_os = "macos") { 27 } else { 24 };
-        assert_eq!(bindings.len(), expected, "搜索框绑定条数不对");
+        assert_eq!(bindings.len(), expected, "输入框绑定条数不对");
         for binding in &bindings {
             assert_eq!(
                 binding.keystrokes().len(),
