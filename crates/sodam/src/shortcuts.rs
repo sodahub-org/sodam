@@ -8,7 +8,12 @@
 //!
 //! 系统媒体键（媒体面板 / 播放器控件）走 `media` 模块，和这里共用同一组动作。
 
-use gpui::{actions, Action, App, Entity, KeyBinding, Keystroke};
+use std::rc::Rc;
+
+use gpui::{
+    actions, Action, App, Entity, KeyBinding, KeyBindingContextPredicate, Keystroke,
+    OperatingSystem,
+};
 
 use crate::app::Root;
 use sodam_core::Settings;
@@ -153,7 +158,22 @@ pub fn is_customized(settings: &Settings, slot: Slot) -> bool {
 /// 形式本身交给 gpui 的 `unparse`（`cmd` / `super` / `win` 都表示主修饰键），免得我们
 /// 自己排一遍修饰键顺序、再和 parse 的实现漂移出只在某个平台生效的写法。
 pub fn canonical_keystroke(keystroke: &Keystroke) -> String {
-    keystroke.unparse()
+    keystroke.unparse(host_os())
+}
+
+/// gpui 新版把平台相关的按键写法（`secondary-`、显示形式）显式交给调用方传 OS。
+fn host_os() -> OperatingSystem {
+    if cfg!(target_os = "macos") {
+        OperatingSystem::Mac
+    } else if cfg!(target_os = "windows") {
+        OperatingSystem::Windows
+    } else if cfg!(target_os = "linux") {
+        OperatingSystem::Linux
+    } else if cfg!(target_os = "freebsd") {
+        OperatingSystem::FreeBsd
+    } else {
+        OperatingSystem::Unknown
+    }
 }
 
 /// 这个串能不能当应用内快捷键绑定。
@@ -169,7 +189,7 @@ pub fn is_bindable_source(source: &str) -> bool {
         && source.is_ascii()
         && source
             .split_whitespace()
-            .all(|part| Keystroke::parse(part).is_ok())
+            .all(|part| Keystroke::parse_with_os(part, host_os()).is_ok())
 }
 
 /// 候选键是否已被应用内某个**固定功能**占用；返回该功能名的中文 key。
@@ -178,7 +198,7 @@ pub fn is_bindable_source(source: &str) -> bool {
 /// 再排一遍平台规则，正是 #42 之前那类「只在某个平台生效」的坑。录制界面存的也是
 /// `canonical_keystroke` 的产物，两边同一套归一化才比得准。
 fn reserved_feature(candidate: &str) -> Option<&'static str> {
-    Keystroke::parse(FOCUS_SEARCH_SOURCE)
+    Keystroke::parse_with_os(FOCUS_SEARCH_SOURCE, host_os())
         .ok()
         .filter(|keystroke| canonical_keystroke(keystroke).eq_ignore_ascii_case(candidate))
         .map(|_| "聚焦搜索框")
@@ -278,9 +298,12 @@ pub fn apply(cx: &mut App, settings: &Settings) {
     cx.clear_key_bindings();
     #[cfg(target_os = "macos")]
     cx.bind_keys(crate::menus::window_bindings());
-    cx.bind_keys(crate::app_text::bindings());
-    cx.bind_keys(crate::app_text::focus_bindings());
-    cx.bind_keys(bindings(settings));
+    let text_bindings = crate::app_text::bindings(cx);
+    cx.bind_keys(text_bindings);
+    let focus_bindings = crate::app_text::focus_bindings(cx);
+    cx.bind_keys(focus_bindings);
+    let bindings = bindings(settings, cx);
+    cx.bind_keys(bindings);
     cx.bind_keys(modal_bindings());
 }
 
@@ -297,19 +320,28 @@ fn modal_bindings() -> Vec<KeyBinding> {
 
 /// 按配置生成五个动作的绑定。坏值整条跳过，其余照常。
 /// 撞车时音量键让路给播放键；播放键之间同键时靠前的保留。
-fn bindings(settings: &Settings) -> Vec<KeyBinding> {
+fn bindings(settings: &Settings, cx: &App) -> Vec<KeyBinding> {
     let mut bindings = Vec::with_capacity(Slot::ALL.len());
+    let context = Some(Rc::new(
+        KeyBindingContextPredicate::parse(GLOBAL_CONTEXT).expect("固定上下文应可解析"),
+    ));
     for slot in Slot::ALL {
         if !matches!(slot_state(settings, slot), SlotState::Active) {
             continue;
         }
         let source = keystroke_of(settings, slot);
         match slot {
-            Slot::Toggle => push_binding(&mut bindings, source, TogglePlayback),
-            Slot::Previous => push_binding(&mut bindings, source, SongPrevious),
-            Slot::Next => push_binding(&mut bindings, source, SongNext),
-            Slot::VolumeUp => push_binding(&mut bindings, source, VolumeUp),
-            Slot::VolumeDown => push_binding(&mut bindings, source, VolumeDown),
+            Slot::Toggle => {
+                push_binding(cx, &mut bindings, context.clone(), source, TogglePlayback)
+            }
+            Slot::Previous => {
+                push_binding(cx, &mut bindings, context.clone(), source, SongPrevious)
+            }
+            Slot::Next => push_binding(cx, &mut bindings, context.clone(), source, SongNext),
+            Slot::VolumeUp => push_binding(cx, &mut bindings, context.clone(), source, VolumeUp),
+            Slot::VolumeDown => {
+                push_binding(cx, &mut bindings, context.clone(), source, VolumeDown)
+            }
         }
     }
     bindings
@@ -354,13 +386,29 @@ pub fn reset_shortcut(settings: &mut Settings, slot: Slot) -> Result<(), Shortcu
         }
     }
 }
-fn push_binding<A: Action>(bindings: &mut Vec<KeyBinding>, source: &str, action: A) {
-    bindings.push(KeyBinding::new(source.trim(), action, Some(GLOBAL_CONTEXT)));
+fn push_binding<A: Action>(
+    cx: &App,
+    bindings: &mut Vec<KeyBinding>,
+    context: Option<Rc<KeyBindingContextPredicate>>,
+    source: &str,
+    action: A,
+) {
+    // 动态配置串只能用可失败的 load；坏值跳过，不 panic（is_bindable_source 已先挡过）。
+    if let Ok(binding) = KeyBinding::load(source.trim(), Box::new(action), context, false, None, cx)
+    {
+        bindings.push(binding);
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 动态绑定要经过 App（keymap / 平台 OS）；单测给一个最小测试上下文。
+    fn bindings_in_test(settings: &Settings) -> Vec<KeyBinding> {
+        let cx = gpui::TestAppContext::single();
+        cx.update(|cx| bindings(settings, cx))
+    }
 
     /// 弹窗的 Esc/Enter 必须真的绑到「modal 上下文 + DismissModal」，且键就是 escape/enter。
     #[test]
@@ -403,13 +451,13 @@ mod tests {
             "fn-f12",
             "backspace",
         ] {
-            let keystroke = Keystroke::parse(source).unwrap();
+            let keystroke = Keystroke::parse_with_os(source, host_os()).unwrap();
             let stored = canonical_keystroke(&keystroke);
             assert!(
                 is_bindable_source(&stored),
                 "{source} 规范化成 {stored} 后应当可绑定"
             );
-            let again = Keystroke::parse(&stored).unwrap();
+            let again = Keystroke::parse_with_os(&stored, host_os()).unwrap();
             assert_eq!(
                 canonical_keystroke(&again),
                 stored,
@@ -455,7 +503,7 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(
-            bindings(&settings).len(),
+            bindings_in_test(&settings).len(),
             4,
             "坏掉的上一首被跳过，其余四个动作仍在"
         );
@@ -473,7 +521,7 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(
-            bindings(&mixed).len(),
+            bindings_in_test(&mixed).len(),
             1,
             "只绑了撞不上车的那个（播放/暂停）"
         );
@@ -617,7 +665,7 @@ mod tests {
             SlotState::Active
         ));
         assert_eq!(
-            bindings(&settings).len(),
+            bindings_in_test(&settings).len(),
             Slot::ALL.len() - 1,
             "只少了让路的音量加，其余四个照常注册"
         );
@@ -642,7 +690,7 @@ mod tests {
             SlotState::Active
         ));
         assert_eq!(
-            bindings(&settings).len(),
+            bindings_in_test(&settings).len(),
             Slot::ALL.len() - 1,
             "同键时只少一个音量减，其余四个照常注册"
         );
@@ -653,7 +701,8 @@ mod tests {
     /// 手改配置把播放键设成固定功能的键：槽位按被占用显示，不注册。
     #[test]
     fn playback_slot_with_fixed_feature_key_is_inactive() {
-        let reserved = canonical_keystroke(&Keystroke::parse(FOCUS_SEARCH_SOURCE).unwrap());
+        let reserved =
+            canonical_keystroke(&Keystroke::parse_with_os(FOCUS_SEARCH_SOURCE, host_os()).unwrap());
         let settings = Settings {
             shortcut_toggle: reserved,
             ..Default::default()
@@ -662,7 +711,7 @@ mod tests {
             slot_state(&settings, Slot::Toggle),
             SlotState::Inactive(ShortcutConflict::Fixed("聚焦搜索框"))
         );
-        assert_eq!(bindings(&settings).len(), Slot::ALL.len() - 1);
+        assert_eq!(bindings_in_test(&settings).len(), Slot::ALL.len() - 1);
     }
 
     /// 手改配置把播放键设成 macOS 菜单键：槽位按被占用显示，不注册。
@@ -677,7 +726,7 @@ mod tests {
             slot_state(&settings, Slot::Toggle),
             SlotState::Inactive(ShortcutConflict::MacosMenu)
         );
-        assert_eq!(bindings(&settings).len(), Slot::ALL.len() - 1);
+        assert_eq!(bindings_in_test(&settings).len(), Slot::ALL.len() - 1);
     }
 
     /// 手改配置把两个播放键写成同一个：靠前的那个注册，后面那个按被占用显示。
@@ -697,7 +746,7 @@ mod tests {
             SlotState::Inactive(ShortcutConflict::Playback(Slot::Previous))
         );
         assert_eq!(
-            bindings(&settings).len(),
+            bindings_in_test(&settings).len(),
             Slot::ALL.len() - 1,
             "同键时只少后面那个下一首"
         );
@@ -707,11 +756,12 @@ mod tests {
     #[test]
     fn default_bindings_map_each_slot_to_its_action() {
         let settings = Settings::default();
-        let bindings = bindings(&settings);
+        let bindings = bindings_in_test(&settings);
         assert_eq!(bindings.len(), Slot::ALL.len());
         for (binding, slot) in bindings.iter().zip(Slot::ALL) {
-            let expected =
-                canonical_keystroke(&Keystroke::parse(keystroke_of(&settings, slot)).unwrap());
+            let expected = canonical_keystroke(
+                &Keystroke::parse_with_os(keystroke_of(&settings, slot), host_os()).unwrap(),
+            );
             assert_eq!(
                 canonical_keystroke(binding.keystrokes()[0].inner()),
                 expected,
@@ -802,7 +852,8 @@ mod tests {
     #[test]
     fn fixed_feature_shortcuts_are_reserved() {
         // 与录制界面同一条归一化路径（parse + unparse）：手写 "ctrl-f" 在 macOS 上就验错了键。
-        let reserved = canonical_keystroke(&Keystroke::parse(FOCUS_SEARCH_SOURCE).unwrap());
+        let reserved =
+            canonical_keystroke(&Keystroke::parse_with_os(FOCUS_SEARCH_SOURCE, host_os()).unwrap());
         let upper = reserved.to_uppercase();
         let padded = format!("  {reserved} ");
         let settings = Settings::default();

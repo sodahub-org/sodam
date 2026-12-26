@@ -1304,7 +1304,7 @@ impl Root {
         self.engine.reconfigure_audio();
         self.save_settings();
         let rate = self.settings.audio_sample_rate;
-        let label = if rate % 1000 == 0 {
+        let label = if rate.is_multiple_of(1000) {
             format!("{} kHz", rate / 1000)
         } else {
             format!("{:.1} kHz", rate as f64 / 1000.0)
@@ -6707,7 +6707,7 @@ impl Root {
 
 /// SVG 字节包成 gpui 图；SVG 的解析发生在渲染时，这里只包一层。
 fn contributor_image(bytes: Vec<u8>) -> Arc<gpui::Image> {
-    Arc::new(gpui::Image::from_bytes(gpui::ImageFormat::Svg, bytes))
+    Arc::new(gpui::Image::from_bytes(gpui::ImageFormat::SVG, bytes))
 }
 
 /// 外部打开的两种语义，不可互换。

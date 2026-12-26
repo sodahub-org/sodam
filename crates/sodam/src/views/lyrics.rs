@@ -449,7 +449,7 @@ pub(crate) fn lyrics_view(root: &Root, window: &Window, cx: &mut Context<Root>) 
                 .overflow_y_scroll()
                 .track_scroll(&root.lyrics_scroll)
                 // 用户滚动时暂停自动跟随 5 秒（官方行为），否则往回翻会被拽回当前句。
-                .on_scroll_wheel(cx.listener(|root, _event, _window, cx| {
+                .on_scroll(cx.listener(|root, _event, _window, cx| {
                     root.pause_lyrics_follow();
                     cx.notify();
                 }))

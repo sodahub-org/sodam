@@ -424,9 +424,11 @@ fn select_header(
                         .size(px(theme::ICON_SM))
                         .flex_none()
                         .text_color(theme::text_faint())
-                        .with_transformation(gpui::Transformation::rotate(gpui::percentage(
-                            if open { 0.25 } else { 0.0 },
-                        ))),
+                        .with_transformation(gpui::Transformation::rotate(gpui::turns(if open {
+                            0.25
+                        } else {
+                            0.0
+                        }))),
                 ),
         )
         .into_any_element()
@@ -469,9 +471,11 @@ fn link_row(
                         .size(px(theme::ICON_SM))
                         .flex_none()
                         .text_color(theme::text_faint())
-                        .with_transformation(gpui::Transformation::rotate(gpui::percentage(
-                            if open { 0.25 } else { 0.0 },
-                        ))),
+                        .with_transformation(gpui::Transformation::rotate(gpui::turns(if open {
+                            0.25
+                        } else {
+                            0.0
+                        }))),
                 ),
         )
         .into_any_element()

@@ -430,7 +430,7 @@ fn rounded_quad(bounds: Bounds<Pixels>, radius: f32, color: Rgba) -> gpui::Paint
     )
 }
 
-fn build_curve_path(points: &[(f32, f32)], bounds: Bounds<Pixels>) -> Option<Path<Pixels>> {
+fn build_curve_path(points: &[(f32, f32)], bounds: Bounds<Pixels>) -> Option<Path> {
     if points.len() < 2 {
         return None;
     }

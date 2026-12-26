@@ -4,8 +4,8 @@
   <p>基于 GPUI + Rust 的原生汽水音乐桌面客户端</p>
   <p>
     <a href="https://github.com/sodahub-org/sodam/blob/main/LICENSE"><img src="https://img.shields.io/badge/License-AGPL%203.0%20or%20later-blue.svg" alt="License: AGPL-3.0-or-later"></a>
-    <a href="https://www.rust-lang.org/"><img src="https://img.shields.io/badge/Rust-1.85%2B-orange.svg" alt="Rust 1.85+"></a>
-    <a href="https://github.com/sodahub-org/gpui"><img src="https://img.shields.io/badge/UI-GPUI%200.2.2-8B5CF6.svg" alt="GPUI 0.2.2"></a>
+    <a href="https://www.rust-lang.org/"><img src="https://img.shields.io/badge/Rust-1.100%2B-orange.svg" alt="Rust 1.100+"></a>
+    <a href="https://github.com/sodahub-org/gpui"><img src="https://img.shields.io/badge/UI-GPUI%200.3.0-8B5CF6.svg" alt="GPUI 0.3.0"></a>
     <a href="https://omarchy.org/"><img src="https://img.shields.io/badge/Linux%20%7C%20Omarchy-tested-success.svg" alt="Linux / Omarchy tested"></a>
     <a href="https://github.com/sodahub-org/sodam/releases"><img src="https://img.shields.io/badge/macOS%20arm64%20%7C%20Apple%20Silicon-tested-success.svg" alt="macOS arm64 tested"></a>
     <img src="https://img.shields.io/badge/Windows%20x64-tested-success.svg" alt="Windows x64 tested">
@@ -158,7 +158,7 @@ UI 规范见 [`docs/UI-SPEC.md`](docs/UI-SPEC.md)。
 
 ### 环境要求
 
-- Rust stable，最低 `1.85`
+- Rust stable，最低 `1.100`
 - Linux：Wayland 或 X11 运行时
 - Linux 源码构建：`clang`、`pkg-config`、`libpipewire-0.3-dev`（PipeWire 默认后端需要；发布包不需要）
 - Linux x86_64：CPU 只要 x86-64 baseline（2013 年以前的机器，比如 Ivy Bridge，也能跑）；

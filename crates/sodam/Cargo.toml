@@ -43,10 +43,9 @@ tray-icon = "0.25"
 # 系统媒体控制：macOS 的 Now Playing 中心 / Windows 的 SMTC 传输控件。
 souvlaki = "0.8"
 
-# Windows：启用 gpui 的 manifest 资源（PerMonitorV2 DPI / Win10 声明 / SegmentHeap）。
+# Windows：SMTC 要挂在窗口上，需要从 gpui 的 Window 上取原生 HWND。
+# gpui 的 manifest 资源现在由 gpui_platform_windows 默认开启，不用再单独开 feature。
 [target.'cfg(target_os = "windows")'.dependencies]
-gpui = { workspace = true, features = ["windows-manifest"] }
-# SMTC 要挂在窗口上，需要从 gpui 的 Window 上取原生 HWND。
 raw-window-handle = "0.6"
 
 # 测试里真跑 GPUI 实体：TestAppContext / #[gpui::test] 都在这个 feature 后面。

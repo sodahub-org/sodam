@@ -59,12 +59,21 @@ fn main_window_options(cx: &mut App) -> WindowOptions {
 
 /// 内嵌的应用图标。仓库内置资源，不是服务端发来的字节，所以不走解码闸门
 /// （闸门管的是远端数据，见 `sodam_core::decode`）。
+///
+/// gpui 的窗口图标要求 BGRA8，这里把 PNG 解成 RGBA 后转一次通道顺序。
 #[allow(clippy::disallowed_methods)]
-fn embedded_app_icon() -> Arc<image::RgbaImage> {
+fn embedded_app_icon() -> Arc<gpui::BgraImage> {
+    let rgba = image::load_from_memory(include_bytes!("../assets/brand/sodam-logo-tray.png"))
+        .expect("内置应用图标应为有效 PNG")
+        .to_rgba8();
+    let (width, height) = rgba.dimensions();
+    let mut bgra = Vec::with_capacity((width * height * 4) as usize);
+    for pixel in rgba.pixels() {
+        let [r, g, b, a] = pixel.0;
+        bgra.extend_from_slice(&[b, g, r, a]);
+    }
     Arc::new(
-        image::load_from_memory(include_bytes!("../assets/brand/sodam-logo-tray.png"))
-            .expect("内置应用图标应为有效 PNG")
-            .to_rgba8(),
+        gpui::BgraImage::from_bgra(width, height, bgra).expect("内置应用图标尺寸应为有效 BGRA"),
     )
 }
 
@@ -124,7 +133,7 @@ fn start_tray_service(
                 cx.update(|cx| app.update(cx, |_, cx| cx.notify()));
             }
 
-            if tick % 2 == 0 {
+            if tick.is_multiple_of(2) {
                 single_probe.check();
                 if activations.try_recv().is_ok() {
                     for _ in 1..MAX_ACTIVATIONS_PER_TICK {
@@ -215,7 +224,7 @@ fn start_tray_service(
                     .detach();
                 }
             }
-            if tick % 5 == 0 {
+            if tick.is_multiple_of(5) {
                 tray_probe.app_entry();
                 cx.update(|cx| {
                     let now = app.update(cx, |root, _cx| {
@@ -259,30 +268,22 @@ fn start_tray_service(
     .detach();
 }
 
+thread_local! {
+    /// 开窗现在是异步 Task：请求落地前再点托盘 / 再收一次单实例激活，不能再开第二个窗口。
+    static WINDOW_OPEN_PENDING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 /// 打开或激活主窗口；由托盘的 Show 命令和单实例激活调用。
 fn show_window(cx: &mut App, app: &Entity<app::Root>) {
     // 没有窗口（关窗收进托盘时窗口是真销毁的）就先重建，然后再统一激活。
     if cx.windows().is_empty() {
-        if let Err(error) = open_main_window(cx, app) {
-            // 点了没反应最容易被当成卡死。日志写一条；界面这边没有窗口可画，
-            // 所以发一条 Error 级轻提示——它会在下次开窗时补弹一次。
-            let detail = format!("{error:#}");
-            sodam_core::log_outlet::log_event(
-                sodam_core::log_outlet::LogLevel::Error,
-                sodam_core::log_outlet::LogTopic::App,
-                "open_main_window_failed",
-                &[("detail", detail.as_str())],
-            );
-            app.update(cx, |root, cx| {
-                let text = root.tr("打开主窗口失败，重启应用再试").to_string();
-                root.notify_error_once("open-main-window-failed", text);
-                cx.notify();
-            });
-            cx.activate(true);
+        if WINDOW_OPEN_PENDING.with(|pending| pending.replace(true)) {
             return;
         }
+        open_main_window(cx, app);
+        return;
     }
-    // 复用的窗口和刚重建的窗口都走这一句：Windows 上新开的窗口不保证直接到前台。
+    // 复用的窗口：Windows 上新开的窗口不保证直接到前台。
     if let Some(window) = cx.windows().first() {
         let _ = window.update(cx, |_, window, _| window.activate_window());
     }
@@ -293,24 +294,60 @@ fn show_window(cx: &mut App, app: &Entity<app::Root>) {
 ///
 /// 关窗钩子是窗口级的，窗口每次重建都要重新注册。首次启动和托盘恢复
 /// 必须共用这一个入口，否则恢复出来的窗口又变回「关窗即消失」。
-fn open_main_window(cx: &mut App, app: &Entity<app::Root>) -> anyhow::Result<()> {
+fn open_main_window(cx: &mut App, app: &Entity<app::Root>) {
     let options = main_window_options(cx);
     let root = app.clone();
-    cx.open_window(options, move |window, cx| {
-        // 系统媒体控制要等窗口存在：Windows 的 SMTC 挂在 HWND 上。
-        media::attach(native_handle(window), cx);
-        // 关窗不直接销毁窗口：交给 Root 按「关闭按钮行为」决定退出还是收进托盘。
-        let close_root = root.clone();
-        window.on_window_should_close(cx, move |_window, cx| {
-            close_root.update(cx, |root, cx| root.handle_close_request(cx))
-        });
-        // 窗口失焦时收尾滑条拖动：每个窗口打开时重挂一次观察者。
-        root.update(cx, move |root, cx| {
-            root.watch_window_activation(window, cx);
-        });
-        root
+    let error_app = app.clone();
+    cx.spawn(async move |cx| {
+        let opened = cx
+            .open_window(options, move |window, cx| {
+                // 系统媒体控制要等窗口存在：Windows 的 SMTC 挂在 HWND 上。
+                media::attach(native_handle(window), cx);
+                // 关窗不直接销毁窗口：交给 Root 按「关闭按钮行为」决定退出还是收进托盘。
+                let close_root = root.clone();
+                window.on_window_should_close(cx, move |_window, cx| {
+                    close_root.update(cx, |root, cx| root.handle_close_request(cx))
+                });
+                // 窗口失焦时收尾滑条拖动：每个窗口打开时重挂一次观察者。
+                root.update(cx, move |root, cx| {
+                    root.watch_window_activation(window, cx);
+                });
+                root
+            })
+            .await;
+        WINDOW_OPEN_PENDING.with(|pending| pending.set(false));
+        match opened {
+            Ok(_) => {
+                // 刚重建的窗口也走这一句：Windows 上新开的窗口不保证直接到前台。
+                cx.update(|cx| {
+                    if let Some(window) = cx.windows().first() {
+                        let _ = window.update(cx, |_, window, _| window.activate_window());
+                    }
+                    cx.activate(true);
+                });
+            }
+            Err(error) => {
+                // 点了没反应最容易被当成卡死。日志写一条；界面这边没有窗口可画，
+                // 所以发一条 Error 级轻提示——它会在下次开窗时补弹一次。
+                let detail = format!("{error:#}");
+                sodam_core::log_outlet::log_event(
+                    sodam_core::log_outlet::LogLevel::Error,
+                    sodam_core::log_outlet::LogTopic::App,
+                    "open_main_window_failed",
+                    &[("detail", detail.as_str())],
+                );
+                cx.update(|cx| {
+                    error_app.update(cx, |root, cx| {
+                        let text = root.tr("打开主窗口失败，重启应用再试").to_string();
+                        root.notify_error_once("open-main-window-failed", text);
+                        cx.notify();
+                    });
+                    cx.activate(true);
+                });
+            }
+        }
     })
-    .map(|_| ())
+    .detach();
 }
 
 fn main() {
@@ -348,7 +385,7 @@ fn main() {
             // 播放快捷键：应用内三键（可在设置页重绑）。
             let settings = app.read(cx).settings.clone();
             shortcuts::install(cx, &settings, app.clone());
-            open_main_window(cx, &app).expect("打开主窗口失败");
+            show_window(cx, &app);
 
             // 自绘标题栏的关闭按钮派发这个动作：和平台关窗钩子共用一套策略。
             // 动作可能是在窗口更新途中派发的，推到这一轮之后再动窗口。
