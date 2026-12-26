@@ -324,7 +324,6 @@ fn open_main_window(cx: &mut App, app: &Entity<app::Root>, open_guard: WindowOpe
                 root
             })
             .await;
-        drop(open_guard);
         match opened {
             Ok(window) => {
                 // 新开的窗口同样显式激活一次。
@@ -351,6 +350,8 @@ fn open_main_window(cx: &mut App, app: &Entity<app::Root>, open_guard: WindowOpe
                 });
             }
         }
+        // 成功激活或失败提示都处理完再清零；再点托盘 / 单实例就能重新尝试开窗。
+        drop(open_guard);
     })
     .detach();
 }

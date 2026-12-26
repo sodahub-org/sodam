@@ -16,8 +16,12 @@
 use crate::app::{Nav, Root};
 use crate::shortcuts::{context_predicate, load_binding, GLOBAL_CONTEXT, INPUT_CONTEXT};
 use crate::ui::text_field::{Direction, Edge, TextField, Unit};
+use std::rc::Rc;
 
-use gpui::{actions, Action, App, ClipboardItem, ClipboardKind, Context, KeyBinding, Window};
+use gpui::{
+    actions, Action, App, ClipboardItem, ClipboardKind, Context, KeyBinding,
+    KeyBindingContextPredicate, Window,
+};
 
 actions!(
     text_input,
@@ -52,19 +56,14 @@ actions!(
 /// 加载一条键位。`KeyBinding::load` 从 `cx` 里的 gpui 平台信息取 OS 来解析 `secondary-`
 /// （macOS 是 ⌘，其它平台是 Ctrl），也能吃设置里存下来的动态串；解析失败记日志跳过，
 /// 不在重建 keymap 的时候 panic。
-fn binding<A: Action>(cx: &App, source: &str, action: A, context: &str) -> Option<KeyBinding> {
-    let context = context_predicate(context)?;
-    load_binding(cx, source, Box::new(action), Some(context))
-}
-
 fn bind<A: Action>(
     cx: &App,
     bindings: &mut Vec<KeyBinding>,
     source: &str,
     action: A,
-    context: &str,
+    context: &Rc<KeyBindingContextPredicate>,
 ) {
-    if let Some(binding) = binding(cx, source, action, context) {
+    if let Some(binding) = load_binding(cx, source, Box::new(action), Some(context.clone())) {
         bindings.push(binding);
     }
 }
@@ -74,109 +73,103 @@ fn bind<A: Action>(
 /// [`crate::shortcuts::apply`] 每次重建 keymap（`clear_key_bindings` 是整表擦除，
 /// gpui 没有按作用域清除的 API）之后都必须把这份重新绑上，否则编辑键会静默失效。
 pub fn bindings(cx: &App) -> Vec<KeyBinding> {
+    let Some(context) = context_predicate(INPUT_CONTEXT) else {
+        return Vec::new();
+    };
     let mut bindings = Vec::new();
-    bind(cx, &mut bindings, "backspace", Backspace, INPUT_CONTEXT);
-    bind(cx, &mut bindings, "delete", Delete, INPUT_CONTEXT);
-    bind(cx, &mut bindings, "left", Left, INPUT_CONTEXT);
-    bind(cx, &mut bindings, "right", Right, INPUT_CONTEXT);
-    bind(cx, &mut bindings, "home", Home, INPUT_CONTEXT);
-    bind(cx, &mut bindings, "end", End, INPUT_CONTEXT);
-    bind(cx, &mut bindings, "enter", Submit, INPUT_CONTEXT);
-    bind(cx, &mut bindings, "escape", Cancel, INPUT_CONTEXT);
+    bind(cx, &mut bindings, "backspace", Backspace, &context);
+    bind(cx, &mut bindings, "delete", Delete, &context);
+    bind(cx, &mut bindings, "left", Left, &context);
+    bind(cx, &mut bindings, "right", Right, &context);
+    bind(cx, &mut bindings, "home", Home, &context);
+    bind(cx, &mut bindings, "end", End, &context);
+    bind(cx, &mut bindings, "enter", Submit, &context);
+    bind(cx, &mut bindings, "escape", Cancel, &context);
     // Shift 扩选与移动键一一对应，语义是「锚点不动、活动端走」。
-    bind(cx, &mut bindings, "shift-left", SelectLeft, INPUT_CONTEXT);
-    bind(cx, &mut bindings, "shift-right", SelectRight, INPUT_CONTEXT);
-    bind(cx, &mut bindings, "shift-home", SelectHome, INPUT_CONTEXT);
-    bind(cx, &mut bindings, "shift-end", SelectEnd, INPUT_CONTEXT);
-    // 全选与剪贴板：`secondary-` 的解析见 `binding`。
-    bind(cx, &mut bindings, "secondary-a", SelectAll, INPUT_CONTEXT);
-    bind(cx, &mut bindings, "secondary-c", Copy, INPUT_CONTEXT);
-    bind(cx, &mut bindings, "secondary-x", Cut, INPUT_CONTEXT);
-    bind(cx, &mut bindings, "secondary-v", Paste, INPUT_CONTEXT);
-    bind(cx, &mut bindings, "secondary-z", Undo, INPUT_CONTEXT);
-    bind(cx, &mut bindings, "secondary-shift-z", Redo, INPUT_CONTEXT);
+    bind(cx, &mut bindings, "shift-left", SelectLeft, &context);
+    bind(cx, &mut bindings, "shift-right", SelectRight, &context);
+    bind(cx, &mut bindings, "shift-home", SelectHome, &context);
+    bind(cx, &mut bindings, "shift-end", SelectEnd, &context);
+    // 全选与剪贴板：`secondary-` 由 `load_binding` 按平台解析。
+    bind(cx, &mut bindings, "secondary-a", SelectAll, &context);
+    bind(cx, &mut bindings, "secondary-c", Copy, &context);
+    bind(cx, &mut bindings, "secondary-x", Cut, &context);
+    bind(cx, &mut bindings, "secondary-v", Paste, &context);
+    bind(cx, &mut bindings, "secondary-z", Undo, &context);
+    bind(cx, &mut bindings, "secondary-shift-z", Redo, &context);
     if cfg!(target_os = "macos") {
         // macOS 的惯例：`⌥←/→` 按词移动，`⌘←/→` 是行首/行尾（与 shortcuts.rs 顶部注释里
         // 「不把 ⌘←/⌘→ 用作播放键」的理由一致），`⌥退格` 删一个词。
-        bind(cx, &mut bindings, "alt-left", WordLeft, INPUT_CONTEXT);
-        bind(cx, &mut bindings, "alt-right", WordRight, INPUT_CONTEXT);
+        bind(cx, &mut bindings, "alt-left", WordLeft, &context);
+        bind(cx, &mut bindings, "alt-right", WordRight, &context);
         bind(
             cx,
             &mut bindings,
             "alt-backspace",
             DeleteWordBackward,
-            INPUT_CONTEXT,
+            &context,
         );
-        bind(cx, &mut bindings, "cmd-left", Home, INPUT_CONTEXT);
-        bind(cx, &mut bindings, "cmd-right", End, INPUT_CONTEXT);
+        bind(cx, &mut bindings, "cmd-left", Home, &context);
+        bind(cx, &mut bindings, "cmd-right", End, &context);
         bind(
             cx,
             &mut bindings,
             "alt-shift-left",
             SelectWordLeft,
-            INPUT_CONTEXT,
+            &context,
         );
         bind(
             cx,
             &mut bindings,
             "alt-shift-right",
             SelectWordRight,
-            INPUT_CONTEXT,
+            &context,
         );
-        bind(
-            cx,
-            &mut bindings,
-            "cmd-shift-left",
-            SelectHome,
-            INPUT_CONTEXT,
-        );
-        bind(
-            cx,
-            &mut bindings,
-            "cmd-shift-right",
-            SelectEnd,
-            INPUT_CONTEXT,
-        );
+        bind(cx, &mut bindings, "cmd-shift-left", SelectHome, &context);
+        bind(cx, &mut bindings, "cmd-shift-right", SelectEnd, &context);
     } else {
-        bind(cx, &mut bindings, "ctrl-left", WordLeft, INPUT_CONTEXT);
-        bind(cx, &mut bindings, "ctrl-right", WordRight, INPUT_CONTEXT);
+        bind(cx, &mut bindings, "ctrl-left", WordLeft, &context);
+        bind(cx, &mut bindings, "ctrl-right", WordRight, &context);
         bind(
             cx,
             &mut bindings,
             "ctrl-backspace",
             DeleteWordBackward,
-            INPUT_CONTEXT,
+            &context,
         );
         bind(
             cx,
             &mut bindings,
             "ctrl-shift-left",
             SelectWordLeft,
-            INPUT_CONTEXT,
+            &context,
         );
         bind(
             cx,
             &mut bindings,
             "ctrl-shift-right",
             SelectWordRight,
-            INPUT_CONTEXT,
+            &context,
         );
         // Windows/Linux 的第二个重做键（`Ctrl+Y`）；macOS 只有 `⌘⇧Z`。
-        bind(cx, &mut bindings, "ctrl-y", Redo, INPUT_CONTEXT);
+        bind(cx, &mut bindings, "ctrl-y", Redo, &context);
     }
     bindings
 }
 
 /// 「聚焦搜索框」的固定绑定（不可在设置页重绑，见 `shortcuts::reserved_feature`）。
 ///
-/// 固定绑定同样走 `binding`，`secondary-` 不用分平台写两条。
+/// 固定绑定同样经 `load_binding`，`secondary-` 不用分平台写两条。
 /// [`crate::shortcuts::apply`] 重建 keymap 之后必须一起重发，理由同 [`bindings()`]。
 pub fn focus_bindings(cx: &App) -> Vec<KeyBinding> {
-    binding(
+    let Some(context) = context_predicate(GLOBAL_CONTEXT) else {
+        return Vec::new();
+    };
+    load_binding(
         cx,
         crate::shortcuts::FOCUS_SEARCH_SOURCE,
-        FocusSearch,
-        GLOBAL_CONTEXT,
+        Box::new(FocusSearch),
+        Some(context),
     )
     .into_iter()
     .collect()
@@ -534,7 +527,8 @@ mod tests {
     fn search_bindings_resolve_and_secondary_follows_host_os() {
         let cx = gpui::TestAppContext::single();
         let bindings = cx.update(|cx| bindings(cx));
-        assert!(!bindings.is_empty(), "搜索框绑定不该是空的");
+        let expected = if cfg!(target_os = "macos") { 27 } else { 24 };
+        assert_eq!(bindings.len(), expected, "搜索框绑定条数不对");
         for binding in &bindings {
             assert_eq!(
                 binding.keystrokes().len(),
@@ -549,5 +543,24 @@ mod tests {
         let keystroke = select_all.keystrokes()[0].inner();
         assert_eq!(keystroke.key.as_str(), "a");
         assert_secondary_resolves_per_platform(keystroke, "全选");
+        if cfg!(target_os = "macos") {
+            let cmd_left = bindings
+                .iter()
+                .find(|binding| {
+                    binding.action().partial_eq(&Home)
+                        && binding.keystrokes()[0].inner().key.as_str() == "left"
+                })
+                .expect("macOS 的 cmd-left 应当绑在 Home 上");
+            assert!(cmd_left.keystrokes()[0].inner().modifiers.platform);
+        } else {
+            let ctrl_y = bindings
+                .iter()
+                .find(|binding| {
+                    binding.action().partial_eq(&Redo)
+                        && binding.keystrokes()[0].inner().key.as_str() == "y"
+                })
+                .expect("非 macOS 的 ctrl-y 应当绑在 Redo 上");
+            assert!(ctrl_y.keystrokes()[0].inner().modifiers.control);
+        }
     }
 }

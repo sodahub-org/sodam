@@ -178,9 +178,12 @@ const HOST_OS: OperatingSystem = OperatingSystem::FreeBsd;
     target_os = "linux",
     target_os = "freebsd"
 )))]
-compile_error!("sodam 只支持 macOS / Windows / Linux / FreeBSD");
+const HOST_OS: OperatingSystem = OperatingSystem::Unknown;
 
-/// 把编译目标映射成 gpui 的 OS 枚举，供键位解析和规范化用。
+/// 把编译目标映射成 gpui 的 OS 枚举，供键位解析和规范化共用。
+///
+/// 没列出的平台退回 `Unknown`，gpui 按非 macOS 处理（`secondary-` 用 Ctrl），
+/// 解析和规范化走同一个值，不会出现能存不能按的串。
 const fn host_os() -> OperatingSystem {
     HOST_OS
 }
