@@ -3645,30 +3645,152 @@ impl Root {
         cx.notify();
     }
 
-    /// 回到发现页时复用现有推荐队列，不能重置播放进度或重复装载。
+    /// 打开发现页：只切换页面并加载独立推荐缓存，不打断当前播放或替换队列。
     pub fn activate_recommendation(&mut self, cx: &mut Context<Self>) {
-        // 有失败终态时，点「推荐」的语义就是重试：队列里可能是上一次的旧内容，
-        // 跳到播放页会让用户看不到失败提示，也和页面上的重试按钮自相矛盾（#55）。
-        if self.recommendation_error.is_some() {
+        // 正在把推荐队列切换到别的来源时回到发现页：作废在途换队，避免旧结果
+        // 回来把用户从发现页强行拉去播放页。
+        if self.queue_origin == QueueOrigin::Feed && self.switching_queue.is_some() {
+            self.abandon_queue_switch();
+        }
+        self.set_nav(Nav::Home, cx);
+        self.ensure_discover_loaded(cx);
+        if self.scene_modes_needs_request() {
+            self.start_scene_modes_request(false, cx);
+        }
+    }
+
+    fn ensure_discover_loaded(&mut self, cx: &mut Context<Self>) {
+        // 当前队列本身就是推荐流时，发现页直接显示正在使用的推荐队列。
+        if self.queue_origin == QueueOrigin::Feed {
+            return;
+        }
+        if self.switching_queue.is_some() || self.loading_recommendation || self.loading_discover {
+            return;
+        }
+        if self.discover_tracks.is_empty() && self.discover_error.is_none() {
+            self.load_discover(cx);
+        }
+    }
+
+    /// 发现页独立推荐缓存首次装载；只写 discover_*，不碰播放队列和引擎。
+    fn load_discover(&mut self, cx: &mut Context<Self>) {
+        if self.loading_discover || self.settings.cookie.trim().is_empty() {
+            return;
+        }
+        self.loading_discover = true;
+        self.discover_error = None;
+        self.discover_request_seq = self.discover_request_seq.wrapping_add(1);
+        let request_seq = self.discover_request_seq;
+        let auth_epoch = self.auth_epoch;
+        let settings = self.settings.clone();
+        let played_media = self.play_reporter.played_media();
+        let work = cx.background_spawn(async move {
+            sodam_core::library::recommended_start(&Session::new(settings), &played_media)
+        });
+        cx.spawn(async move |this, cx| {
+            let mut work = work;
+            let result = first_of(
+                &mut work,
+                cx.background_executor().timer(RECOMMENDATION_DEADLINE),
+            )
+            .await;
+            if result.is_none() {
+                work.detach();
+            }
+            let _ = this.update(cx, |root, cx| {
+                if root.discover_request_seq != request_seq || root.auth_epoch != auth_epoch {
+                    return;
+                }
+                root.loading_discover = false;
+                match result {
+                    Some(Ok(start)) => {
+                        root.discover_tracks = Arc::new(start.tracks);
+                        root.discover_source = Some(start.source);
+                        root.discover_error = None;
+                    }
+                    Some(Err(err)) => {
+                        let message = root.failure_text("加载推荐队列失败", &err, REMOTE_TEXT);
+                        root.discover_error = Some(message);
+                    }
+                    None => {
+                        let message = root.tr(REMOTE_TEXT).to_string();
+                        root.discover_error = Some(message);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// 发现页独立推荐缓存的「加载更多」；当前播放队列保持不变。
+    pub(crate) fn load_more_discover(&mut self, manual: bool, cx: &mut Context<Self>) {
+        let Some(source) = self.discover_source.clone() else {
+            return;
+        };
+        if !source.has_more
+            || self.loading_discover
+            || self.loading_more_discover
+            || self.settings.cookie.trim().is_empty()
+        {
+            return;
+        }
+        self.loading_more_discover = true;
+        self.discover_request_seq = self.discover_request_seq.wrapping_add(1);
+        let request_seq = self.discover_request_seq;
+        let auth_epoch = self.auth_epoch;
+        if manual {
+            self.set_status_text(self.tr("正在加载更多推荐…"));
+        }
+        cx.notify();
+        let settings = self.settings.clone();
+        let played_media = self.play_reporter.played_media();
+        let work = cx.background_spawn(async move {
+            sodam_core::library::recommended_append(&Session::new(settings), &source, &played_media)
+        });
+        cx.spawn(async move |this, cx| {
+            let result = work.await;
+            let _ = this.update(cx, |root, cx| {
+                if root.discover_request_seq != request_seq || root.auth_epoch != auth_epoch {
+                    return;
+                }
+                root.loading_more_discover = false;
+                match result {
+                    Ok(batch) => {
+                        let mut tracks = root.discover_tracks.as_ref().clone();
+                        let added = batch.tracks.len();
+                        tracks.extend(batch.tracks);
+                        root.discover_tracks = Arc::new(tracks);
+                        root.discover_source = Some(batch.source);
+                        let covers: Vec<String> = root
+                            .discover_tracks
+                            .iter()
+                            .map(|track| track.cover.clone())
+                            .collect();
+                        root.ensure_covers(&covers, cx);
+                        root.set_status("已加载 {} 首推荐", &[added.to_string()]);
+                    }
+                    Err(err) => {
+                        let message = root.failure_text("加载更多推荐失败", &err, REMOTE_TEXT);
+                        root.notify_warning_once("recommendation-more-failed", message);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn retry_recommendation_or_discover(&mut self, cx: &mut Context<Self>) {
+        if self.queue_origin == QueueOrigin::Feed {
             self.retry_recommendation(cx);
             return;
         }
-        if matches!(self.queue_origin, QueueOrigin::Feed) {
-            // 正在切换到别的模式/歌单时回到发现页：作废在途换队，避免旧结果回来
-            // 把用户从发现页强行拉去播放页。
-            if self.switching_queue.is_some() {
-                self.abandon_queue_switch();
-            }
-            self.set_nav(Nav::Home, cx);
+        if self.loading_discover {
             return;
         }
-        // 在途请求不能吞掉点击：用户至少要知道「正在加载」。（#55）
-        if self.loading_recommendation {
-            self.set_status_text(self.tr("推荐队列还在加载，稍等一下…"));
-            cx.notify();
-            return;
-        }
-        self.start_recommendation(true, cx);
+        self.discover_error = None;
+        self.load_discover(cx);
     }
 
     /// 推荐页失败终态的「重试」入口。
@@ -4529,6 +4651,12 @@ impl Root {
         self.pending_engine_load = None;
         self.progress_token = None;
         self.playback_error = None;
+        self.discover_request_seq = self.discover_request_seq.wrapping_add(1);
+        self.discover_tracks = Arc::new(Vec::new());
+        self.discover_source = None;
+        self.loading_discover = false;
+        self.loading_more_discover = false;
+        self.discover_error = None;
         // 首页直接读这个字段显示；留着会让新账号一进门就看到旧账号的失败屏。
         self.recommendation_error = None;
         self.playing = false;
@@ -5352,17 +5480,11 @@ impl Root {
             match self.nav {
                 // 已经有失败终态时不自动重发：否则「失败 → set_nav(Home) → 再发」会变成
                 // 断网下的无限重试循环。此时页面显示重试入口，重试由用户显式触发（#55）。
-                Nav::Home
-                    if self.recommendation_error.is_none()
-                        && (self.queue_origin != QueueOrigin::Feed || self.queue.is_empty()) =>
-                {
-                    self.start_recommendation(true, cx);
+                Nav::Home => {
+                    self.ensure_discover_loaded(cx);
                     if self.scene_modes_needs_request() {
                         self.start_scene_modes_request(false, cx);
                     }
-                }
-                Nav::Home if self.scene_modes_needs_request() => {
-                    self.start_scene_modes_request(false, cx)
                 }
                 // 听歌模式只负责首屏懒加载；“加载更多”必须由用户显式点击。
                 // 探索卡已经加载过时，仍要给过期的常用模式一次后台换新（#394）。
@@ -5817,6 +5939,11 @@ impl Root {
             Nav::Home => QueueOrigin::Feed,
             _ => self.queue_origin.clone(),
         };
+        if self.queue_origin == QueueOrigin::Feed {
+            // 从发现页显式点播推荐曲目：切到推荐队列并使用无限流的列表循环。
+            self.queue.mode = PlayMode::ListLoop;
+            self.recommendation = self.discover_source.clone();
+        }
         self.set_status("已入队：{}", std::slice::from_ref(&title));
         // `queue.replace` 会清空随机轮次。随机模式下直接点歌单里某首歌时，
         // 这里要立刻补生成，否则抽屉的「接下来」是空的，要等下一次切歌才有。
@@ -7768,30 +7895,31 @@ mod recommendation_gate_tests {
         assert!(RECOMMENDATION_DEADLINE <= std::time::Duration::from_secs(10));
     }
 
-    /// 有失败终态时，左栏「推荐」的语义必须是重试，而不是跳播放页。
-    ///
-    /// 否则：失败后队列里还留着上一次的推荐内容、`queue_origin` 仍是 `Feed`，
-    /// `activate_recommendation` 会直接跳去播放页——用户看不到失败提示，
-    /// 只能靠页面上的重试按钮，两个入口行为自相矛盾（#55）。
+    /// 左栏「发现」只打开发现页，不能原地启动推荐装载或替换当前播放队列。
     #[test]
-    fn clicking_home_with_a_failed_terminal_state_retries() {
+    fn opening_discover_never_starts_or_replaces_playback_queue() {
         let source = include_str!("app_actions.rs");
         let body = source
             .split("pub fn activate_recommendation")
             .nth(1)
             .expect("activate_recommendation 应当存在");
-        let body = &body[..body.find("pub fn begin_queue_switch").unwrap_or(body.len())];
-
-        let retry_at = body
-            .find("recommendation_error.is_some()")
-            .expect("必须先判断失败终态：否则断网失败后点「推荐」会跳到播放页，永远不会重试");
-        let feed_at = body
-            .find("QueueOrigin::Feed)")
-            .expect("应当保留「已是推荐队列则复用」的分支");
+        let body = &body[..body.find("fn ensure_discover_loaded").unwrap_or(body.len())];
         assert!(
-            retry_at < feed_at,
-            "重试判断必须排在「已是推荐队列」之前，否则不会被命中"
+            !body.contains("start_recommendation("),
+            "发现页不能直接启动推荐播放队列"
         );
+        assert!(body.contains("set_nav(Nav::Home"), "必须先切到发现页");
+        assert!(
+            body.contains("ensure_discover_loaded"),
+            "发现页应加载独立推荐缓存"
+        );
+        let ensure = source
+            .split("fn ensure_discover_loaded")
+            .nth(1)
+            .expect("ensure_discover_loaded 应当存在");
+        let ensure = &ensure[..ensure.find("fn load_discover").unwrap_or(ensure.len())];
+        assert!(ensure.contains("load_discover(cx)"));
+        assert!(!ensure.contains("start_recommendation("));
     }
 }
 
@@ -9391,6 +9519,24 @@ mod queue_switch_callback_tests {
             let seq = root.lyrics_request_seq;
             root.load_lyrics(track("a"), false, cx);
             assert_eq!(root.lyrics_request_seq, seq);
+        });
+    }
+
+    /// 听歌单时点开发现页，只切页面并加载独立推荐缓存，不打断当前播放。
+    #[gpui::test]
+    async fn opening_discover_keeps_playing_playlist(cx: &mut TestAppContext) {
+        let root = open_root(cx);
+        cx.update_entity(&root, |root, cx| {
+            root.queue.replace(vec![track("mine")], 0);
+            root.queue_origin = QueueOrigin::Playlist("p".to_string());
+            root.playing = true;
+            root.nav = Nav::Lyrics;
+            root.activate_recommendation(cx);
+            assert_eq!(root.nav, Nav::Home);
+            assert!(root.playing, "打开发现页不能停播");
+            assert_eq!(root.queue.current().unwrap().id, "mine");
+            assert!(matches!(root.queue_origin, QueueOrigin::Playlist(_)));
+            assert!(!root.loading_recommendation);
         });
     }
 

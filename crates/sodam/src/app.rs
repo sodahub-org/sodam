@@ -512,6 +512,13 @@ pub struct Root {
     /// 官方推荐队列分页状态。
     pub recommendation: Option<RecommendationSource>,
     pub loading_recommendation: bool,
+    /// 发现页独立浏览用的推荐缓存；浏览发现不替换当前播放队列。
+    pub discover_tracks: Arc<Vec<TrackItem>>,
+    pub discover_source: Option<RecommendationSource>,
+    pub loading_discover: bool,
+    pub loading_more_discover: bool,
+    pub discover_error: Option<String>,
+    pub(crate) discover_request_seq: u64,
     /// 推荐队列**首次装载**失败的原因（用户可见的那一句，`None` = 没有失败）。
     ///
     /// 只描述队列本身，不是播放错误：播放错误有自己的 `playback_error`。有值时推荐页
@@ -1128,6 +1135,12 @@ impl Root {
             playing: false,
             recommendation: None,
             loading_recommendation: false,
+            discover_tracks: Arc::new(Vec::new()),
+            discover_source: None,
+            loading_discover: false,
+            loading_more_discover: false,
+            discover_error: None,
+            discover_request_seq: 0,
             recommendation_error: None,
             switching_queue: None,
             queue_switch_seq: 0,

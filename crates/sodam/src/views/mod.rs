@@ -974,7 +974,7 @@ fn recommendation_error_state(root: &Root, message: String, cx: &mut Context<Roo
         .child(
             compact_retry_pill("retry-recommendation", root.tr("重试加载")).on_click(cx.listener(
                 |root, _event: &ClickEvent, _window, cx| {
-                    root.retry_recommendation(cx);
+                    root.retry_recommendation_or_discover(cx);
                 },
             )),
         )

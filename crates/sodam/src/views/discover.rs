@@ -4,6 +4,7 @@ use super::*;
 use crate::app::QueueOrigin;
 use crate::ui::middle_drag::DragTarget;
 use crate::ui::spinner::spinner;
+use sodam_core::library::RecommendationSource;
 use sodam_core::models::TrackItem;
 use std::sync::Arc;
 
@@ -15,30 +16,62 @@ pub(crate) fn discover_view(root: &Root, cx: &mut Context<Root>) -> AnyElement {
     if !logged_in {
         return signed_out_state(root, cx);
     }
-    if let Some(message) = &root.recommendation_error {
-        return centered_state(recommendation_error_state(root, message.clone(), cx));
+    // 当前队列正在使用或装载推荐流时，发现页直接显示这份推荐队列。
+    let feed_flow = root.queue_origin == QueueOrigin::Feed
+        || matches!(root.switching_queue.as_ref(), Some(QueueOrigin::Feed));
+    if feed_flow {
+        if let Some(message) = &root.recommendation_error {
+            return centered_state(recommendation_error_state(root, message.clone(), cx));
+        }
+        let feed_ready = root.queue_origin == QueueOrigin::Feed;
+        let tracks = root.queue_cache.1.clone();
+        if root.loading_recommendation && (!feed_ready || tracks.is_empty()) {
+            return centered_state(loading_state(root.tr("正在准备推荐队列…")));
+        }
+        if !feed_ready || tracks.is_empty() {
+            if feed_ready && root.recommendation.is_some() {
+                return empty_recommendation_state(root, cx);
+            }
+            return centered_state(recommendation_error_state(
+                root,
+                root.tr("推荐队列还没有加载").to_string(),
+                cx,
+            ));
+        }
+        return render_discovery(
+            root,
+            cx,
+            tracks,
+            root.recommendation.clone(),
+            root.loading_recommendation,
+            true,
+        );
     }
-    if root.switching_queue.is_some() && root.queue_origin != QueueOrigin::Feed {
+    if root.switching_queue.is_some() {
         return centered_state(loading_state(&root.switching_label));
     }
-    let feed_ready = root.queue_origin == QueueOrigin::Feed;
-    let tracks = root.queue_cache.1.clone();
-    // 首次装载（或从别的源切回推荐）还没有可展示的推荐曲目：给加载态；
-    // 已有缓存内容时后台分页/刷新不遮住页面，只在列表底部显示状态。
-    if root.loading_recommendation && (!feed_ready || tracks.is_empty()) {
+    if let Some(message) = &root.discover_error {
+        return centered_state(recommendation_error_state(root, message.clone(), cx));
+    }
+    let tracks = root.discover_tracks.clone();
+    if root.loading_discover && tracks.is_empty() {
         return centered_state(loading_state(root.tr("正在准备推荐队列…")));
     }
-    if !feed_ready || tracks.is_empty() {
-        if feed_ready && root.recommendation.is_some() {
-            return empty_recommendation_state(root, cx);
-        }
+    if tracks.is_empty() {
         return centered_state(recommendation_error_state(
             root,
             root.tr("推荐队列还没有加载").to_string(),
             cx,
         ));
     }
-    render_discovery(root, cx, tracks)
+    render_discovery(
+        root,
+        cx,
+        tracks,
+        root.discover_source.clone(),
+        root.loading_more_discover,
+        false,
+    )
 }
 
 fn centered_state(child: AnyElement) -> AnyElement {
@@ -144,12 +177,19 @@ fn render_discovery(
     root: &Root,
     cx: &mut Context<Root>,
     tracks: Arc<Vec<TrackItem>>,
+    source: Option<RecommendationSource>,
+    loading_more: bool,
+    live_feed: bool,
 ) -> AnyElement {
     let entity = cx.entity();
     let track_count = tracks.len();
-    let hero_index = root.queue.index().min(track_count.saturating_sub(1));
+    let hero_index = if live_feed {
+        root.queue.index().min(track_count.saturating_sub(1))
+    } else {
+        0
+    };
     let hero_track = tracks.get(hero_index).cloned();
-    let hero_is_playing = root.playing && root.pending_track.is_none();
+    let hero_is_playing = live_feed && root.playing && root.pending_track.is_none();
     let measured_width = root.list_width.lock().map(|width| *width).unwrap_or(1200.0);
     let cols = columns_for(measured_width);
     let banner_edge = (measured_width * 0.68).clamp(theme::size::BANNER_HEIGHT, 768.0);
@@ -167,7 +207,11 @@ fn render_discovery(
     let liked_ids = root.liked_ids.clone();
     let covers = root.cover_store.paths_handle();
     let cover_mailbox = root.cover_mailbox.clone();
-    let current_track_id = root.queue.current().map(|track| track.id.clone());
+    let current_track_id = if live_feed {
+        root.queue.current().map(|track| track.id.clone())
+    } else {
+        None
+    };
     let unplayable = root.unplayable.snapshot();
     let mut hero_cover_path = None;
     if let Some(track) = &hero_track {
@@ -196,8 +240,7 @@ fn render_discovery(
             )
         })
         .collect();
-    let selected_scene = root
-        .recommendation
+    let selected_scene = source
         .as_ref()
         .and_then(|source| source.scene.as_ref())
         .map(|scene| scene.sub_queue_type.clone());
@@ -229,12 +272,10 @@ fn render_discovery(
     let load_more_label = root.tr("加载更多推荐").to_string();
     let no_more_label = root.tr("没有更多推荐了").to_string();
 
-    let source_has_more = root
-        .recommendation
+    let source_has_more = source
         .as_ref()
         .map(|source| source.has_more)
         .unwrap_or(true);
-    let loading_more = root.loading_recommendation;
     // 发现页和搜索详情独立滚动；分页只追加，保留当前视口。
     let list_state = root.discover_list.clone();
     let total_items = track_count + 2;
@@ -321,10 +362,16 @@ fn render_discovery(
                                         .hover(|style| style.opacity(0.9))
                                         .on_click(move |_event: &ClickEvent, _window, cx: &mut gpui::App| {
                                             play_entity.update(cx, |root, cx| {
-                                                if !root.playing && root.pending_track.is_none() {
-                                                    root.toggle_play(cx);
+                                                if live_feed {
+                                                    if !root.playing && root.pending_track.is_none() {
+                                                        root.toggle_play(cx);
+                                                    }
+                                                    root.open_playback(cx);
+                                                } else {
+                                                    let tracks = root.discover_tracks.clone();
+                                                    root.play_selected_arc(tracks, 0, cx);
+                                                    root.open_playback(cx);
                                                 }
-                                                root.open_playback(cx);
                                             });
                                         })
                                         .child(
@@ -490,13 +537,18 @@ fn render_discovery(
                     .h(px(theme::size::LIST_ROW))
                     .into_any_element();
             };
+            let click = if live_feed {
+                TrackClick::JumpInQueue
+            } else {
+                TrackClick::PlayFrom
+            };
             return track_row(
                 &entity,
                 track,
                 track_index,
                 cols,
                 tracks.clone(),
-                TrackClick::JumpInQueue,
+                click,
                 liked_ids.clone(),
                 covers.clone(),
                 cover_mailbox.clone(),
@@ -534,7 +586,11 @@ fn render_discovery(
                 .hover(|style| style.bg(theme::surface_hover()))
                 .on_click(move |_event: &ClickEvent, _window, cx: &mut gpui::App| {
                     load_entity.update(cx, |root, cx| {
-                        root.load_more_recommendation(true, cx);
+                        if live_feed {
+                            root.load_more_recommendation(true, cx);
+                        } else {
+                            root.load_more_discover(true, cx);
+                        }
                     });
                 })
                 .text_size(theme::Text::Small.size())

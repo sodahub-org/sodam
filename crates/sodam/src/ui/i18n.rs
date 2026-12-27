@@ -116,6 +116,7 @@ impl Language {
             "单曲循环中，暂无接下来的曲目" => "Repeat one is on; no upcoming tracks",
             "没有接下来的曲目" => "No upcoming tracks",
             "列表循环将从头继续" => "Loop queue will continue from the top",
+            "已加载 {} 首推荐" => "Loaded {} recommendations",
             "推荐" => "Discover",
             "听歌模式" => "Listening Modes",
             "搜索" => "Search",
