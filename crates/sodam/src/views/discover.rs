@@ -1,10 +1,12 @@
 //! 发现页：真实推荐主视觉、常用模式快捷入口与推荐曲目列表。
 
 use super::*;
-use crate::app::QueueOrigin;
+use crate::app::{Feature, QueueOrigin};
 use crate::ui::middle_drag::DragTarget;
 use crate::ui::spinner::spinner;
+use gpui::{Animation, AnimationExt as _};
 use sodam_core::library::RecommendationSource;
+use sodam_core::models::SceneItem;
 use sodam_core::models::TrackItem;
 use std::sync::Arc;
 
@@ -17,13 +19,13 @@ pub(crate) fn discover_view(root: &Root, cx: &mut Context<Root>) -> AnyElement {
         return signed_out_state(root, cx);
     }
     // 当前队列正在使用或装载推荐流时，发现页直接显示这份推荐队列。
-    let feed_flow = root.queue_origin == QueueOrigin::Feed
+    let feed_flow = root.live_discover_feed()
         || matches!(root.switching_queue.as_ref(), Some(QueueOrigin::Feed));
     if feed_flow {
         if let Some(message) = &root.recommendation_error {
             return centered_state(recommendation_error_state(root, message.clone(), cx));
         }
-        let feed_ready = root.queue_origin == QueueOrigin::Feed;
+        let feed_ready = root.live_discover_feed();
         let tracks = root.queue_cache.1.clone();
         if root.loading_recommendation && (!feed_ready || tracks.is_empty()) {
             return centered_state(loading_state(root.tr("正在准备推荐队列…")));
@@ -173,6 +175,85 @@ fn section_header(title: String, trailing: Option<AnyElement>) -> AnyElement {
     row.into_any_element()
 }
 
+fn ranked_modes<'a>(
+    scenes: &'a [SceneItem],
+    clicks: &std::collections::BTreeMap<String, u64>,
+) -> Vec<&'a SceneItem> {
+    let mut modes: Vec<_> = scenes.iter().collect();
+    // 稳定排序让新安装、并列和从未点击的模式沿用服务端顺序。
+    modes.sort_by_key(|scene| {
+        std::cmp::Reverse(clicks.get(&scene.sub_queue_type).copied().unwrap_or(0))
+    });
+    modes
+}
+
+struct Banner {
+    slot: Feature,
+    label: String,
+    title: String,
+    meta: String,
+    cover: String,
+    playing: bool,
+}
+
+impl Banner {
+    fn current(root: &Root, first: &TrackItem) -> Self {
+        let playing = root.playing && root.pending_track.is_none();
+        if root.carousel.active == Feature::Playlist {
+            if let Some(card) = &root.carousel.playlist {
+                let playlist = &card.playlist;
+                return Self {
+                    slot: Feature::Playlist,
+                    label: root.tr("探索更多新模式").into(),
+                    title: playlist.title.clone(),
+                    meta: if playlist.track_count > 0 {
+                        root.localized("{} 首", &[playlist.track_count.to_string()])
+                    } else {
+                        playlist.creator.clone()
+                    },
+                    cover: playlist.cover.clone(),
+                    playing: playing
+                        && matches!(&root.queue_origin, QueueOrigin::Playlist(id) if id == &playlist.id),
+                };
+            }
+        }
+        let fresh = root
+            .carousel
+            .fresh
+            .as_ref()
+            .filter(|_| root.carousel.active == Feature::Fresh)
+            .and_then(|page| page.tracks.first());
+        let track = fresh.unwrap_or(first);
+        let (slot, label, same_source) = if fresh.is_some() {
+            (
+                Feature::Fresh,
+                root.scene_display_text("fresh", "新鲜模式"),
+                root.fresh_banner_matches_queue(),
+            )
+        } else {
+            (
+                Feature::Feed,
+                root.tr("为你推荐").to_owned(),
+                root.live_discover_feed(),
+            )
+        };
+        Self {
+            slot,
+            label,
+            title: track.title.clone(),
+            meta: [track.artist.as_str(), track.album.as_str()]
+                .into_iter()
+                .filter(|v| !v.is_empty())
+                .collect::<Vec<_>>()
+                .join(" · "),
+            cover: track.cover.clone(),
+            playing: playing
+                && same_source
+                && root.queue.current().is_some_and(|t| t.id == track.id),
+        }
+    }
+}
+
 fn render_discovery(
     root: &Root,
     cx: &mut Context<Root>,
@@ -183,16 +264,14 @@ fn render_discovery(
 ) -> AnyElement {
     let entity = cx.entity();
     let track_count = tracks.len();
-    let hero_index = if live_feed {
-        root.queue.index().min(track_count.saturating_sub(1))
-    } else {
-        0
+    let Some(first) = tracks.first() else {
+        return empty_recommendation_state(root, cx);
     };
-    let hero_track = tracks.get(hero_index).cloned();
-    let hero_is_playing = live_feed && root.playing && root.pending_track.is_none();
+    let hero = Banner::current(root, first);
+    let slots: Vec<_> = root.carousel.available().collect();
     let measured_width = root.list_width.lock().map(|width| *width).unwrap_or(1200.0);
     let cols = columns_for(measured_width);
-    let banner_edge = (measured_width * 0.68).clamp(theme::size::BANNER_HEIGHT, 768.0);
+    let banner_edge = (measured_width * 0.68).clamp(theme::size::BANNER_HEIGHT, 1280.0);
     // 窄屏少放几格快捷入口，但始终只占一行：表头高度不随宽度变化，
     // 变高虚拟列表里已经测过的表头行不会被挤错位。
     let shortcut_columns = if measured_width < 510.0 {
@@ -213,13 +292,15 @@ fn render_discovery(
         None
     };
     let unplayable = root.unplayable.snapshot();
-    let mut hero_cover_path = None;
-    if let Some(track) = &hero_track {
-        let lookup = covers.lookup(&track.cover);
-        if lookup.should_request {
-            cover_mailbox.request(&track.cover);
-        }
-        hero_cover_path = lookup.path;
+    // 缩略图只作下载失败时的后备；不要用列表的 160px 图片撑满整个横幅。
+    let original = root.cover_store.original_path(&hero.cover);
+    let lookup = covers.lookup(&hero.cover);
+    let thumbnail = lookup.path;
+    if original.is_none()
+        && lookup.should_request
+        && !root.cover_store.original_pending(&hero.cover)
+    {
+        cover_mailbox.request(&hero.cover);
     }
 
     // 常用模式来自同一份模式列表；首次进发现页时列表还没回来，先用内置的
@@ -230,8 +311,8 @@ fn render_discovery(
     } else {
         root.scenes.clone()
     };
-    let shortcuts: Vec<_> = scenes
-        .iter()
+    let shortcuts: Vec<_> = ranked_modes(&scenes, &root.settings.mode_clicks)
+        .into_iter()
         .take(SHORTCUT_COUNT)
         .map(|scene| {
             (
@@ -240,27 +321,10 @@ fn render_discovery(
             )
         })
         .collect();
-    let selected_scene = source
-        .as_ref()
-        .and_then(|source| source.scene.as_ref())
-        .map(|scene| scene.sub_queue_type.clone());
-
-    let hero_overline = root.tr("为你推荐").to_string();
-    let hero_title = hero_track
-        .as_ref()
-        .map(|track| track.title.clone())
-        .unwrap_or_default();
-    let hero_meta = hero_track
-        .as_ref()
-        .map(
-            |track| match (track.artist.is_empty(), track.album.is_empty()) {
-                (false, false) => format!("{} · {}", track.artist, track.album),
-                (false, true) => track.artist.clone(),
-                (true, false) => track.album.clone(),
-                (true, true) => String::new(),
-            },
-        )
-        .unwrap_or_default();
+    let selected_scene = match &root.queue_origin {
+        QueueOrigin::FeedMode(mode) => Some(mode.clone()),
+        _ => None,
+    };
     let play_now_label = root.tr("立即播放").to_string();
     let now_playing_label = root.tr("正在播放").to_string();
     let shortcut_columns = shortcut_columns.min(shortcuts.len());
@@ -288,109 +352,169 @@ fn render_discovery(
         }
     }
 
-    let list = gpui::list(list_state, move |index, _window, _cx| {
+    let list = gpui::list(list_state, move |index, window, cx| {
         if index == 0 {
+            let slot = hero.slot;
+            let play = entity.clone();
+            let hover = entity.clone();
+            // 生命周期跟随可见表头，滚动卸载时即使没有 mouse-leave 也会释放。
+            let mounted = window.with_global_id("discover-hover".into(), |id, window| {
+                window.with_element_state_mut(id, |state: &mut Option<std::rc::Rc<()>>, _| {
+                    state.get_or_insert_default().clone()
+                })
+            });
+            let number = slots.iter().position(|&s| s == slot).unwrap_or(0) + 1;
+            let radius = px(theme::radius::CARD);
+            let dots = div()
+                .absolute()
+                .right(px(theme::space::LG))
+                .bottom(px(theme::space::MD))
+                .flex()
+                .items_center()
+                .rounded(px(theme::radius::PILL))
+                .bg(gpui::rgba(0x00000055))
+                .px(px(4.0))
+                .children(slots.iter().copied().map(|target| {
+                    let select = entity.clone();
+                    let active = slot == target;
+                    div()
+                        .id(("discover-dot", target as usize))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .w(px(if active { 30.0 } else { 22.0 }))
+                        .h(px(24.0))
+                        .cursor_pointer()
+                        .on_click(move |_: &ClickEvent, _, cx: &mut gpui::App| {
+                            select.update(cx, |root, cx| root.select_feature(target, cx));
+                        })
+                        .child(
+                            div()
+                                .w(px(if active { 20.0 } else { 6.0 }))
+                                .h(px(6.0))
+                                .rounded(px(theme::radius::PILL))
+                                .bg(gpui::rgba(if active { 0xffffffff } else { 0xffffff88 })),
+                        )
+                }));
+            let art = crate::ui::artwork::banner_image(
+                original.clone(),
+                thumbnail.clone(),
+                banner_edge,
+                window,
+                cx,
+            );
+            let caption = div()
+                .flex()
+                .flex_col()
+                .w(gpui::relative(0.58))
+                .pl(px(theme::space::XL))
+                .min_w(px(0.0))
+                .items_start()
+                .gap(px(theme::space::SM))
+                .child(
+                    div()
+                        .text_size(theme::Text::Tiny.size())
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .text_color(theme::accent())
+                        .child(format!("{}   /   {number:02}", hero.label)),
+                )
+                .child(
+                    div()
+                        .w_full()
+                        .truncate()
+                        .text_size(px(theme::size::BANNER_TITLE))
+                        .font_weight(gpui::FontWeight::BOLD)
+                        .text_color(theme::text())
+                        .child(hero.title.clone()),
+                )
+                .child(
+                    div()
+                        .w_full()
+                        .truncate()
+                        .text_size(theme::Text::Small.size())
+                        .text_color(theme::text_muted())
+                        .child(hero.meta.clone()),
+                )
+                .child(
+                    div()
+                        .id("discover-hero-play")
+                        .mt(px(theme::space::XS))
+                        .flex()
+                        .items_center()
+                        .gap(px(theme::space::SM))
+                        .h(px(theme::size::CONTROL))
+                        .px(px(theme::space::LG))
+                        .rounded(px(theme::radius::PILL))
+                        .bg(theme::accent())
+                        .cursor_pointer()
+                        .hover(|style| style.opacity(0.9))
+                        .on_click(move |_: &ClickEvent, _, cx: &mut gpui::App| {
+                            play.update(cx, |root, cx| root.play_feature(slot, cx));
+                        })
+                        .child(
+                            svg()
+                                .path(icons::path("play"))
+                                .size(px(theme::ICON_SM))
+                                .text_color(theme::accent_foreground()),
+                        )
+                        .child(
+                            div()
+                                .text_size(theme::Text::Small.size())
+                                .font_weight(gpui::FontWeight::MEDIUM)
+                                .text_color(theme::accent_foreground())
+                                .child(if hero.playing {
+                                    now_playing_label.clone()
+                                } else {
+                                    play_now_label.clone()
+                                }),
+                        ),
+                )
+                .with_animation(
+                    ("discover-caption", slot as usize),
+                    Animation::new(std::time::Duration::from_millis(260)),
+                    |el, t| {
+                        let progress = 1.0 - (1.0 - t).powi(3);
+                        el.opacity(progress)
+                    },
+                );
             let hero = div()
                 .id("discover-hero")
                 .relative()
                 .w_full()
                 .h(px(theme::size::BANNER_HEIGHT))
                 .flex_none()
-                .flex()
-                .flex_row()
-                .items_center()
-                .rounded(px(theme::radius::CARD))
+                .rounded(radius)
                 .bg(theme::surface_elevated())
-                .border_1()
-                .border_color(theme::border())
                 .overflow_hidden()
-                .when_some(hero_cover_path.clone(), |this,path|this.child(crate::ui::artwork::banner_image(path,banner_edge)))
-                .child(div().absolute().inset_0().bg(theme::banner_background()))
+                .on_hover(move |over, _, cx| {
+                    let handle = if *over {
+                        std::rc::Rc::downgrade(&mounted)
+                    } else {
+                        Default::default()
+                    };
+                    hover.update(cx, |root, cx| root.hover_carousel(handle, cx));
+                })
+                .flex()
+                .items_center()
+                .child(art)
+                // 渐变必须始终不透明地覆盖图片左边界。父节点不能参与淡入或位移。
                 .child(
                     div()
-                        .flex()
-                        .flex_col()
-                        .w(gpui::relative(0.56))
-                        .pl(px(theme::space::XL))
-                        .min_w(px(0.0))
-                        .items_start()
-                        .gap(px(theme::space::SM))
-                        .child(
-                            div()
-                                .text_size(theme::Text::Tiny.size())
-                                .font_weight(gpui::FontWeight::SEMIBOLD)
-                                .text_color(theme::accent())
-                                .child(hero_overline.clone()),
-                        )
-                        .child(
-                            div()
-                                .w_full()
-                                .truncate()
-                                .text_size(px(theme::size::BANNER_TITLE))
-                                .font_weight(gpui::FontWeight::BOLD)
-                                .text_color(theme::text())
-                                .child(hero_title.clone()),
-                        )
-                        .child(
-                            div()
-                                .w_full()
-                                .truncate()
-                                .text_size(theme::Text::Small.size())
-                                .text_color(theme::text_muted())
-                                .child(hero_meta.clone()),
-                        )
-                        .child(
-                            div()
-                                .flex()
-                                .flex_row()
-                                .items_center()
-                                .gap(px(theme::space::SM))
-                                .pt(px(theme::space::XS))
-                                .child({
-                                    let play_entity = entity.clone();
-                                    div()
-                                        .id("discover-hero-play")
-                                        .flex()
-                                        .flex_row()
-                                        .items_center()
-                                        .gap(px(theme::space::SM))
-                                        .h(px(theme::size::CONTROL))
-                                        .px(px(theme::space::LG))
-                                        .rounded(px(theme::radius::PILL))
-                                        .bg(theme::accent())
-                                        .cursor_pointer()
-                                        .hover(|style| style.opacity(0.9))
-                                        .on_click(move |_event: &ClickEvent, _window, cx: &mut gpui::App| {
-                                            play_entity.update(cx, |root, cx| {
-                                                if live_feed {
-                                                    if !root.playing && root.pending_track.is_none() {
-                                                        root.toggle_play(cx);
-                                                    }
-                                                    root.open_playback(cx);
-                                                } else {
-                                                    let tracks = root.discover_tracks.clone();
-                                                    root.play_selected_arc(tracks, 0, cx);
-                                                    root.open_playback(cx);
-                                                }
-                                            });
-                                        })
-                                        .child(
-                                            svg()
-                                                .path(icons::path("play"))
-                                                .size(px(theme::ICON_SM))
-                                                .text_color(theme::accent_foreground()),
-                                        )
-                                        .child(
-                                            div()
-                                                .text_size(theme::Text::Small.size())
-                                                .font_weight(gpui::FontWeight::MEDIUM)
-                                                .text_color(theme::accent_foreground())
-                                                .child(if hero_is_playing { now_playing_label.clone() } else { play_now_label.clone() }),
-                                        )
-                                })
-                                ,
-                        ),
-                );
+                        .absolute()
+                        .inset_0()
+                        .rounded(radius)
+                        .bg(theme::banner_background()),
+                )
+                .child(caption)
+                .child(
+                    div()
+                        .absolute()
+                        .inset_0()
+                        .rounded(radius)
+                        .border_1()
+                        .border_color(theme::border()),
+                )
+                .when(slots.len() > 1, |el| el.child(dots));
 
             let mut mode_row = div()
                 .w_full()
@@ -524,8 +648,7 @@ fn render_discovery(
                                     .child(count_label.clone())
                                     .into_any_element(),
                             ),
-                        ))
-                        ,
+                        )),
                 );
             return header.into_any_element();
         }
@@ -533,9 +656,7 @@ fn render_discovery(
         if index <= track_count {
             let track_index = index - 1;
             let Some(track) = tracks.get(track_index) else {
-                return div()
-                    .h(px(theme::size::LIST_ROW))
-                    .into_any_element();
+                return div().h(px(theme::size::LIST_ROW)).into_any_element();
             };
             let click = if live_feed {
                 TrackClick::JumpInQueue
@@ -655,4 +776,33 @@ fn render_discovery(
         )
         .child(list)
         .into_any_element()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn clicks_rank_before_truncation_and_ties_keep_default_order() {
+        let modes =
+            ["familiar", "fresh", "focus", "night"].map(|key| SceneItem::local_seed(key, key));
+        let counts = [
+            ("night".to_string(), 9),
+            ("fresh".to_string(), 3),
+            ("focus".to_string(), 3),
+        ]
+        .into_iter()
+        .collect();
+        let ranked = ranked_modes(&modes, &counts);
+        assert_eq!(
+            ranked
+                .iter()
+                .map(|mode| mode.sub_queue_type.as_str())
+                .collect::<Vec<_>>(),
+            ["night", "fresh", "focus", "familiar"]
+        );
+        assert_eq!(
+            ranked_modes(&modes, &Default::default())[0].sub_queue_type,
+            "familiar"
+        );
+    }
 }

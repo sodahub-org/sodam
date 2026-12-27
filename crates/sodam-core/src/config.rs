@@ -206,6 +206,8 @@ pub struct Settings {
     pub search_history_enabled: bool,
     /// 最近搜索词（最近在前，最多 10 条，仅保存在本机）。
     pub search_history: Vec<String>,
+    /// 仅保存在本机，用稳定的模式标识统计主动点击，不进入会话输入。
+    pub mode_clicks: std::collections::BTreeMap<String, u64>,
     /// 界面主题：`dark` / `light`；空 = 第一次启动跟随系统偏好。
     pub theme: String,
     /// 深浅主题都可跟随当前封面的色相。
@@ -712,6 +714,10 @@ fn sanitize_config_value(value: &mut serde_json::Value) -> Vec<String> {
         drop_unless(key, &is_bool);
     }
     drop_unless("search_history", &is_string_array);
+    drop_unless("mode_clicks", &|v| {
+        v.as_object()
+            .is_some_and(|m| m.values().all(serde_json::Value::is_u64))
+    });
     // 均衡器设置：只接受 JSON 对象；非对象整段丢掉，对象内的坏字段
     // 由 `EqSettings` 自己的宽松反序列化修复，好自定义预设保留。
     let is_eq = |value: &serde_json::Value| {
@@ -1031,6 +1037,7 @@ impl Default for Settings {
             audio_cache_limit_mb: crate::cache::DEFAULT_AUDIO_LIMIT_MB,
             search_history_enabled: true,
             search_history: Vec::new(),
+            mode_clicks: Default::default(),
             theme: String::new(),
             cover_tint: true,
             language: String::new(),
@@ -2314,6 +2321,7 @@ impl Settings {
             audio_cache_limit_mb: _,
             search_history_enabled: _,
             search_history: _,
+            mode_clicks: _,
             theme: _,
             cover_tint: _,
             language: _,
@@ -2526,6 +2534,25 @@ mod tests {
         let loaded = Settings::load_from(&path);
         assert_eq!(loaded.login_device_id, DEVICE_ID);
         assert_eq!(loaded.login_install_id, INSTALL_ID);
+    }
+
+    #[test]
+    fn mode_clicks_round_trip_and_invalid_counts_do_not_break_settings() {
+        let mut settings: Settings = serde_json::from_str("{}").unwrap();
+        assert!(settings.mode_clicks.is_empty());
+        settings.mode_clicks.insert("fresh".into(), 7);
+        let saved = serde_json::to_value(settings.persisted_snapshot()).unwrap();
+        assert_eq!(
+            serde_json::from_value::<Settings>(saved)
+                .unwrap()
+                .mode_clicks["fresh"],
+            7
+        );
+        let mut bad = serde_json::json!({"mode_clicks":{"fresh":-2},"language":"en"});
+        super::sanitize_config_value(&mut bad);
+        let recovered: Settings = serde_json::from_value(bad).unwrap();
+        assert!(recovered.mode_clicks.is_empty());
+        assert_eq!(recovered.language, "en");
     }
 
     #[test]
@@ -4637,6 +4664,7 @@ mod tests {
             audio_cache_limit_mb,
             search_history_enabled,
             search_history,
+            mode_clicks,
             theme,
             cover_tint,
             language,
@@ -4714,6 +4742,10 @@ mod tests {
             }),
             changed("search_history", |s| {
                 s.search_history = vec![format!("{}x", search_history.len())]
+            }),
+            changed("mode_clicks", |s| {
+                s.mode_clicks
+                    .insert("fresh".into(), mode_clicks.len() as u64 + 1);
             }),
             changed("theme", |s| s.theme = format!("{theme}light")),
             changed("cover_tint", |s| s.cover_tint = !cover_tint),

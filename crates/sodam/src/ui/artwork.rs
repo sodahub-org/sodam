@@ -90,15 +90,127 @@ pub fn cover(path: Option<PathBuf>, size: f32, radius: f32) -> AnyElement {
     }
 }
 
-/// 横幅复用封面图片缓存。只在右侧裁切，左半边由同色渐变承接文字。
-pub(crate) fn banner_image(path: PathBuf, edge: f32) -> impl IntoElement {
-    cover_img(path, edge, 0.0)
-        .with_fallback(|| div().size_full().into_any_element())
-        .absolute()
-        .top_0()
-        .right_0()
-        .w(gpui::relative(0.68))
-        .h_full()
+/// 只在横幅可见时保留已解码的图。图片解码和切换都不改变渐变、圆角或裁切位置。
+#[derive(Default)]
+struct BannerImages {
+    current: Option<Arc<gpui::RenderImage>>,
+    // 记录上次真正绘制的各层权重；快速连切从合成结果继续，而不是选一张突然全亮。
+    layers: Vec<(Arc<gpui::RenderImage>, f32)>,
+    started: Option<std::time::Instant>,
+    progress: f32,
+}
+
+// 插值权重转换成从底至顶的 source-over 透明度。等权重的两层是 1.0 和 0.5，
+// 不是两个 0.5，否则过渡中间会把底色透出来。缺图时剩余权重留给背景。
+fn banner_alphas(weights: &[f32]) -> Vec<f32> {
+    let mut remaining: f32 = 1.0;
+    let mut alphas = weights.to_vec();
+    for alpha in alphas.iter_mut().rev() {
+        let weight = *alpha;
+        *alpha = (weight / remaining.max(f32::EPSILON)).clamp(0., 1.);
+        remaining -= weight;
+    }
+    alphas
+}
+
+impl BannerImages {
+    fn transition(&mut self, image: Option<Arc<gpui::RenderImage>>, now: std::time::Instant) {
+        // 用上一帧进度冻结底图，相同图片合并，缩放换采样尺寸时也只保留最多三层。
+        for (_, weight) in &mut self.layers {
+            *weight *= 1.0 - self.progress;
+        }
+        if let Some(last) = self.current.take() {
+            if let Some((_, w)) = self.layers.iter_mut().find(|(im, _)| *im == last) {
+                *w += self.progress;
+            } else {
+                self.layers.push((last, self.progress));
+            }
+        }
+        self.layers.retain(|(_, w)| *w > 0.001);
+        if self.layers.len() > 3 {
+            self.layers.sort_by(|a, b| b.1.total_cmp(&a.1));
+            self.layers.truncate(3);
+        }
+        self.current = image;
+        self.progress = 0.;
+        self.started = Some(now);
+    }
+}
+
+pub(crate) fn banner_image(
+    original: Option<PathBuf>,
+    thumbnail: Option<PathBuf>,
+    edge: f32,
+    window: &mut gpui::Window,
+    cx: &mut gpui::App,
+) -> impl IntoElement {
+    let edge = sample_edge(edge, window.scale_factor());
+    let cache = CoverImageCache::entity(cx);
+    let mut pending = false;
+    let decoded = [original, thumbnail]
+        .into_iter()
+        .flatten()
+        .find_map(|path| {
+            let resource = Resource::from(path);
+            let result = cache.update(cx, |cache, cx| cache.load_at(&resource, edge, window, cx));
+            pending |= result.is_none();
+            result.and_then(Result::ok)
+        });
+    window.with_global_id("discover-art".into(), |id, window| {
+        window.with_element_state_mut(id, |state: &mut Option<BannerImages>, window| {
+            let images = state.get_or_insert_default();
+            let now = std::time::Instant::now();
+            // 缓存未解码完成时保留上一帧；切换时才开始计时，不让空白消耗动画。
+            if decoded != images.current && (decoded.is_some() || !pending) {
+                images.transition(decoded, now);
+            }
+            let t = if cx.reduce_motion() {
+                1.0
+            } else {
+                images
+                    .started
+                    .map_or(1.0, |at| fade(now.duration_since(at)))
+            };
+            images.progress = t;
+            if t >= 1.0 {
+                images.layers.clear();
+                images.started = None;
+            } else {
+                window.request_animation_frame();
+            }
+            let layer = |image: Arc<gpui::RenderImage>, opacity| {
+                img(ImageSource::Render(image))
+                    .absolute()
+                    .inset_0()
+                    .size_full()
+                    .object_fit(ObjectFit::Cover)
+                    .rounded(px(theme::radius::CARD))
+                    .opacity(opacity)
+            };
+            let mut art = div()
+                .absolute()
+                .top_0()
+                .right_0()
+                .w(gpui::relative(0.68))
+                .h_full();
+            if !images.layers.is_empty() {
+                let mut weights: Vec<_> = images
+                    .layers
+                    .iter()
+                    .map(|(_, weight)| weight * (1.0 - t))
+                    .collect();
+                if images.current.is_some() {
+                    weights.push(t);
+                }
+                for ((image, _), alpha) in images.layers.iter().zip(banner_alphas(&weights)) {
+                    art = art.child(layer(image.clone(), alpha));
+                }
+            }
+            art.when_some(images.current.clone(), |el, image| {
+                el.child(layer(image, t))
+            })
+        })
+    })
 }
 
 /// 渲染内置听歌模式图标。
@@ -289,6 +401,14 @@ impl PlaybackCover {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn interrupted_banner_keeps_the_composited_weights() {
+        assert_eq!(super::banner_alphas(&[0.5, 0.5, 0.]), vec![1., 0.5, 0.]);
+        assert_eq!(super::banner_alphas(&[0.25, 0.25, 0.5]), vec![1., 0.5, 0.5]);
+        assert_eq!(super::banner_alphas(&[0.5]), vec![0.5]);
+        assert_eq!(super::banner_alphas(&[0.0, 1.0]), vec![0., 1.]);
+    }
+
     #[test]
     fn cover_fade_is_monotonic_and_finishes() {
         let sample = |ms| super::fade(std::time::Duration::from_millis(ms));

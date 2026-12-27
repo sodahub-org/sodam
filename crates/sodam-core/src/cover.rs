@@ -587,7 +587,11 @@ impl CoverStore {
             return;
         }
         match outcome {
-            CoverOutcome::Ready { path, .. } => {
+            CoverOutcome::Ready { path, color } => {
+                // 原图可能被直接用作缩略图，此时不会再有缩略图下载回调补颜色。
+                if let Some(rgb) = color {
+                    self.colors.entry(url.to_string()).or_insert(rgb);
+                }
                 let record = self.records.entry(url.to_string()).or_default();
                 record.original.state = State::Ready;
                 record.original.failures = 0;
@@ -1326,6 +1330,16 @@ mod tests {
 
     /// 原图先回来时给列表兜底，不打断缩略图自己的记账。
     /// 之后这次缩略图成功返回，会改用刚下载的路径。
+    #[test]
+    fn original_provides_color_when_used_as_thumbnail() {
+        let mut store = CoverStore::default();
+        store.want_original("hero");
+        store.drain_original();
+        store.complete_original("hero", ready("cover.img"));
+        store.adopt_thumbnail("hero", PathBuf::from("cover.img"));
+        assert_eq!(store.color("hero"), Some((1, 2, 3)));
+    }
+
     #[test]
     fn adopt_thumbnail_publishes_without_touching_inflight() {
         let mut store = CoverStore::default();
