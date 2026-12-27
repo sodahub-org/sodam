@@ -531,7 +531,7 @@ pub fn ambient_glows() -> impl IntoElement {
             }
             let tile = Bounds::new(bounds.origin, size(px(EDGE), px(EDGE)));
             let scale = window.scale_factor();
-            window.paint_layer(bounds, |window| {
+            window.paint_layer(|window| {
                 // Web 的两层径向渐变分别在半径的 92% 和 96% 处完全透明。
                 for (x, y, rx, ry, tint) in [
                     (1.0, 0.90, 0.55 * 0.92, 0.85 * 0.92, colors.softglow),

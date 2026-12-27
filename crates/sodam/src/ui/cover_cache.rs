@@ -153,7 +153,7 @@ fn decode_resized(
     edge: u32,
 ) -> Result<RgbaImage, ImageCacheError> {
     let image = sodam_core::decode::image_bytes_with_format(bytes, format)
-        .map_err(|err| ImageCacheError::Image(Arc::new(err)))?;
+        .map_err(|err| ImageCacheError::Other(Arc::new(err.into())))?;
     Ok(artwork_frame(image, edge))
 }
 

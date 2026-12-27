@@ -3111,7 +3111,9 @@ mod tests {
         // 再找第一帧非静音样本；断言的是 seek 后左右声道符号，不是拉取次数。
         let samples = drain_mixer_samples(&mut source, 256);
         let first = samples
-            .chunks_exact(2)
+            .as_chunks::<2>()
+            .0
+            .iter()
             .position(|frame| frame[0].abs() > 0.1 || frame[1].abs() > 0.1)
             .expect("seek 后应尽快出声");
         let frame = &samples[first * 2..first * 2 + 2];
