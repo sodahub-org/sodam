@@ -11,11 +11,15 @@
 //! `on_hit_test_window_control` 在 Linux 后端是空实现，`window_control_area`
 //! 不生效。因此 Linux 下按钮点击与标题栏拖拽由本模块直接调用窗口 API 处理。
 //!
+//! 视觉按 #438「频域 C」对齐：Windows 保持系统惯例的 44×32 控制区，悬停用
+//! `border()`（频域 `--line`）铺底；Linux 客户端装饰用 24px 圆形按钮，
+//! 悬停强调色底 + 强调色图标。关闭悬停统一用系统惯例红，不占主题强调色。
+//!
 //! 拖拽**不能**在按下时就 `start_window_move()`：合成器会立刻对指针做交互移动
 //! 抓取，双击的第二下被吞掉，`click_count >= 2` 永远收不到（实测）。所以按下只
 //! 记录锚点，移动超过 [`DRAG_THRESHOLD`] 才交给合成器。
 //!
-//! macOS 走系统红绿灯，不使用本组件。
+//! macOS 走系统红绿灯（由系统绘制），不使用本组件，不画伪系统开关。
 
 use gpui::prelude::*;
 #[cfg(target_os = "linux")]
@@ -26,13 +30,11 @@ use std::{cell::Cell, rc::Rc};
 use crate::ui::{icons, theme};
 
 /// 标题栏条高度（逻辑像素，与 Windows 惯例一致）。
-pub const STRIP_HEIGHT: f32 = 32.0;
-/// 单个标题栏按钮宽度。
-const BUTTON_WIDTH: f32 = 44.0;
+pub const STRIP_HEIGHT: f32 = theme::titlebar::STRIP_H;
 /// 控制图标边长。
-const GLYPH_SIZE: f32 = 12.0;
-/// 关闭按钮悬停色（Windows 惯例红）。
-const CLOSE_HOVER: Hsla = hsla(4.0 / 360.0, 0.83, 0.49, 1.0);
+const GLYPH_SIZE: f32 = theme::titlebar::GLYPH;
+/// 关闭按钮悬停色（Windows / Linux 惯例红，不参与主题强调色体系）。
+const CLOSE_HOVER: Hsla = hsla(352.5 / 360.0, 0.68, 0.48, 1.0);
 /// 拖拽阈值（逻辑像素）：移动超过它才把指针交给合成器移动窗口。
 /// 太小会让手抖误触发、太大拖拽发涩，参考各桌面工具包的 3~4px。
 #[cfg(target_os = "linux")]
@@ -70,6 +72,11 @@ fn render_with_maximize_icon(maximize_icon: &'static str, anchor: &DragAnchor) -
         .w_full()
         .h(px(STRIP_HEIGHT))
         .flex_none()
+        // Linux 客户端装饰：圆形按钮之间留 8px，右侧距窗口边 12px（频域 `titleStrip`）。
+        .when(cfg!(target_os = "linux"), |this| {
+            this.px(px(theme::titlebar::LINUX_PAD_X))
+                .gap(px(theme::titlebar::LINUX_GAP))
+        })
         .child(drag_area(anchor.clone()))
         .child(caption_button(
             "titlebar-min",
@@ -153,23 +160,47 @@ fn caption_button(
     area: WindowControlArea,
     danger: bool,
 ) -> impl IntoElement {
+    let linux = cfg!(target_os = "linux");
+    let normal_color = if linux {
+        theme::text()
+    } else {
+        theme::text_muted()
+    };
+    let width = if linux {
+        theme::titlebar::LINUX_BUTTON
+    } else {
+        theme::titlebar::BUTTON_W
+    };
+    let height = if linux {
+        theme::titlebar::LINUX_BUTTON
+    } else {
+        STRIP_HEIGHT
+    };
+
     let base = div()
         .id(id)
         .flex()
         .items_center()
         .justify_center()
-        .w(px(BUTTON_WIDTH))
-        .h(px(STRIP_HEIGHT))
+        .w(px(width))
+        .h(px(height))
+        .flex_none()
+        .cursor_pointer()
+        // Linux 客户端装饰：频域圆形按钮，常态用 --line 铺底。
+        .when(linux, |this| this.rounded_full().bg(theme::border()))
         .window_control_area(area)
         .group(id)
         .child(
             svg()
                 .path(icons::path(icon))
                 .size(px(GLYPH_SIZE))
-                .text_color(theme::text_muted())
-                .group_hover(id, |style| {
+                .text_color(normal_color)
+                .group_hover(id, move |style| {
                     if danger {
+                        // 关闭按钮悬停永远是白图标（压红底），不跟主题强调色走。
                         style.text_color(gpui::white())
+                    } else if linux {
+                        style.text_color(theme::accent())
                     } else {
                         style.text_color(theme::text())
                     }
@@ -191,8 +222,10 @@ fn caption_button(
 
     if danger {
         base.hover(|style| style.bg(CLOSE_HOVER))
+    } else if linux {
+        base.hover(|style| style.bg(theme::accent_soft()))
     } else {
-        base.hover(|style| style.bg(theme::surface_hover()))
+        base.hover(|style| style.bg(theme::border()))
     }
 }
 

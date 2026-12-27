@@ -105,9 +105,12 @@ macro_rules! icon_set {
 }
 
 icon_set!(
+    "ambient-mask",
     "house",
     "radio",
     "search",
+    "sun",
+    "moon",
     "heart",
     "heart-filled",
     "list-music",

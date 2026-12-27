@@ -18,6 +18,7 @@ use crate::ui::unplayable_mark;
 pub use close_prompt::close_prompt;
 pub use login::login_modal;
 pub mod close_prompt;
+pub mod discover;
 pub mod eq;
 pub mod login;
 pub mod lyrics;
@@ -194,7 +195,17 @@ fn track_header(cols: Columns, language: crate::ui::i18n::Language) -> AnyElemen
     header.into_any_element()
 }
 
-/// 单首曲目行；歌曲 Tab 和综合搜索共用同一套交互与视觉。
+/// 曲目行的点击语义。
+///
+/// 列表播放（搜索 / 详情 / 收藏）走整份列表入队；发现页展示的是当前推荐队列，
+/// 点行只跳队列里的同一首，不能拿列表副本去重建队列、换成别的来源。
+#[derive(Clone, Copy)]
+pub(super) enum TrackClick {
+    PlayFrom,
+    JumpInQueue,
+}
+
+/// 单首曲目行；歌曲 Tab、综合搜索、推荐列表与各详情页共用同一套交互与视觉。
 #[allow(clippy::too_many_arguments)]
 fn track_row(
     entity: &gpui::Entity<Root>,
@@ -202,6 +213,7 @@ fn track_row(
     index: usize,
     cols: Columns,
     tracks: std::sync::Arc<Vec<sodam_core::models::TrackItem>>,
+    click: TrackClick,
     liked_ids: std::sync::Arc<std::collections::HashSet<String>>,
     covers: sodam_core::cover::CoverPaths,
     cover_mailbox: std::sync::Arc<crate::app::CoverMailbox>,
@@ -215,6 +227,7 @@ fn track_row(
     let menu_track = track.clone();
     let cover_entity = entity.clone();
     let artist_entity = entity.clone();
+    let is_current = current_track_id.as_ref() == Some(&track.id);
     div()
         .id(("track", index))
         .group(TRACK_GROUP)
@@ -223,20 +236,22 @@ fn track_row(
         .flex_row()
         .items_center()
         .gap(px(COL_GAP))
-        .h(px(theme::size::LIST_ROW + theme::space::XS))
+        .h(px(theme::size::LIST_ROW))
         .px(px(ROW_PAD))
-        .pb(px(theme::space::XS))
         .rounded(px(theme::radius::ROW))
         .cursor_pointer()
-        .when(current_track_id.as_ref() == Some(&track.id), |this| {
-            this.bg(theme::surface_hover())
-        })
+        .when(is_current, |this| this.bg(theme::surface_hover()))
         .hover(|style| style.bg(theme::surface_hover()))
         .on_click(move |_event: &ClickEvent, _window, cx: &mut gpui::App| {
-            let tracks = tracks.clone();
             play_entity.update(cx, |root, cx| {
                 root.track_menu = None;
-                root.play_selected_arc(tracks, index, cx);
+                match click {
+                    TrackClick::PlayFrom => {
+                        let tracks = tracks.clone();
+                        root.play_selected_arc(tracks, index, cx);
+                    }
+                    TrackClick::JumpInQueue => root.jump_in_queue(index, cx),
+                }
             });
         })
         .on_mouse_down(
@@ -258,6 +273,7 @@ fn track_row(
                 .flex_none()
                 .text_size(theme::Text::Small.size())
                 .text_color(theme::text_faint())
+                .when(is_current, |this| this.text_color(theme::accent()))
                 .group_hover(TRACK_GROUP, |style| style.text_color(theme::accent()))
                 .child(format!("{}", index + 1)),
         )
@@ -346,6 +362,7 @@ fn track_row(
                         .min_w(px(0.0))
                         .truncate()
                         .text_size(theme::Text::Body.size())
+                        .font_weight(gpui::FontWeight::MEDIUM)
                         .text_color(theme::text())
                         .child(track.title.clone()),
                 )
@@ -446,6 +463,7 @@ fn track_list(
                         index,
                         cols,
                         tracks.clone(),
+                        TrackClick::PlayFrom,
                         liked_ids.clone(),
                         covers.clone(),
                         cover_mailbox.clone(),
@@ -456,8 +474,6 @@ fn track_list(
                 .collect::<Vec<_>>()
         },
     )
-    .flex_1()
-    .min_h(px(0.0))
     .flex_1()
     .min_h(px(0.0))
     .track_scroll(&root.search_tracks_scroll);
@@ -655,6 +671,7 @@ pub(crate) fn scrolling_detail_page(
                 index,
                 cols,
                 row_tracks.clone(),
+                TrackClick::PlayFrom,
                 liked_ids.clone(),
                 covers.clone(),
                 cover_mailbox.clone(),
@@ -723,8 +740,8 @@ pub(crate) fn scrolling_detail_page(
             .flex_row()
             .items_center()
             .gap(px(theme::space::MD))
-            .h(px(72.0))
-            .px(px(theme::space::SM))
+            .h(px(theme::size::LIST_ROW))
+            .px(px(ROW_PAD))
             .rounded(px(theme::radius::ROW))
             .cursor_pointer()
             .hover(|style| style.bg(theme::surface_hover()))
@@ -738,7 +755,7 @@ pub(crate) fn scrolling_detail_page(
                     });
                 }
             })
-            .child(cover(lookup.path, 52.0, theme::radius::ART))
+            .child(cover(lookup.path, theme::size::ROW_ART, theme::radius::ART))
             .child(
                 div()
                     .flex_1()
@@ -865,6 +882,31 @@ fn page_title(title: &str) -> AnyElement {
         .font_weight(gpui::FontWeight::BOLD)
         .text_color(theme::text())
         .child(title.to_string())
+        .into_any_element()
+}
+
+fn theme_toggle(root: &Root, cx: &mut Context<Root>) -> AnyElement {
+    let (icon, next) = match root.theme {
+        ThemeKind::Dark => ("sun", ThemeKind::Light),
+        ThemeKind::Light => ("moon", ThemeKind::Dark),
+    };
+    div()
+        .id("toggle-theme")
+        .flex()
+        .items_center()
+        .justify_center()
+        .size(px(theme::size::CONTROL_SM))
+        .flex_none()
+        .cursor_pointer()
+        .rounded(px(theme::radius::ROW))
+        .hover(|s| s.bg(theme::surface_hover()))
+        .on_click(cx.listener(move |root, _, _, cx| root.set_ui_theme(next, cx)))
+        .child(
+            svg()
+                .path(icons::path(icon))
+                .size(px(theme::ICON))
+                .text_color(theme::text()),
+        )
         .into_any_element()
 }
 
@@ -1005,6 +1047,7 @@ fn playlist_grid(root: &Root, cx: &mut Context<Root>) -> AnyElement {
                         .w(px(theme::size::CARD_COVER))
                         .truncate()
                         .text_size(theme::Text::Body.size())
+                        .font_weight(gpui::FontWeight::MEDIUM)
                         .text_color(theme::text())
                         .child(playlist.title.clone()),
                 )
@@ -1123,20 +1166,20 @@ fn qr_canvas(matrix: Vec<Vec<bool>>) -> impl IntoElement {
 }
 
 /// 渲染内容区。
-pub fn render(root: &mut Root, window: &Window, cx: &mut Context<Root>) -> impl IntoElement {
+pub fn render(
+    root: &mut Root,
+    window: &Window,
+    content_top: f32,
+    sidebar_width: f32,
+    cx: &mut Context<Root>,
+) -> impl IntoElement {
     let settings = &root.settings;
     let logged_in = !settings.cookie.trim().is_empty();
 
     let body = match root.nav {
-        // 推荐页只有切队列时才会是可见加载态：失败后停在这里会永远转圈，
-        // 所以它必须能变成带「重试」的失败终态（#55）。
-        Nav::Home => match &root.recommendation_error {
-            Some(message) => recommendation_error_state(root, message.clone(), cx),
-            // 装载已经收场就不能再转圈：转圈页没有出口，停在这儿等于把人锁死在
-            // 推荐页上。装载被人换走判成 Keep 时也是这条路。
-            None if root.loading_recommendation => loading_state(root.tr("正在准备推荐队列…")),
-            None => recommendation_error_state(root, root.tr("推荐队列还没有加载").to_string(), cx),
-        },
+        // 发现页：真实推荐主视觉、常用模式快捷入口与推荐曲目列表。
+        // 加载 / 失败重试 / 未登录 / 空态都在视图内部按状态分流（#55）。
+        Nav::Home => discover::discover_view(root, cx),
         Nav::Scenes => scenes::scenes_view(root, cx),
         Nav::Search => search::search_page(root, window, cx),
         Nav::Liked => div()
@@ -1263,7 +1306,7 @@ pub fn render(root: &mut Root, window: &Window, cx: &mut Context<Root>) -> impl 
         Nav::Artist => search::artist_page(root, cx),
         Nav::Album => search::album_page(root, cx),
         Nav::Settings => settings::settings_view(root, window, cx),
-        Nav::Lyrics => lyrics::lyrics_view(root, window, cx),
+        Nav::Lyrics => lyrics::lyrics_view(root, window, content_top, sidebar_width, cx),
     };
 
     div()
@@ -1273,11 +1316,14 @@ pub fn render(root: &mut Root, window: &Window, cx: &mut Context<Root>) -> impl 
         // 不重复画渐变：背景统一由根元素（整窗尺寸）负责，
         // 否则内容区渐变从自身顶部重新起算，会在标题栏下沿出现色差横缝。
         .p(px(theme::space::XL))
+        .when(root.nav == Nav::Lyrics, |this| {
+            this.pt(px(theme::size::PLAYBACK_TOP))
+        })
         .gap(px(theme::space::LG))
         .when(
             !matches!(
                 root.nav,
-                Nav::Lyrics | Nav::Search | Nav::Artist | Nav::Album | Nav::Settings
+                Nav::Search | Nav::Artist | Nav::Album | Nav::Settings
             ),
             |this| {
                 let title = if root.nav == Nav::Scenes {
@@ -1285,7 +1331,86 @@ pub fn render(root: &mut Root, window: &Window, cx: &mut Context<Root>) -> impl 
                 } else {
                     root.nav_display_label(root.nav)
                 };
-                this.child(page_header(&title, &subtitle_for(root)))
+                let wide = !root.queue_open || f32::from(window.viewport_size().width) >= 1160.0;
+                let avatar = root
+                    .account
+                    .as_ref()
+                    .and_then(|a| root.cover_of(&a.avatar_url));
+                this.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(theme::space::SM))
+                        .when(root.nav == Nav::Lyrics, |this| {
+                            this.flex_none()
+                                .h(px(theme::size::PLAYBACK_HEADER))
+                                .child(back_button(cx))
+                        })
+                        .child(div().flex_1().min_w(px(0.)).child(
+                            if matches!(root.nav, Nav::Home | Nav::Scenes | Nav::Lyrics) {
+                                page_title(&title)
+                            } else {
+                                page_header(&title, &subtitle_for(root))
+                            },
+                        ))
+                        .child(
+                            div()
+                                .id("header-search")
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .h(px(theme::size::CONTROL_SM))
+                                .w(px(if wide {
+                                    theme::size::HEADER_SEARCH
+                                } else {
+                                    theme::size::CONTROL_SM
+                                }))
+                                .gap(px(theme::space::SM))
+                                .when(wide, |this| {
+                                    this.bg(theme::surface())
+                                        .border_1()
+                                        .border_color(theme::border())
+                                })
+                                .flex_none()
+                                .cursor_pointer()
+                                .rounded_full()
+                                .hover(|s| s.bg(theme::surface_hover()))
+                                .on_click(cx.listener(|root, _, window, cx| {
+                                    root.focus_search(&crate::app_text::FocusSearch, window, cx)
+                                }))
+                                .child(
+                                    svg()
+                                        .path(icons::path("search"))
+                                        .size(px(theme::ICON))
+                                        .text_color(theme::text_muted()),
+                                )
+                                .when(wide, |this| {
+                                    this.text_color(theme::text_muted())
+                                        .text_size(theme::Text::Small.size())
+                                        .child(root.tr("搜索歌曲、音乐人"))
+                                }),
+                        )
+                        .child(theme_toggle(root, cx))
+                        .when_some(avatar, |this, path| {
+                            this.child(
+                                div()
+                                    .id("header-account")
+                                    .cursor_pointer()
+                                    .flex_none()
+                                    .child(cover(
+                                        Some(path),
+                                        theme::size::CONTROL_SM,
+                                        theme::radius::PILL,
+                                    ))
+                                    .on_click(cx.listener(|root, _, _, cx| {
+                                        root.set_nav(Nav::Settings, cx);
+                                        root.settings_tab = crate::app::SettingsTab::General;
+                                        root.settings_scroll.set_offset(point(px(0.), px(0.)));
+                                        cx.notify();
+                                    })),
+                            )
+                        }),
+                )
             },
         )
         .child(

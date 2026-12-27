@@ -35,41 +35,34 @@ fn search_box(root: &Root, window: &Window, cx: &mut Context<Root>) -> impl Into
         ..theme::accent()
     };
 
-    div()
-        .id("search-input")
-        .relative()
-        .track_focus(&root.search_focus)
-        // 播放快捷键绑在 `!input` 上：这里打字时不能让 Space 之类触发播放动作。
-        .key_context(crate::shortcuts::INPUT_CONTEXT)
-        .flex()
-        .flex_row()
-        .items_center()
-        .h(px(38.0))
-        .px_3()
-        .rounded_md()
-        .bg(theme::surface())
-        .border_1()
-        .border_color(if focused {
-            theme::accent()
-        } else {
-            theme::border()
-        })
-        .text_color(color)
-        .cursor_text()
-        .on_mouse_down(
-            MouseButton::Left,
-            cx.listener(|root, event: &MouseDownEvent, window, cx| {
-                window.focus(&root.search_focus, cx);
-                // 单击定位插入点、双击选词、三击全选（Chromium 的单行框三击就是全选）。
-                let changed =
-                    root.search_pointer_down(event.position.x, event.click_count, window);
-                if changed {
-                    cx.notify();
-                }
-            }),
-        )
-        .on_mouse_move(
-            cx.listener(|root, event: &MouseMoveEvent, window, cx| {
+    let input =
+        div()
+            .id("search-input")
+            .relative()
+            .track_focus(&root.search_focus)
+            // 播放快捷键绑在 `!input` 上：这里打字时不能让 Space 之类触发播放动作。
+            .key_context(crate::shortcuts::INPUT_CONTEXT)
+            .flex()
+            .flex_row()
+            .items_center()
+            .flex_1()
+            .min_w(px(0.0))
+            .h(px(26.0))
+            .text_color(color)
+            .cursor_text()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|root, event: &MouseDownEvent, window, cx| {
+                    window.focus(&root.search_focus, cx);
+                    // 单击定位插入点、双击选词、三击全选（Chromium 的单行框三击就是全选）。
+                    let changed =
+                        root.search_pointer_down(event.position.x, event.click_count, window);
+                    if changed {
+                        cx.notify();
+                    }
+                }),
+            )
+            .on_mouse_move(cx.listener(|root, event: &MouseMoveEvent, window, cx| {
                 if event.pressed_button != Some(MouseButton::Left) {
                     return;
                 }
@@ -93,109 +86,148 @@ fn search_box(root: &Root, window: &Window, cx: &mut Context<Root>) -> impl Into
                 if changed {
                     cx.notify();
                 }
-            }),
-        )
-        .on_mouse_up(
-            MouseButton::Left,
-            cx.listener(|root, _event: &MouseUpEvent, _window, _cx| {
-                root.search_pointer_up();
-            }),
-        )
-        // 编辑键不在 on_key_down 里逐个匹配字符串：gpui 的 keymap 匹配修饰键是精确的，
-        // 绑定表集中在 app_text::bindings()，一处读得全（可输入字符仍走 EntityInputHandler）。
-        .on_action(cx.listener(Root::text_backspace))
-        .on_action(cx.listener(Root::text_delete))
-        .on_action(cx.listener(Root::text_delete_word_backward))
-        .on_action(cx.listener(Root::text_left))
-        .on_action(cx.listener(Root::text_right))
-        .on_action(cx.listener(Root::text_word_left))
-        .on_action(cx.listener(Root::text_word_right))
-        .on_action(cx.listener(Root::text_select_left))
-        .on_action(cx.listener(Root::text_select_right))
-        .on_action(cx.listener(Root::text_select_word_left))
-        .on_action(cx.listener(Root::text_select_word_right))
-        .on_action(cx.listener(Root::text_home))
-        .on_action(cx.listener(Root::text_end))
-        .on_action(cx.listener(Root::text_select_home))
-        .on_action(cx.listener(Root::text_select_end))
-        .on_action(cx.listener(Root::text_select_all))
-        .on_action(cx.listener(Root::text_copy))
-        .on_action(cx.listener(Root::text_cut))
-        .on_action(cx.listener(Root::text_paste))
-        .on_action(cx.listener(Root::text_undo))
-        .on_action(cx.listener(Root::text_redo))
-        .on_action(cx.listener(Root::text_submit))
-        .on_action(cx.listener(Root::text_cancel))
-        .child(
-            // 26 = 占位文案的行盒高度，也是原来那条 4 + 18 + 4 的光标几何所暗示的高度；
-            // 显式定高之后，真实文本改由 canvas 绘制，盒子才不会塌成 0。
-            div()
-                .id("search-text")
-                .relative()
-                .flex()
-                .items_center()
-                .flex_1()
-                .min_w(px(0.0))
-                .h(px(26.0))
-                .overflow_hidden()
-                .child(flow_text)
-                .child(
-                    canvas(
-                        {
-                            let bounds_cell = root.search_bounds.clone();
-                            move |bounds, _window, _cx| {
-                                // 记下文本区位置：鼠标点击与拖拽都要用它把 x 换算成字符下标。
-                                bounds_cell.set(Some(bounds));
-                                bounds
-                            }
-                        },
-                        move |bounds, _state, window, cx| {
-                            let line_height = window.line_height();
-                            // 在盒子里竖向居中，跟 flow 布局的占位文案同一套算法。
-                            let top = bounds.origin.y
-                                + px((f32::from(bounds.size.height) - f32::from(line_height)) / 2.0);
-                            // 先画选区，再画字，最后画光标：顺序即层级。
-                            if let Some((start, end)) = selection {
-                                let quad = gpui::fill(
-                                    gpui::Bounds::from_corners(
-                                        gpui::point(bounds.origin.x + start, bounds.origin.y),
-                                        gpui::point(bounds.origin.x + end, bounds.origin.y + bounds.size.height),
-                                    ),
-                                    selection_color,
-                                );
-                                window.paint_quad(quad);
-                            }
-                            if let Some(line) = &line {
-                                let _ = line.paint(
-                                    gpui::point(bounds.origin.x - scroll, top),
-                                    line_height,
-                                    gpui::TextAlign::Left,
-                                    None,
-                                    window,
+            }))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|root, _event: &MouseUpEvent, _window, _cx| {
+                    root.search_pointer_up();
+                }),
+            )
+            // 编辑键不在 on_key_down 里逐个匹配字符串：gpui 的 keymap 匹配修饰键是精确的，
+            // 绑定表集中在 app_text::bindings()，一处读得全（可输入字符仍走 EntityInputHandler）。
+            .on_action(cx.listener(Root::text_backspace))
+            .on_action(cx.listener(Root::text_delete))
+            .on_action(cx.listener(Root::text_delete_word_backward))
+            .on_action(cx.listener(Root::text_left))
+            .on_action(cx.listener(Root::text_right))
+            .on_action(cx.listener(Root::text_word_left))
+            .on_action(cx.listener(Root::text_word_right))
+            .on_action(cx.listener(Root::text_select_left))
+            .on_action(cx.listener(Root::text_select_right))
+            .on_action(cx.listener(Root::text_select_word_left))
+            .on_action(cx.listener(Root::text_select_word_right))
+            .on_action(cx.listener(Root::text_home))
+            .on_action(cx.listener(Root::text_end))
+            .on_action(cx.listener(Root::text_select_home))
+            .on_action(cx.listener(Root::text_select_end))
+            .on_action(cx.listener(Root::text_select_all))
+            .on_action(cx.listener(Root::text_copy))
+            .on_action(cx.listener(Root::text_cut))
+            .on_action(cx.listener(Root::text_paste))
+            .on_action(cx.listener(Root::text_undo))
+            .on_action(cx.listener(Root::text_redo))
+            .on_action(cx.listener(Root::text_submit))
+            .on_action(cx.listener(Root::text_cancel))
+            .child(
+                // 26 = 占位文案的行盒高度，也是原来那条 4 + 18 + 4 的光标几何所暗示的高度；
+                // 显式定高之后，真实文本改由 canvas 绘制，盒子才不会塌成 0。
+                div()
+                    .id("search-text")
+                    .relative()
+                    .flex()
+                    .items_center()
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .h(px(26.0))
+                    .overflow_hidden()
+                    .child(flow_text)
+                    .child(
+                        canvas(
+                            {
+                                let bounds_cell = root.search_bounds.clone();
+                                move |bounds, _window, _cx| {
+                                    // 记下文本区位置：鼠标点击与拖拽都要用它把 x 换算成字符下标。
+                                    bounds_cell.set(Some(bounds));
+                                    bounds
+                                }
+                            },
+                            move |bounds, _state, window, cx| {
+                                let line_height = window.line_height();
+                                // 在盒子里竖向居中，跟 flow 布局的占位文案同一套算法。
+                                let top = bounds.origin.y
+                                    + px((f32::from(bounds.size.height) - f32::from(line_height))
+                                        / 2.0);
+                                // 先画选区，再画字，最后画光标：顺序即层级。
+                                if let Some((start, end)) = selection {
+                                    let quad = gpui::fill(
+                                        gpui::Bounds::from_corners(
+                                            gpui::point(bounds.origin.x + start, bounds.origin.y),
+                                            gpui::point(
+                                                bounds.origin.x + end,
+                                                bounds.origin.y + bounds.size.height,
+                                            ),
+                                        ),
+                                        selection_color,
+                                    );
+                                    window.paint_quad(quad);
+                                }
+                                if let Some(line) = &line {
+                                    let _ = line.paint(
+                                        gpui::point(bounds.origin.x - scroll, top),
+                                        line_height,
+                                        gpui::TextAlign::Left,
+                                        None,
+                                        window,
+                                        cx,
+                                    );
+                                }
+                                if focused {
+                                    let caret = gpui::fill(
+                                        gpui::Bounds::new(
+                                            gpui::point(bounds.origin.x + caret_x, top),
+                                            gpui::size(crate::app::CARET_WIDTH, line_height),
+                                        ),
+                                        theme::accent(),
+                                    );
+                                    window.paint_quad(caret);
+                                }
+                                window.handle_input(
+                                    &input_focus,
+                                    gpui::ElementInputHandler::new(bounds, input_entity.clone()),
                                     cx,
                                 );
-                            }
-                            if focused {
-                                let caret = gpui::fill(
-                                    gpui::Bounds::new(
-                                        gpui::point(bounds.origin.x + caret_x, top),
-                                        gpui::size(crate::app::CARET_WIDTH, line_height),
-                                    ),
-                                    theme::accent(),
-                                );
-                                window.paint_quad(caret);
-                            }
-                            window.handle_input(
-                                &input_focus,
-                                gpui::ElementInputHandler::new(bounds, input_entity.clone()),
-                                cx,
-                            );
-                        },
-                    )
-                    .absolute()
-                    .size_full(),
-                ),
+                            },
+                        )
+                        .absolute()
+                        .size_full(),
+                    ),
+            );
+
+    div()
+        .id("search-finder")
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(theme::space::MD))
+        .h(px(theme::size::CONTROL + theme::space::LG))
+        .px(px(theme::space::LG))
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(|root, _event: &MouseDownEvent, window, cx| {
+                window.focus(&root.search_focus, cx);
+                cx.notify();
+            }),
         )
+        .rounded(px(theme::radius::CARD))
+        .bg(theme::surface_elevated())
+        .border_1()
+        .border_color(if focused {
+            theme::accent()
+        } else {
+            theme::border()
+        })
+        .child(
+            svg()
+                .path(icons::path("search"))
+                .size(px(theme::ICON))
+                .flex_none()
+                .text_color(if focused {
+                    theme::accent()
+                } else {
+                    theme::text_muted()
+                }),
+        )
+        .child(input)
 }
 
 /// 数字缩写：官方搜索里的“2442.2万人关注”。
@@ -372,6 +404,7 @@ fn search_tabs(root: &Root, cx: &mut Context<Root>) -> AnyElement {
         .flex_row()
         .items_center()
         .gap(px(theme::space::SM))
+        .flex_wrap()
         .children(tabs.map(|(scope, label)| {
             let selected = root.search_tab == scope;
             div()
@@ -381,27 +414,26 @@ fn search_tabs(root: &Root, cx: &mut Context<Root>) -> AnyElement {
                 .flex()
                 .items_center()
                 .h(px(theme::size::CONTROL_SM))
-                .px(px(theme::space::MD))
+                .px(px(theme::space::LG))
                 .rounded(px(theme::radius::PILL))
                 .text_size(theme::Text::Small.size())
+                .font_weight(if selected {
+                    gpui::FontWeight::SEMIBOLD
+                } else {
+                    gpui::FontWeight::NORMAL
+                })
                 .text_color(if selected {
-                    theme::accent_foreground()
+                    theme::accent()
                 } else {
                     theme::text_muted()
                 })
                 .bg(if selected {
-                    theme::accent()
+                    theme::accent_soft()
                 } else {
                     theme::surface_elevated()
                 })
                 .cursor_pointer()
-                .hover(|style| {
-                    style.bg(if selected {
-                        theme::accent()
-                    } else {
-                        theme::surface_hover()
-                    })
-                })
+                .hover(|style| style.bg(theme::accent_soft()).text_color(theme::accent()))
                 .on_click(cx.listener(move |root, _event: &ClickEvent, _window, cx| {
                     root.set_search_tab(scope, cx);
                 }))
@@ -422,15 +454,15 @@ fn artist_row(root: &Root, artist: &ArtistItem, cx: &mut Context<Root>) -> AnyEl
         .flex_row()
         .items_center()
         .gap(px(theme::space::MD))
-        .h(px(72.0))
-        .px(px(theme::space::MD))
+        .h(px(theme::size::LIST_ROW))
+        .px(px(ROW_PAD))
         .rounded(px(theme::radius::ROW))
         .cursor_pointer()
         .hover(|style| style.bg(theme::surface_hover()))
         .on_click(cx.listener(move |root, _event: &ClickEvent, _window, cx| {
             root.open_artist_page(item.clone(), cx);
         }))
-        .child(cover(avatar_path, 52.0, 999.0))
+        .child(cover(avatar_path, theme::size::ROW_ART, 999.0))
         .child(
             div()
                 .flex_1()
@@ -467,11 +499,7 @@ fn artist_row(root: &Root, artist: &ArtistItem, cx: &mut Context<Root>) -> AnyEl
 fn album_row(root: &Root, album: &AlbumItem, cx: &mut Context<Root>) -> AnyElement {
     let cover_path = root.cover_of(&album.cover);
     let item = album.clone();
-    let mut subtitle = if root.language.resolved().is_zh() {
-        root.localized("{} 首", &[album.track_count.to_string()])
-    } else {
-        format!("{} tracks", album.track_count)
-    };
+    let mut subtitle = root.localized("{} 首", &[album.track_count.to_string()]);
     if !album.artist.is_empty() {
         subtitle.push_str(&format!(" · {}", album.artist));
     }
@@ -485,15 +513,15 @@ fn album_row(root: &Root, album: &AlbumItem, cx: &mut Context<Root>) -> AnyEleme
         .flex_row()
         .items_center()
         .gap(px(theme::space::MD))
-        .h(px(72.0))
-        .px(px(theme::space::MD))
+        .h(px(theme::size::LIST_ROW))
+        .px(px(ROW_PAD))
         .rounded(px(theme::radius::ROW))
         .cursor_pointer()
         .hover(|style| style.bg(theme::surface_hover()))
         .on_click(cx.listener(move |root, _event: &ClickEvent, _window, cx| {
             root.open_album_page(item.clone(), cx);
         }))
-        .child(cover(cover_path, 52.0, theme::radius::ART))
+        .child(cover(cover_path, theme::size::ROW_ART, theme::radius::ART))
         .child(
             div()
                 .flex_1()
@@ -528,11 +556,7 @@ fn search_playlist_row(
 ) -> AnyElement {
     let cover_path = root.cover_of(&playlist.cover);
     let item = playlist.clone();
-    let mut subtitle = if root.language.resolved().is_zh() {
-        root.localized("{} 首", &[playlist.track_count.to_string()])
-    } else {
-        format!("{} tracks", playlist.track_count)
-    };
+    let mut subtitle = root.localized("{} 首", &[playlist.track_count.to_string()]);
     if !playlist.creator.is_empty() {
         subtitle.push_str(&format!(" · {}", playlist.creator));
     }
@@ -544,15 +568,15 @@ fn search_playlist_row(
         .flex_row()
         .items_center()
         .gap(px(theme::space::MD))
-        .h(px(72.0))
-        .px(px(theme::space::MD))
+        .h(px(theme::size::LIST_ROW))
+        .px(px(ROW_PAD))
         .rounded(px(theme::radius::ROW))
         .cursor_pointer()
         .hover(|style| style.bg(theme::surface_hover()))
         .on_click(cx.listener(move |root, _event: &ClickEvent, _window, cx| {
             root.open_search_playlist(item.clone(), cx);
         }))
-        .child(cover(cover_path, 52.0, theme::radius::ART))
+        .child(cover(cover_path, theme::size::ROW_ART, theme::radius::ART))
         .child(
             div()
                 .flex_1()
@@ -599,6 +623,7 @@ fn search_track_row(
         index,
         cols,
         tracks,
+        TrackClick::PlayFrom,
         root.liked_ids.clone(),
         root.cover_store.paths_handle(),
         root.cover_mailbox.clone(),
@@ -848,11 +873,7 @@ fn search_playlist_detail(root: &Root, cx: &mut Context<Root>) -> AnyElement {
         .child(scrolling_detail_page(
             root,
             title,
-            if root.language.resolved().is_zh() {
-                root.localized("{} 首", &[tracks.len().to_string()])
-            } else {
-                format!("{} tracks", tracks.len())
-            },
+            root.localized("{} 首", &[tracks.len().to_string()]),
             String::new(),
             "PLAYLIST",
             tracks,
@@ -894,14 +915,13 @@ pub(crate) fn search_page(root: &Root, window: &Window, cx: &mut Context<Root>) 
                 .flex_row()
                 .items_center()
                 .gap(px(theme::space::SM))
-                .text_size(px(22.0))
-                .font_weight(gpui::FontWeight::MEDIUM)
-                .text_color(theme::text())
-                .child(root.tr("搜索"))
+                .child(page_title(root.tr("搜索")))
                 .child(
                     div()
                         .min_w(px(0.0))
                         .truncate()
+                        .text_size(theme::Text::Title.size())
+                        .font_weight(gpui::FontWeight::BOLD)
                         .text_color(theme::accent())
                         .child(query),
                 )

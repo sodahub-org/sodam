@@ -4,8 +4,8 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>SodaM — 高性能的汽水音乐第三方桌面客户端</title>
-<meta name="description" content="SodaM 是开源的汽水音乐第三方桌面客户端，基于 GPUI + Rust 原生渲染：高性能、低占用、界面干净，支持 Linux、macOS 与 Windows。">
-<meta name="theme-color" content="#0d0f10">
+<meta name="description" content="SodaM 是开源的汽水音乐第三方桌面客户端，基于 GPUI + Rust 原生渲染：十段均衡器、场景推荐、桌面播放队列，支持 Linux、macOS 与 Windows。">
+<meta name="theme-color" content="#090a10">
 <meta name="format-detection" content="telephone=no">
 <link rel="icon" href="assets/logo.svg">
 <link rel="stylesheet" href="assets/style.css">
@@ -13,184 +13,253 @@
 <script src="assets/theme.js"></script>
 <meta property="og:type" content="website">
 <meta property="og:title" content="SodaM — 高性能的汽水音乐第三方桌面客户端">
-<meta property="og:description" content="汽水音乐的第三方桌面客户端，GPUI + Rust 原生渲染：高性能、低占用、高颜值。">
-<meta property="og:image" content="assets/shot-1.jpg">
+<meta property="og:description" content="汽水音乐的第三方桌面客户端，GPUI + Rust 原生渲染：高性能、低占用，频域新界面。">
+<meta property="og:image" content="assets/art2.jpg">
 <meta name="twitter:card" content="summary_large_image">
 </head>
-<body>
+<body class="site">
 
-<header>
-  <div class="wrap nav">
+<header class="site-header">
+  <div class="shell nav">
     <a class="brand" href="index.html">
-      <img src="assets/logo.svg" alt="SodaM">
-      <span>SodaM <small>汽水音乐第三方客户端</small></span>
+      <img src="assets/logo.svg" alt="">
+      <span>SodaM</span>
     </a>
-    <nav>
+    <nav aria-label="主导航">
+      <a href="#features">功能</a>
+      <a href="#preview">界面预览</a>
       <a href="install.html">安装</a>
       <a href="changelog.html">更新日志</a>
       <a href="llm.html">让 AI 帮我装</a>
       <a href="developers.html">开发者</a>
-      <a href="https://github.com/sodahub-org/sodam">GitHub</a>
+      <a href="https://github.com/sodahub-org/sodam" target="_blank" rel="noopener noreferrer">GitHub ↗</a>
     </nav>
+    <div class="nav-tools">
+      <span data-theme-slot></span>
+      <a class="cta" href="#download">
+        <svg fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3v13M6 10l6 6 6-6M3 16v5h18v-5"/></svg>
+        <span>下载 SodaM</span>
+      </a>
+    </div>
   </div>
 </header>
 
 <main>
-  <div class="wrap hero">
-    <img class="logo-big" src="assets/logo.svg" alt="SodaM logo">
-    <h1>高性能的汽水音乐<br>第三方桌面客户端</h1>
-    <p class="lead">
-      SodaM 是 <strong>汽水音乐</strong> 的第三方客户端，用 <strong>GPUI + Rust</strong> 原生渲染 ——
-      <strong>高性能、低占用、高颜值</strong>。操作手感对齐官方客户端，同时把本地缓存、
-      无损播放和主题做到了更舒服的程度；Linux / macOS / Windows 都能用。
-    </p>
-    <p class="chips">
-      <span>GPUI 原生渲染</span><span>低内存占用</span><span>启动快</span><span>自适应深色主题</span>
-    </p>
-    <div class="cta">
-      <a class="btn primary" href="install.html">开始安装</a>
-      <a class="btn" href="llm.html">让 AI 帮我装</a>
-      <a class="btn ghost" href="changelog.html">更新日志</a>
+  <div class="top">
+    <div class="shell intro">
+      <div class="copy">
+        <span class="kicker">频域 · 汽水音乐第三方桌面客户端</span>
+        <h1>SodaM <b>频域</b></h1>
+        <p class="lead">为习惯边工作边听歌的人设计。封面换色，歌词随行。需要时展开队列，听完收起。</p>
+        <div class="acts">
+          <a class="cta" href="#download">
+            <svg fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3v13M6 10l6 6 6-6M3 16v5h18v-5"/></svg>
+            <span>下载正式版</span>
+          </a>
+          <a class="ghost" href="player.html" data-player>体验播放器 <span aria-hidden="true">↗</span></a>
+        </div>
+        <p class="meta subtle">GPUI + Rust 原生渲染 · 支持 Linux / macOS / Windows · 当前版本 <code data-version>—</code></p>
+        <p class="meta subtle disclaimer">非官方项目：SodaM 由社区开发维护，与汽水音乐官方无关；账号与曲库仍来自汽水音乐官方服务。</p>
+      </div>
+
+      <div class="bloom">
+        <div class="orbit" aria-hidden="true"></div>
+        <div class="glass">
+          <span id="thumb" class="art" style="background-image:url(assets/art2.jpg)" role="img" aria-label="示例封面：蓝色脉冲"></span>
+          <div class="grow">
+            <h3 id="song" aria-live="polite">蓝色脉冲</h3>
+            <div class="meta" id="artist">Violet 9</div>
+            <div class="seekbar" aria-hidden="true"><i id="progress"></i></div>
+          </div>
+          <button type="button" class="circle" id="shift-song" title="下一张封面" aria-label="切换示例歌曲封面">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M21 4v16"/>
+              <path d="M6.029 4.285A2 2 0 0 0 3 6v12a2 2 0 0 0 3.029 1.715l9.997-5.998a2 2 0 0 0 .003-3.432z"/>
+            </svg>
+          </button>
+        </div>
+      </div>
     </div>
-    <p class="meta">
-      当前版本 <code data-version>—</code> ·
-      开源 AGPL-3.0 · <a href="https://github.com/sodahub-org/sodam">GitHub</a>
-    </p>
-    <p class="meta subtle">
-      非官方项目：SodaM 由社区开发维护，与汽水音乐官方无关；账号与曲库仍来自汽水音乐官方服务。
-    </p>
+
+    <div class="quick shell">
+      <span>
+        <svg fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="10"/><path d="M6 12c0-1.7.7-3.2 1.8-4.2"/><circle cx="12" cy="12" r="2"/><path d="M18 12c0 1.7-.7 3.2-1.8 4.2"/></svg>
+        原生 GPUI 窗口
+      </span>
+      <span>
+        <svg fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" viewBox="0 0 24 24" aria-hidden="true"><path d="M11 4.702a.705.705 0 0 0-1.203-.498L6.413 7.587A1.4 1.4 0 0 1 5.416 8H3a1 1 0 0 0-1 1v6a1 1 0 0 0 1 1h2.416a1.4 1.4 0 0 1 .997.413l3.383 3.384A.705.705 0 0 0 11 19.298z"/><path d="M16 9a5 5 0 0 1 0 6"/><path d="M19.364 18.364a9 9 0 0 0 0-12.728"/></svg>
+        十段均衡器
+      </span>
+      <span>
+        <svg fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" viewBox="0 0 24 24" aria-hidden="true"><path d="M9.671 4.136a2.34 2.34 0 0 1 4.659 0 2.34 2.34 0 0 0 3.319 1.915 2.34 2.34 0 0 1 2.33 4.033 2.34 2.34 0 0 0 0 3.831 2.34 2.34 0 0 1-2.33 4.033 2.34 2.34 0 0 0-3.319 1.915 2.34 2.34 0 0 1-4.659 0 2.34 2.34 0 0 0-3.32-1.915 2.34 2.34 0 0 1-2.33-4.033 2.34 2.34 0 0 0 0-3.831A2.34 2.34 0 0 1 6.35 6.051a2.34 2.34 0 0 0 3.319-1.915"/><circle cx="12" cy="12" r="3"/></svg>
+        场景推荐
+      </span>
+      <span>
+        <svg fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" viewBox="0 0 24 24" aria-hidden="true"><path d="M16 5H3"/><path d="M16 12H3"/><path d="M9 19H3"/><path d="m16 16-3 3 3 3"/><path d="M21 5v12a2 2 0 0 1-2 2h-6"/></svg>
+        桌面播放队列
+      </span>
+    </div>
   </div>
 
-  <section>
-    <div class="wrap">
-      <h2>界面</h2>
-      <p class="sub">原生渲染、跟随系统主题，封面与歌词都是为桌面优化的布局。</p>
-      <div class="shots">
-        <img src="assets/shot-1.jpg" alt="SodaM 主界面">
-        <img src="assets/shot-2.jpg" alt="SodaM 播放与歌词界面">
+  <section class="product shell" id="preview">
+    <div class="previewHead">
+      <div>
+        <span class="kicker accent">INTERACTIVE PREVIEW</span>
+        <h2>你的桌面，你的听法。</h2>
       </div>
+      <a class="feedback" href="install.html">安装与校验说明 ↗</a>
+    </div>
+
+    <div class="switcher" role="group" aria-label="切换预览界面">
+      <button type="button" data-preview-view="0" aria-pressed="false">播放页</button>
+      <button type="button" data-preview-view="1" class="current" aria-pressed="true">发现</button>
+      <button type="button" data-preview-view="2" aria-pressed="false">听歌模式</button>
+      <button type="button" data-preview-view="3" aria-pressed="false">我喜欢</button>
+      <button type="button" data-preview-view="5" aria-pressed="false">设置</button>
+      <button type="button" data-preview-view="9">深浅切换</button>
+    </div>
+
+    <div class="platformDemo" role="group" aria-label="切换预览窗口的平台样式">
+      <button type="button" data-preview-os="Windows" class="on" aria-pressed="true">Windows</button>
+      <button type="button" data-preview-os="macOS" aria-pressed="false">macOS</button>
+      <button type="button" data-preview-os="Linux" aria-pressed="false">Linux</button>
+      <button type="button" data-preview-os="Hyprland" aria-pressed="false">Hyprland</button>
+    </div>
+
+    <div class="mock">
+      <iframe id="demo" title="SodaM 频域界面交互示例" src="player.html" loading="eager"></iframe>
+    </div>
+
+    <div class="line">
+      <small class="demoNote">站内交互示例 · 仅模拟播放，不播放音频，不连接真实账号</small>
+      <a href="player.html" class="ghost" data-player>全屏体验 <span aria-hidden="true">↗</span></a>
+    </div>
+    <noscript>
+      <p class="lead-inline">交互预览需要 JavaScript；下方列出了主要功能，下载与安装说明在独立页面同样可用。</p>
+    </noscript>
+  </section>
+
+  <section class="shell chapter" id="features">
+    <div class="highlights">
+      <article>
+        <svg fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" viewBox="0 0 24 24" aria-hidden="true"><path d="m21 21-4.34-4.34"/><circle cx="11" cy="11" r="8"/></svg>
+        <h3>不用离开当前窗口</h3>
+        <p>搜索歌曲、歌手、专辑和歌单。键盘快捷键让你少在窗口间来回切换，Ctrl + F 就能直接开搜。</p>
+      </article>
+      <article>
+        <svg fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" viewBox="0 0 24 24" aria-hidden="true"><path d="M16 5H3"/><path d="M16 12H3"/><path d="M9 19H3"/><path d="m16 16-3 3 3 3"/><path d="M21 5v12a2 2 0 0 1-2 2h-6"/></svg>
+        <h3>知道下一首是什么</h3>
+        <p>需要时从底栏展开播放队列，查看下一首；收起后，把空间还给曲库和歌词。</p>
+      </article>
+      <article>
+        <svg fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" viewBox="0 0 24 24" aria-hidden="true"><path d="M9.671 4.136a2.34 2.34 0 0 1 4.659 0 2.34 2.34 0 0 0 3.319 1.915 2.34 2.34 0 0 1 2.33 4.033 2.34 2.34 0 0 0 0 3.831 2.34 2.34 0 0 1-2.33 4.033 2.34 2.34 0 0 0-3.319 1.915 2.34 2.34 0 0 1-4.659 0 2.34 2.34 0 0 0-3.32-1.915 2.34 2.34 0 0 1-2.33-4.033 2.34 2.34 0 0 0 0-3.831A2.34 2.34 0 0 1 6.35 6.051a2.34 2.34 0 0 0 3.319-1.915"/><circle cx="12" cy="12" r="3"/></svg>
+        <h3>让声音更合耳</h3>
+        <p>用内置十段均衡器预设快速切换风格，也可以把偏好的调整存为自己的预设；关闭时保留设置。</p>
+      </article>
+      <article>
+        <svg fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" viewBox="0 0 24 24" aria-hidden="true"><rect x="2" y="3" width="20" height="14" rx="2"/><path d="M8 21h8M12 17v4"/></svg>
+        <h3>原生 GPUI 渲染</h3>
+        <p>Rust + GPUI 直接调用系统窗口与 GPU：启动快、滚动和动画稳，中英文输入法都是原生手感。</p>
+      </article>
+      <article>
+        <svg fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M2 12h2m16 0h2M5 5l1.4 1.4m11.2 11.2L19 19M5 19l1.4-1.4M17.6 6.4L19 5"/></svg>
+        <h3>封面换色，歌词随行</h3>
+        <p>播放页按封面生成氛围背景，深浅主题跟随系统也能手动切换；歌词与封面布局按桌面尺寸优化。</p>
+      </article>
+      <article>
+        <svg fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" viewBox="0 0 24 24" aria-hidden="true"><ellipse cx="12" cy="5" rx="9" ry="3"/><path d="M3 5v14c0 1.66 4.03 3 9 3s9-1.34 9-3V5"/><path d="M3 12c0 1.66 4.03 3 9 3s9-1.34 9-3"/></svg>
+        <h3>本地缓存与随手控制</h3>
+        <p>解密后的音频写入本地缓存并按上限淘汰；系统媒体键、托盘常驻与输出设备自动跟随都已接入。</p>
+      </article>
     </div>
   </section>
 
-  <section>
-    <div class="wrap">
-      <h2>特性</h2>
-      <p class="sub">日常听歌真正用得上的那几件事。</p>
-      <div class="grid">
-        <div class="card">
-          <span class="tag">高性能</span>
-          <h3>GPUI 原生渲染，不是套壳网页</h3>
-          <p>Rust + GPUI 直接调用系统窗口与 GPU：启动快、滚动和动画不掉帧，中英文输入法都是原生手感。</p>
-        </div>
-        <div class="card">
-          <span class="tag">低占用</span>
-          <h3>单进程，没有额外常驻</h3>
-          <p>一个进程跑完界面与播放，关窗驻留托盘；没有 Electron 运行时、没有后台服务、没有遥测。</p>
-        </div>
-        <div class="card">
-          <span class="tag">高颜值</span>
-          <h3>干净的自适应主题</h3>
-          <p>深色主题跟随系统外观，播放页按封面取色生成氛围背景，歌词与封面布局按桌面尺寸优化。</p>
-        </div>
-        <div class="card">
-          <span class="tag">播放</span>
-          <h3>无损音质与本地缓存</h3>
-          <p>解密后的音频落本地缓存，可设上限自动淘汰；切歌不再等网络，弱网也稳。</p>
-        </div>
-        <div class="card">
-          <span class="tag">跟随系统</span>
-          <h3>切换输出设备自动跟随</h3>
-          <p>播放中把默认输出从音响换成耳机，2 秒内切过去并从原位置续播，不用重启。</p>
-        </div>
-        <div class="card">
-          <span class="tag">功能</span>
-          <h3>推荐流 · 听歌模式 · 搜索</h3>
-          <p>推荐流、场景电台、搜索、歌单、我喜欢的音乐、艺人/专辑页都能用，按官方接口取数。</p>
-        </div>
-        <div class="card">
-          <span class="tag">集成</span>
-          <h3>系统媒体键与桌面挂件</h3>
-          <p>MPRIS（Linux）、macOS Now Playing、Windows SMTC 都已接入，键位和挂件直接可控。</p>
-        </div>
+  <section class="download" id="download">
+    <div class="shell">
+      <span class="kicker">SODAM FOR DESKTOP</span>
+      <h2>选你的桌面，开始听。</h2>
+
+      <div class="platforms" role="group" aria-label="选择下载平台">
+        <button type="button" data-platform-pick="windows" class="on" aria-pressed="true">Windows</button>
+        <button type="button" data-platform-pick="macos" aria-pressed="false">macOS</button>
+        <button type="button" data-platform-pick="linux" aria-pressed="false">Linux</button>
       </div>
-    </div>
-  </section>
 
-  <section id="download">
-    <div class="wrap">
-      <h2>下载</h2>
-      <p class="sub">选择你的平台；完整的校验、卸载与疑难排查见 <a href="install.html">安装说明</a>。</p>
-      <div class="grid">
-
-        <div class="card" data-platform="linux">
-          <h3>Linux</h3>
-          <p>提供 <code>x86_64</code> 与 <code>aarch64</code> 的 pacman 包，并维护一个可直接升级的 pacman 源。</p>
-          <div class="links">
-            <a class="btn small primary" href="install.html#linux">安装方法</a>
-            <a class="btn small ghost" data-download="linux" href="https://github.com/sodahub-org/sodam/releases/latest">下载 .pkg.tar.zst</a>
+      <div class="platform-panel" data-platform-panel="windows">
+        <p class="platform-tip">Windows 10/11 x64 · 安装包按用户安装，不需要管理员权限。</p>
+        <a class="cta" data-download="windows" href="https://github.com/sodahub-org/sodam/releases/latest" target="_blank" rel="noopener noreferrer">
+          <svg fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3v13M6 10l6 6 6-6M3 16v5h18v-5"/></svg>
+          <span>下载 Windows 安装包</span>
+        </a>
+        <div class="quick-install">
+          <span class="quick-label">或使用 winget</span>
+          <div class="code">
+            <header><span>PowerShell</span><button type="button" class="copy" data-copy="self">复制</button></header>
+            <pre>winget install --id sodahub-org.SodaM -e</pre>
           </div>
         </div>
+        <small class="download-note">校验下载、卸载与 SmartScreen 提示见 <a href="install.html#windows">Windows 安装说明</a> · 也可以让 <a href="llm.html">AI 帮我装</a></small>
+      </div>
 
-        <div class="card" data-platform="macos">
-          <h3>macOS（Apple Silicon）</h3>
-          <p>Homebrew Cask 一行安装，也可以直接下载 <code>.app</code> 压缩包。</p>
-          <div class="links">
-            <a class="btn small primary" href="install.html#macos">安装方法</a>
-            <a class="btn small ghost" data-download="macos" href="https://github.com/sodahub-org/sodam/releases/latest">下载 .zip</a>
+      <div class="platform-panel" data-platform-panel="macos" hidden>
+        <p class="platform-tip">Apple Silicon（arm64）· macOS Monterey (12) 或更高。</p>
+        <a class="cta" data-download="macos" href="https://github.com/sodahub-org/sodam/releases/latest" target="_blank" rel="noopener noreferrer">
+          <svg fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3v13M6 10l6 6 6-6M3 16v5h18v-5"/></svg>
+          <span>下载 macOS 安装包</span>
+        </a>
+        <div class="quick-install">
+          <span class="quick-label">或使用 Homebrew</span>
+          <div class="code">
+            <header><span>终端</span><button type="button" class="copy" data-copy="self">复制</button></header>
+            <pre>brew install --cask sodahub-org/tap/sodam</pre>
           </div>
         </div>
+        <small class="download-note">首次打开如被 Gatekeeper 拦截，放行步骤见 <a href="install.html#macos">macOS 安装说明</a> · 也可以让 <a href="llm.html">AI 帮我装</a></small>
+      </div>
 
-        <div class="card" data-platform="windows">
-          <h3>Windows（x64）</h3>
-          <p>winget 一行安装，或下载按用户安装的安装包（不需要管理员权限）。</p>
-          <div class="links">
-            <a class="btn small primary" href="install.html#windows">安装方法</a>
-            <a class="btn small ghost" data-download="windows" href="https://github.com/sodahub-org/sodam/releases/latest">下载安装包</a>
+      <div class="platform-panel" data-platform-panel="linux" hidden>
+        <p class="platform-tip">Arch Linux / Arch Linux ARM · 提供 x86_64 与 aarch64 的 pacman 包。</p>
+        <a class="cta" data-download="linux" href="https://github.com/sodahub-org/sodam/releases/latest" target="_blank" rel="noopener noreferrer">
+          <svg fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3v13M6 10l6 6 6-6M3 16v5h18v-5"/></svg>
+          <span>下载 Linux 安装包（<span data-linux-arch>x86_64</span>）</span>
+        </a>
+        <div class="quick-install">
+          <span class="quick-label">添加 pacman 源后安装，可随系统升级</span>
+          <div class="code">
+            <header><span>pacman</span><button type="button" class="copy" data-copy="self">复制</button></header>
+            <pre>sudo pacman -Sy sodam</pre>
           </div>
         </div>
-
-      </div>
-    </div>
-  </section>
-
-  <section>
-    <div class="wrap">
-      <h2>30 秒装好</h2>
-      <p class="sub">Arch Linux（含 Arch Linux ARM）可以直接加源，之后随 <code>pacman -Syu</code> 升级。</p>
-
-      <div class="code">
-        <header><span>/etc/pacman.conf 末尾</span><button class="copy" data-copy="self">复制</button></header>
-        <pre>[sodam]
-SigLevel = Optional TrustAll
-Server = https://sodahub-org.github.io/sodam/$arch</pre>
+        <small class="download-note">先在 <code>/etc/pacman.conf</code> 添加 <code>[sodam]</code> 源，步骤见 <a href="install.html#linux">Linux 安装说明</a> · 也可以让 <a href="llm.html">AI 帮我装</a></small>
       </div>
 
-      <div class="code">
-        <header><span>安装</span><button class="copy" data-copy="self">复制</button></header>
-        <pre>sudo pacman -Sy sodam</pre>
-      </div>
-
-      <div class="code">
-        <header><span>macOS · Homebrew</span><button class="copy" data-copy="self">复制</button></header>
-        <pre>brew install --cask sodahub-org/tap/sodam</pre>
-      </div>
-
-      <div class="note">
-        不想自己动手？把 <a href="llm.html">「让 AI 帮我装」</a> 页面的说明复制给你的 AI 助手，
-        它会先判断你的系统，再一步步带你装好。
-      </div>
+      <p class="download-note" role="status">当前版本 <code data-version>—</code> · 开源 AGPL-3.0-or-later · 下载前请核对系统与处理器架构</p>
     </div>
   </section>
 </main>
 
-<footer>
-  <div class="wrap row">
+<footer class="site-footer">
+  <div class="shell footer-row">
+    <a class="brand" href="index.html">
+      <img src="assets/logo.svg" alt="">
+      <span>SodaM</span>
+    </a>
+    <div class="footer-statement">
+      第三方开源客户端，与汽水音乐官方无关。<br>
+      账号与曲库来自汽水音乐官方服务；应用以 AGPL-3.0-or-later 开源。
+    </div>
+    <a href="install.html">安装说明</a>
+    <a href="changelog.html">更新日志</a>
+    <a href="llm.html">让 AI 帮我装</a>
+    <a href="developers.html">开发者</a>
+    <a href="https://github.com/sodahub-org/sodam/blob/main/PRIVACY.md" target="_blank" rel="noopener noreferrer">隐私说明</a>
+    <a href="https://github.com/sodahub-org/sodam" target="_blank" rel="noopener noreferrer">GitHub ↗</a>
+  </div>
+  <div class="shell footer-extra">
     <span>© SodaM · AGPL-3.0-or-later · 非官方第三方客户端</span>
-    <a href="https://github.com/sodahub-org/sodam">源码</a>
-    <a href="https://github.com/sodahub-org/sodam/releases">Releases</a>
-    <a href="https://github.com/sodahub-org/libresoda">libresoda</a>
-    <a href="https://github.com/sodahub-org/gpui">gpui fork</a>
-    <a href="https://linux.do/t/topic/2921819">Linux.do 推广帖</a>
+    <a href="https://github.com/sodahub-org/libresoda" target="_blank" rel="noopener noreferrer">libresoda</a>
+    <a href="https://github.com/sodahub-org/gpui" target="_blank" rel="noopener noreferrer">gpui fork</a>
+    <a href="https://linux.do/t/topic/2921819" target="_blank" rel="noopener noreferrer">Linux.do 推广帖</a>
   </div>
 </footer>
 

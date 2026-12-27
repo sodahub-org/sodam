@@ -113,7 +113,11 @@ impl Root {
 ///
 /// 它不挂任何交互处理器（与 `ui::message` 的浮层同型），预期不会产生命中框，
 /// 压在页面上的这几秒不该挡住下面列表的点击——这一点要在真机验收时确认。
-pub(crate) fn render(root: &mut Root, cx: &mut Context<Root>) -> Option<AnyElement> {
+pub(crate) fn render(
+    root: &mut Root,
+    sidebar_width: f32,
+    cx: &mut Context<Root>,
+) -> Option<AnyElement> {
     // 退出保存期间这条提示优先：切页会清空状态行，其它提示也可能顶掉它（#198）。
     let saving = root.quit_gate.is_saving();
     let text = if saving {
@@ -129,7 +133,7 @@ pub(crate) fn render(root: &mut Root, cx: &mut Context<Root>) -> Option<AnyEleme
             .id("status-line")
             .absolute()
             .bottom(px(theme::PLAYER_H + theme::space::SM))
-            .left(px(theme::SIDEBAR_W + theme::space::LG))
+            .left(px(sidebar_width + theme::space::LG))
             .max_w(px(theme::STATUS_LINE_MAX_W))
             .truncate()
             .px(px(theme::space::MD))

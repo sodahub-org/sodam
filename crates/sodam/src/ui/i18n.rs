@@ -88,6 +88,34 @@ impl Language {
     #[allow(unreachable_patterns)]
     fn english_text(key: &str) -> Option<&'static str> {
         Some(match key {
+            "发现" => "Discover",
+            "跟随封面取色" => "Use cover colors",
+            "搜索歌曲、音乐人" => "Search songs and artists",
+            "心情" => "Mood",
+            "全部" => "All",
+            "场景" => "Activity",
+            "曲风" => "Genre",
+            "展开全部 {} 个模式" => "Show all {} modes",
+            "收起模式" => "Show less",
+            "全部歌单" => "All playlists",
+            "登录后这里会显示为你准备的推荐" => "Sign in to see recommendations picked for you",
+            "暂时没有推荐歌曲" => "No recommendations yet",
+            "为你推荐" => "Recommended for you",
+            "立即播放" => "Play now",
+            "全部模式" => "All modes",
+            "为你挑选" => "Picked for you",
+            "加载更多推荐" => "Load more recommendations",
+            "没有更多推荐了" => "No more recommendations",
+            "选择模式，切换推荐队列" => "Choose a mode to switch the queue",
+            "当前 · {}" => "Active · {}",
+            "精选歌单" => "Curated playlists",
+            "接下来" => "Up next",
+            "共 {} 分钟" => "{} min total",
+            "队列已空" => "Queue is empty",
+            "去发现音乐" => "Discover music",
+            "单曲循环中，暂无接下来的曲目" => "Repeat one is on; no upcoming tracks",
+            "没有接下来的曲目" => "No upcoming tracks",
+            "列表循环将从头继续" => "Loop queue will continue from the top",
             "推荐" => "Discover",
             "听歌模式" => "Listening Modes",
             "搜索" => "Search",
@@ -489,17 +517,7 @@ impl Language {
             "自定义预设 {}" => "Custom preset {}",
             "音效" => "Audio Effects",
             "均衡器" => "Equalizer",
-            "调整播放时的声音风格，不改变音质档位" => {
-                "Shape the sound during playback; doesn't change the audio quality tier."
-            }
-            "开启均衡器" => "Enable Equalizer",
-            "关闭或平直时 EQ 不改变样本" => {
-                "When off or flat, the EQ doesn't change the samples."
-            }
             "恢复平直" => "Reset to Flat",
-            "只把当前 10 段归零，保留开关状态和自定义预设" => {
-                "Resets the 10 bands to flat; keeps the switch state and custom presets."
-            }
             "均衡器已关闭；开启后可调节曲线" => {
                 "Equalizer is off. Turn it on to adjust the curve."
             }
@@ -1371,11 +1389,7 @@ mod tests {
     const EQ_COPY_KEYS: &[&str] = &[
         "音效",
         "均衡器",
-        "调整播放时的声音风格，不改变音质档位",
-        "开启均衡器",
-        "关闭或平直时 EQ 不改变样本",
         "恢复平直",
-        "只把当前 10 段归零，保留开关状态和自定义预设",
         "均衡器已关闭；开启后可调节曲线",
         "自定义（未保存）",
         "自定义预设",

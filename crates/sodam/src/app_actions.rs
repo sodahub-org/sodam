@@ -1100,7 +1100,7 @@ impl Root {
                         // 被挡下的强制请求由决策函数记着，这一拍按到期规则问一句就行。
                         root.check_cache_maintenance(cx);
                     }
-                    root.load_more_recommendation(cx);
+                    root.load_more_recommendation(false, cx);
                     next_interval =
                         if hot || root.volume_drag.scrubbing() || root.eq_drag.scrubbing() {
                             HOT
@@ -1499,26 +1499,23 @@ impl Root {
         }
         let target = snapshot.duration_seconds * fraction.clamp(0.0, 1.0) as f64;
         self.engine.seek(target);
-        // 拖动进度后立刻把歌词对齐到新位置，不等下一帧的进度回调。
-        self.align_lyrics_to_position(target);
+        // seek 已同步更新引擎快照。保留上次渲染的行号，让 render 识别切句，
+        // 等新句放大后的布局完成再定位，不能沿用旧字号的行高。
+        self.lyrics_position_anchor = None;
     }
 
-    /// 把歌词对齐到指定播放位置。
-    ///
-    /// 切歌与拖动进度都走这里：立刻算出当前句并滚动过去，
-    /// 布局未就绪时由 `pending_lyrics_scroll` 在下一帧补做。
-    pub(crate) fn align_lyrics_to_position(&mut self, position_seconds: f64) {
-        let active = sodam_core::models::active_line_index(&self.lyrics, position_seconds);
-        self.lyrics_active = active;
-        // 用户在手动浏览时不抢滚动位置：只有自动跟随才动。
-        let user_scrolling = self
-            .lyrics_user_scroll_until
-            .is_some_and(|until| std::time::Instant::now() < until);
-        if !user_scrolling {
-            if let Some(index) = active {
-                self.scroll_lyrics_to(index);
-            }
+    /// 按秒跳转（歌词点击等场景直接给原始时间，避免经 f32 比例往返丢精度）。
+    pub fn seek_seconds(&mut self, seconds: f64) {
+        if !seconds.is_finite() {
+            return;
         }
+        let snapshot = self.engine.snapshot();
+        if snapshot.duration_seconds <= 0.0 {
+            return;
+        }
+        let target = seconds.clamp(0.0, snapshot.duration_seconds);
+        self.engine.seek(target);
+        self.lyrics_position_anchor = None;
     }
 
     /// 设置音量（0.0~1.0）。
@@ -2170,6 +2167,8 @@ impl Root {
             );
         }
         if self.queue.jump(index).is_some() {
+            // 用户主动点了当前队列里的歌：放弃还在飞的换队，别让晚到的结果抢回去。
+            self.abandon_queue_switch();
             self.sync_queue_cache();
             self.start_track(true, cx);
         }
@@ -2457,6 +2456,7 @@ impl Root {
                         }
                         root.refresh_account(cx);
                         root.load_liked_ids(cx);
+                        root.prefetch_playlists(cx);
                     });
                     return;
                 }
@@ -2706,6 +2706,7 @@ impl Root {
                         if root.liked_ids_failed {
                             root.load_liked_ids(cx);
                         }
+                        root.prefetch_playlists(cx);
                         let message = root.localized(
                             "已登录：{}（{}）",
                             &[
@@ -2929,10 +2930,7 @@ impl Root {
                             LyricsKind::Instrumental | LyricsKind::Empty => Vec::new(),
                         });
                         root.lyrics_active = None;
-                        // 新歌词到位后立刻对齐到当前播放位置，不等下一帧进度回调；
-                        // 布局还没就绪时由 pending 标记在下一帧补做。
-                        let position = root.engine.snapshot().position_seconds;
-                        root.align_lyrics_to_position(position);
+                        // 由 render 用当前进度选中并排版新句，再根据实测行高定位。
                         let message = root
                             .localized(lyrics_status_key(kind), std::slice::from_ref(&track.title));
                         root.set_status_text(message);
@@ -3000,9 +2998,14 @@ impl Root {
             .map(|track| track.cover.clone())
             .collect();
         self.ensure_covers(&covers, cx);
-        self.open_lyrics(cx);
-        // 确认要写在切页之后：状态行在换页时清空，写在 `open_lyrics`
-        // （内部 `set_nav(Nav::Lyrics)`）之前等于刚写上就被收走。
+        if self.queue_origin == QueueOrigin::Feed {
+            self.finish_middle_drag_for(DragTarget::Discover);
+            self.discover_list.reset(self.queue.len() + 2);
+            self.set_nav(Nav::Home, cx);
+        } else {
+            self.open_lyrics(cx);
+        }
+        // 切页会清空状态行，确认消息要在切页之后写。
         self.set_status("已切换到{}队列", &[label.to_string()]);
         if autoplay {
             self.start_track(true, cx);
@@ -3012,6 +3015,11 @@ impl Root {
     }
 
     pub(crate) fn sync_scenes_list(&mut self) {
+        if !matches!(self.scene_filter, crate::views::scenes::Filter::All)
+            && crate::views::scenes::visible_modes(self).next().is_none()
+        {
+            self.scene_filter = crate::views::scenes::Filter::All;
+        }
         let width = self.scenes_width.lock().map(|width| *width).unwrap_or(0.0);
         // 官方 SceneMode.vue 的自适应公式：floor((width - 48) / 187)。
         let columns = if width <= 48.0 {
@@ -3020,22 +3028,25 @@ impl Root {
             ((width - 48.0) / 187.0).floor().clamp(1.0, 8.0) as usize
         };
         let old_columns = (self.scenes_common_columns, self.scenes_card_columns);
-        self.scenes_common_columns = columns;
+        self.scenes_common_columns = if width <= 48.0 {
+            4
+        } else {
+            ((width + theme::space::MD) / 175.0).floor().clamp(2.0, 4.0) as usize
+        };
         self.scenes_card_columns = columns;
-        let common_rows = self.scenes.len().div_ceil(columns).max(1);
+        let common_rows = crate::views::scenes::visible_modes(self)
+            .count()
+            .div_ceil(self.scenes_common_columns);
         let card_rows = self.scene_cards.len().div_ceil(columns).max(1);
-        let count = common_rows + card_rows + 3;
-        let columns_changed = old_columns != (columns, columns);
-        if columns_changed {
+        let count =
+            common_rows + card_rows + 3 + usize::from(crate::views::scenes::can_expand(self));
+        let columns_changed = old_columns != (self.scenes_common_columns, self.scenes_card_columns);
+        if columns_changed || count < self.scenes_list_items {
             self.finish_middle_drag_for(DragTarget::Scenes);
             self.scenes_list.reset(count);
         } else if count > self.scenes_list_items {
-            let old_count = self.scenes_list_items;
-            self.scenes_list
-                .splice(old_count..old_count, count - old_count);
-        } else if count < self.scenes_list_items {
-            self.finish_middle_drag_for(DragTarget::Scenes);
-            self.scenes_list.reset(count);
+            let old = self.scenes_list_items;
+            self.scenes_list.splice(old..old, count - old);
         }
         self.scenes_list_items = count;
     }
@@ -3182,7 +3193,7 @@ impl Root {
                     }
                 }
                 // 人正停在这一页：缓存读完了，现在才决定要不要出网换新。
-                if root.nav == Nav::Scenes && root.scene_modes_needs_request() {
+                if matches!(root.nav, Nav::Scenes | Nav::Home) && root.scene_modes_needs_request() {
                     root.start_scene_modes_request(false, cx);
                 }
                 cx.notify();
@@ -3634,7 +3645,7 @@ impl Root {
         cx.notify();
     }
 
-    /// 点击「推荐」：如果当前已是推荐队列，只打开播放页；否则替换队列。
+    /// 回到发现页时复用现有推荐队列，不能重置播放进度或重复装载。
     pub fn activate_recommendation(&mut self, cx: &mut Context<Self>) {
         // 有失败终态时，点「推荐」的语义就是重试：队列里可能是上一次的旧内容，
         // 跳到播放页会让用户看不到失败提示，也和页面上的重试按钮自相矛盾（#55）。
@@ -3643,7 +3654,12 @@ impl Root {
             return;
         }
         if matches!(self.queue_origin, QueueOrigin::Feed) {
-            self.open_playback(cx);
+            // 正在切换到别的模式/歌单时回到发现页：作废在途换队，避免旧结果回来
+            // 把用户从发现页强行拉去播放页。
+            if self.switching_queue.is_some() {
+                self.abandon_queue_switch();
+            }
+            self.set_nav(Nav::Home, cx);
             return;
         }
         // 在途请求不能吞掉点击：用户至少要知道「正在加载」。（#55）
@@ -3681,7 +3697,14 @@ impl Root {
         let switch_seq = self.queue_switch_seq;
         self.switching_queue = Some(origin.clone());
         self.switching_label = label.to_string();
-        self.set_nav(Nav::Lyrics, cx);
+        self.set_nav(
+            if origin == QueueOrigin::Feed {
+                Nav::Home
+            } else {
+                Nav::Lyrics
+            },
+            cx,
+        );
         if self.lyrics_return_nav.is_none() {
             self.lyrics_return_nav = Some(Nav::Home);
         }
@@ -3732,11 +3755,17 @@ impl Root {
         // 直接用滚动视口自身的中心（窗口坐标）：布局就是「左封面 + 右歌词」
         // 在同一水平带内居中排列，视口中心即封面中心；之前的窗口高换算把
         // 外层 padding 也算进去，反而造成固定偏移。
-        // 再向上偏一行（64px = 单句 32 + 间距 32）：官方播放页高亮句停在中线上方
+        // 再向上偏一行（单句行高 + 句间距）：官方播放页高亮句停在中线上方
         // 一行的位置，下方能看到下一句的走势；16px 是文字视觉重心的校准。
         const LYRIC_CENTER_OFFSET: f32 =
             crate::views::lyrics::LYRIC_ROW_GAP + crate::views::lyrics::LYRIC_LINE_HEIGHT + 16.0;
-        let viewport_center = viewport.center().y - gpui::px(LYRIC_CENTER_OFFSET);
+        // 队列展开后的上下布局歌词区很矮，固定偏移会把当前句顶到窗口边缘；
+        // 按可用高度收窄偏移，保证上一句仍露在可视区内。
+        let pane_height = f32::from(viewport.size.height);
+        let line_pitch =
+            crate::views::lyrics::LYRIC_ROW_GAP + crate::views::lyrics::LYRIC_LINE_HEIGHT;
+        let center_offset = LYRIC_CENTER_OFFSET.min(((pane_height - line_pitch) * 0.25).max(0.0));
+        let viewport_center = viewport.center().y - gpui::px(center_offset);
         let line_center = self.lyrics_scroll.bounds_for_item(index)?.center().y;
         // offset 为负表示内容上移：把该句中心推到视口中心上方一行。
         let distance = line_center - viewport_center;
@@ -4254,7 +4283,7 @@ impl Root {
     }
 
     /// 官方推荐队列的动态加载：当前歌后方少于 6 首时由心跳触发。
-    pub(crate) fn load_more_recommendation(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn load_more_recommendation(&mut self, manual: bool, cx: &mut Context<Self>) {
         // 换队没落地之前，不管换到哪都先不分页：这一页发出去，回来时队列已经
         // 不属于它了。
         if self.switching_queue.is_some() {
@@ -4287,7 +4316,7 @@ impl Root {
                 return;
             }
         };
-        if remaining >= 6 {
+        if !manual && remaining >= 6 {
             return;
         }
 
@@ -4613,10 +4642,11 @@ impl Root {
         })
     }
 
-    /// 六个变高虚拟列表各自的滚动状态。
+    /// 各变高虚拟列表的独立滚动状态。
     fn drag_list_state(&self, target: DragTarget) -> Option<&gpui::ListState> {
         Some(match target {
             DragTarget::Scenes => &self.scenes_list,
+            DragTarget::Discover => &self.discover_list,
             DragTarget::LikedDetail => &self.liked_detail_list,
             DragTarget::LibraryDetail => &self.library_detail_list,
             DragTarget::SearchPlaylistDetail => &self.search_playlist_detail_list,
@@ -4713,6 +4743,7 @@ impl Root {
     /// 两处入口共用同一份逻辑，行为保持一致：跟唱停 5 秒是官方的手感，
     /// 而动画不停会和手势抢同一个偏移，看起来就是拖一下被拽回去一下。
     pub(crate) fn pause_lyrics_follow(&mut self) {
+        self.pending_lyrics_scroll = None;
         self.lyrics_user_scroll_until =
             Some(std::time::Instant::now() + std::time::Duration::from_secs(5));
         self.cancel_lyrics_scroll_tween();
@@ -5321,8 +5352,17 @@ impl Root {
             match self.nav {
                 // 已经有失败终态时不自动重发：否则「失败 → set_nav(Home) → 再发」会变成
                 // 断网下的无限重试循环。此时页面显示重试入口，重试由用户显式触发（#55）。
-                Nav::Home if self.recommendation_error.is_none() => {
-                    self.start_recommendation(true, cx)
+                Nav::Home
+                    if self.recommendation_error.is_none()
+                        && (self.queue_origin != QueueOrigin::Feed || self.queue.is_empty()) =>
+                {
+                    self.start_recommendation(true, cx);
+                    if self.scene_modes_needs_request() {
+                        self.start_scene_modes_request(false, cx);
+                    }
+                }
+                Nav::Home if self.scene_modes_needs_request() => {
+                    self.start_scene_modes_request(false, cx)
                 }
                 // 听歌模式只负责首屏懒加载；“加载更多”必须由用户显式点击。
                 // 探索卡已经加载过时，仍要给过期的常用模式一次后台换新（#394）。
@@ -5430,17 +5470,30 @@ impl Root {
 
     /// 拉「我的歌单」（自己创建的 + 收藏的）。
     pub fn load_playlists(&mut self, cx: &mut Context<Self>) {
+        self.load_playlists_inner(true, cx);
+    }
+
+    /// 启动或登录后静默预取歌单，供侧栏快捷入口使用，不抢状态行。
+    pub fn prefetch_playlists(&mut self, cx: &mut Context<Self>) {
+        self.load_playlists_inner(false, cx);
+    }
+
+    fn load_playlists_inner(&mut self, announce: bool, cx: &mut Context<Self>) {
         if self.loading_library || !self.playlists.is_empty() {
             return;
         }
         if self.session.is_none() {
-            self.set_status_text(self.tr("需要先登录才能读取歌单"));
-            cx.notify();
+            if announce {
+                self.set_status_text(self.tr("需要先登录才能读取歌单"));
+                cx.notify();
+            }
             return;
         }
         let settings = self.settings.clone();
         self.loading_library = true;
-        self.set_status_text(self.tr("正在读取歌单…"));
+        if announce {
+            self.set_status_text(self.tr("正在读取歌单…"));
+        }
         cx.notify();
         // 请求归属发起时的身份：外部换号后旧结果整份丢弃，不让旧账号的
         // 歌单写回缓存，也把新身份的重拉接上（#185）。
@@ -5455,13 +5508,15 @@ impl Root {
                 root.loading_library = false;
                 if root.auth_epoch != auth_epoch {
                     if !root.settings.cookie.trim().is_empty() {
-                        root.load_playlists(cx);
+                        root.prefetch_playlists(cx);
                     }
                     return;
                 }
                 match result {
                     Ok(playlists) => {
-                        root.set_status("共 {} 个歌单", &[playlists.len().to_string()]);
+                        if announce {
+                            root.set_status("共 {} 个歌单", &[playlists.len().to_string()]);
+                        }
                         let covers: Vec<String> = playlists
                             .iter()
                             .take(ROW_BATCH)
@@ -7732,7 +7787,7 @@ mod recommendation_gate_tests {
             .expect("必须先判断失败终态：否则断网失败后点「推荐」会跳到播放页，永远不会重试");
         let feed_at = body
             .find("QueueOrigin::Feed)")
-            .expect("应当保留「已是推荐队列则跳播放页」的分支");
+            .expect("应当保留「已是推荐队列则复用」的分支");
         assert!(
             retry_at < feed_at,
             "重试判断必须排在「已是推荐队列」之前，否则不会被命中"
@@ -9339,9 +9394,9 @@ mod queue_switch_callback_tests {
         });
     }
 
-    /// 已在推荐队列时点「推荐」：回到歌词页并给当前曲目补载歌词，不能沿用上一首的状态。
+    /// 发现页复用现有队列，显式打开播放页时再给当前曲目补载歌词。
     #[gpui::test]
-    async fn activating_feed_recommendation_loads_current_track_assets(cx: &mut TestAppContext) {
+    async fn discovery_reuses_feed_until_opening_playback(cx: &mut TestAppContext) {
         let root = open_root(cx);
         cx.update_entity(&root, |root, cx| {
             root.queue.replace(vec![track("a")], 0);
@@ -9349,6 +9404,10 @@ mod queue_switch_callback_tests {
             root.nav = Nav::Search;
             reset_lyrics_state(root);
             root.activate_recommendation(cx);
+            assert_eq!(root.nav, Nav::Home);
+            assert!(!root.loading_recommendation);
+            assert_eq!(root.queue.current().unwrap().id, "a");
+            root.open_playback(cx);
             assert_eq!(root.nav, Nav::Lyrics);
             assert_eq!(root.lyrics_track_id, "a");
             assert!(root.loading_lyrics, "当前曲目歌词已开始加载");
@@ -11119,6 +11178,7 @@ mod queue_switch_callback_tests {
 
             assert_eq!(root.queue.len(), 2, "认领到的装载必须真的换队列");
             assert_eq!(root.queue_origin, QueueOrigin::Feed);
+            assert_eq!(root.nav, Nav::Home);
             assert_eq!(root.switching_queue, None, "自己留下的切换态由自己收");
             assert!(!root.loading_recommendation, "加载态由自己收");
             assert!(root.recommendation.is_some(), "分页源要跟着就位");

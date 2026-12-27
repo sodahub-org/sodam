@@ -112,6 +112,17 @@ pub fn cover(path: Option<PathBuf>, size: f32, radius: f32) -> AnyElement {
     }
 }
 
+/// 横幅复用封面图片缓存。只在右侧裁切，左半边由同色渐变承接文字。
+pub(crate) fn banner_image(path: PathBuf, edge: f32) -> impl IntoElement {
+    cover_img(path, edge, 0.0)
+        .with_fallback(|| div().size_full().into_any_element())
+        .absolute()
+        .top_0()
+        .right_0()
+        .w(gpui::relative(0.68))
+        .h_full()
+}
+
 /// 大尺寸封面：缺图、以及**解码中**都显示旋转圆圈。
 ///
 /// 存在性判断同样交给调用方的内存表（见 [`cover`] 注释），不在渲染路径 stat。

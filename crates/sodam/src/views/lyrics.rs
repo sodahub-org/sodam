@@ -4,11 +4,10 @@ use super::scenes::retry_button;
 use super::*;
 use sodam_core::models::LyricsKind;
 
-/// 歌词排版沿用 SodaM 原本的样式：字号 `Text::Large`、行高 32、每句间距 32。
-/// 不采用官方客户端的 24px/34 字号行高——那套在 SodaM 里显得过大。
+/// 行高固定，字号和字重只在切句时变化，不随逐字进度改变。
 pub(crate) const LYRIC_LINE_HEIGHT: f32 = 32.0;
-/// 相邻两句之间的间距（单句文本 32 + 间距 32 = 原来每行 64 的效果）。
-pub(crate) const LYRIC_ROW_GAP: f32 = 32.0;
+/// Web 的普通歌词行距约 46～50px，长句折行只计一次句间距。
+pub(crate) const LYRIC_ROW_GAP: f32 = 16.0;
 
 /// 一行歌词的逐字高亮文字。
 ///
@@ -157,6 +156,23 @@ pub(crate) enum LyricReveal {
     Partial { done: f32 },
 }
 
+impl LyricReveal {
+    /// 与 Web 的 .verse / .queue .verse 一致。未唱完和已唱完的当前句
+    /// 必须使用同一种排版，否则 canvas 切回普通文本时会突然重新折行。
+    fn typography(self, queue_open: bool) -> (f32, gpui::FontWeight) {
+        match self {
+            Self::None => (
+                if queue_open { 15.0 } else { 18.0 },
+                gpui::FontWeight::NORMAL,
+            ),
+            Self::Partial { .. } | Self::All => (
+                if queue_open { 18.0 } else { 24.0 },
+                gpui::FontWeight(650.0),
+            ),
+        }
+    }
+}
+
 fn highlighted_line(
     text: &str,
     reveal: LyricReveal,
@@ -193,9 +209,7 @@ fn highlighted_line(
             );
             let run = |color| gpui::TextRun {
                 len: shared.len(),
-                // 字重必须与普通文本**完全一致**：当前行改用粗体会让字宽变化，
-                // 高亮行与非高亮行的字距就对不上了（官方也是整段统一字重，
-                // 只用颜色区分高亮）。这里直接用继承来的字体，不覆盖 weight。
+                // 继承整句的字号和字重，透明占位、未唱底色、已唱亮色共用同一套字形。
                 font: style.font(),
                 color,
                 background_color: None,
@@ -402,8 +416,64 @@ fn centered_state(content: AnyElement) -> AnyElement {
         .into_any_element()
 }
 
+struct SleeveLayout {
+    stacked: bool,
+    cover: f32,
+    info: f32,
+    lyrics: f32,
+    gap: f32,
+    inset: f32,
+}
+
+/// 按实际页面净宽分列，封面受高度限制时，歌名仍可使用整列。
+fn sleeve_layout(width: f32, height: f32) -> SleeveLayout {
+    let stacked = width < 560.0;
+    let inset = if stacked {
+        theme::space::MD
+    } else {
+        width * 0.03
+    };
+    let available = (width - 2.0 * inset).clamp(160.0, 1060.0);
+    if stacked {
+        return SleeveLayout {
+            stacked,
+            cover: (available * 0.32).min(height * 0.28).clamp(72.0, 140.0),
+            info: available,
+            lyrics: available,
+            gap: theme::space::MD,
+            inset,
+        };
+    }
+    let info = available * 0.46;
+    let gap = available * 0.07;
+    let cover = (height * 0.61)
+        .clamp(
+            theme::size::PLAYBACK_ART_SHORT,
+            theme::size::PLAYBACK_ART_MAX,
+        )
+        .min(info)
+        .min(height - 96.0);
+    SleeveLayout {
+        stacked,
+        cover,
+        info,
+        lyrics: available - info - gap,
+        gap,
+        inset,
+    }
+}
+
 /// 歌词播放页：左封面，右滚动歌词，当前行跟随播放进度。
-pub(crate) fn lyrics_view(root: &Root, window: &Window, cx: &mut Context<Root>) -> AnyElement {
+///
+/// 队列打开时不再替换歌词：主界面会在旁边渲染 `queue_drawer`，本页按剩余可用宽度
+/// 自适应——宽时左右并排，窄时封面与曲目信息在上、歌词占满剩余宽度（#438）。
+pub(crate) fn lyrics_view(
+    root: &Root,
+    window: &Window,
+    content_top: f32,
+    sidebar_width: f32,
+    cx: &mut Context<Root>,
+) -> AnyElement {
     if root.switching_queue.is_some() {
         return div()
             .flex()
@@ -424,13 +494,53 @@ pub(crate) fn lyrics_view(root: &Root, window: &Window, cx: &mut Context<Root>) 
 
     let liked = root.liked_ids.contains(&track.id);
     let lines = root.lyrics.clone();
-    // 歌词区高度：滚到中间要给首尾句留出半个视口的空白，所以先算出来。
-    let lyrics_viewport_height =
-        (f32::from(window.viewport_size().height) - theme::PLAYER_H).max(360.0);
-    let lyric_padding = lyrics_viewport_height / 2.0;
+    let duration_seconds = root.engine.snapshot().duration_seconds;
+    // 加载新曲时进度条不可拖；点击歌词定位也不应在切换中途作用到上一首的时长上。
+    let can_seek_lyrics = root.pending_track.is_none() && duration_seconds > 0.0;
+
+    // 播放区实际可用宽高：扣掉侧边栏、已打开的队列抽屉与 views 内容区左右留白。
+    let viewport_width = f32::from(window.viewport_size().width);
+    let viewport_height = f32::from(window.viewport_size().height);
+    let queue_drawer_width = if root.queue_open {
+        crate::ui::player_bar::QUEUE_DRAWER_W
+    } else {
+        0.0
+    };
+    let content_width =
+        (viewport_width - sidebar_width - queue_drawer_width - 2.0 * theme::space::XL).max(180.0);
+    let content_height = (viewport_height
+        - content_top
+        - theme::PLAYER_H
+        - theme::space::XL
+        - theme::size::PLAYBACK_TOP
+        - theme::size::PLAYBACK_HEADER
+        - theme::space::LG)
+        .max(240.0);
+    let SleeveLayout {
+        stacked,
+        cover: cover_size,
+        info: info_width,
+        lyrics: lyrics_width,
+        gap: side_gap,
+        inset: inner_pad,
+    } = sleeve_layout(content_width, content_height);
+    // 歌词区高度：滚到中间要给首尾句留出半个视口的空白。上下排时视口被封面/曲目信息
+    // 占掉一截，padding 按实际剩下的高度算，首句才不会一开始就落在可视区之外。
+    let lyrics_pane_height = if stacked {
+        let sleeve_estimate = cover_size
+            + theme::space::SM
+            + theme::size::CONTROL_SM
+            + theme::space::XS
+            + f32::from(theme::Text::Body.size()) * 1.5;
+        (content_height - sleeve_estimate - theme::space::MD).max(120.0)
+    } else {
+        content_height
+    };
+    // 开场首句靠近顶部，底部仍留足末句跟随滚动的空间。
+    let lyric_padding = theme::space::SM;
     // 底部 padding 额外加上「跟随线偏移」：最后一句也要能滚到跟随线
     // （视口中心上方一行），否则短歌词的结尾停不到目标位置。
-    let lyric_bottom_padding = lyric_padding + LYRIC_ROW_GAP + LYRIC_LINE_HEIGHT + 16.0;
+    let lyric_bottom_padding = lyrics_pane_height / 2.0 + LYRIC_ROW_GAP + LYRIC_LINE_HEIGHT + 16.0;
     let list = if root.lyrics.is_empty() {
         None
     } else {
@@ -482,15 +592,34 @@ pub(crate) fn lyrics_view(root: &Root, window: &Window, cx: &mut Context<Root>) 
                     } else {
                         LyricReveal::None
                     };
+                    // 点击歌词句定位到该句起点；直接用秒数，避免 f32 比例换算
+                    // 在句首边界向下舍入后高亮成上一句。
+                    let seek_seconds = can_seek_lyrics.then(|| line.start_seconds());
+                    let (font_size, weight) = reveal.typography(root.queue_open);
                     div()
+                        .id(("lyric-line", index))
                         .w_full()
+                        .flex_none()
                         // 句间距用内边距表达，不能用 `min_h`：`min_h` 撑出的空当
                         // 会被折行文本吃掉，折成两行时间距就变成 0。
-                        // 上下各 16，相邻两句之间正好 32；单句总高仍是 64。
                         .py(px(LYRIC_ROW_GAP / 2.0))
+                        .rounded(px(theme::radius::ROW))
+                        .when(seek_seconds.is_some(), |this| {
+                            this.cursor_pointer()
+                                .hover(|style| style.bg(theme::accent().opacity(0.045)))
+                        })
+                        .when_some(seek_seconds, |this, seconds| {
+                            this.on_click(cx.listener(
+                                move |root, _event: &ClickEvent, _window, cx| {
+                                    root.seek_seconds(seconds);
+                                    cx.notify();
+                                },
+                            ))
+                        })
                         // 这里不能加 `flex`：flex 容器给子元素的可用宽度是 MaxContent，
                         // gpui 的文本只在拿到确定宽度时才折行，结果就是长句一路撑宽被裁。
-                        .text_size(theme::Text::Large.size())
+                        .text_size(px(font_size))
+                        .font_weight(weight)
                         .line_height(px(LYRIC_LINE_HEIGHT))
                         .child(highlighted_line(
                             line.text(),
@@ -527,7 +656,8 @@ pub(crate) fn lyrics_view(root: &Root, window: &Window, cx: &mut Context<Root>) 
         .items_center()
         .justify_center()
         .size(px(theme::size::CONTROL_SM))
-        .rounded(px(theme::radius::PILL))
+        .rounded(px(theme::radius::ROW))
+        .when(liked, |this| this.bg(theme::accent_soft()))
         .cursor_pointer()
         .hover(|style| style.bg(theme::surface_hover()))
         .on_click(cx.listener({
@@ -539,7 +669,7 @@ pub(crate) fn lyrics_view(root: &Root, window: &Window, cx: &mut Context<Root>) 
         .child(
             svg()
                 .path(icons::path(if liked { "heart-filled" } else { "heart" }))
-                .size(px(theme::ICON_SM))
+                .size(px(theme::ICON_LG))
                 .text_color(if liked {
                     theme::accent()
                 } else {
@@ -547,29 +677,56 @@ pub(crate) fn lyrics_view(root: &Root, window: &Window, cx: &mut Context<Root>) 
                 }),
         );
 
-    // 汽水播放页的规则：封面取 min(40vh, 30vw)；
-    // 歌词列是 30vw，并限制在 300~500px。这里 vh/vw 以可用播放区为准。
-    let viewport_width = f32::from(window.viewport_size().width);
-    let viewport_height = (f32::from(window.viewport_size().height) - theme::PLAYER_H).max(360.0);
-    let mut cover_size = (viewport_height * 0.40).min(viewport_width * 0.30);
-    let mut lyrics_width = (viewport_width * 0.30).clamp(300.0, 500.0);
-
-    // 窗口被平铺 WM 压得比官方最小尺寸还窄时，按同一比例整体收缩，
-    // 避免固定 300px 歌词下限把内容挤出可视区。
-    let centered_width = (viewport_width - theme::SIDEBAR_W - 100.0).max(220.0);
-    let natural_width = cover_size + 50.0 + lyrics_width;
-    if natural_width > centered_width {
-        let scale = centered_width / natural_width;
-        cover_size *= scale;
-        lyrics_width *= scale;
-    }
-
+    let metadata = div()
+        .flex()
+        .items_center()
+        .justify_center()
+        .max_w_full()
+        .min_w(px(0.0))
+        .text_size(theme::Text::Body.size())
+        .text_color(theme::text_muted())
+        .gap(px(theme::space::SM))
+        .when(!track.artist.is_empty(), |this| {
+            this.child(
+                div()
+                    .id("playback-artist-link")
+                    .min_w(px(0.0))
+                    .truncate()
+                    .when(!track.artist_id.is_empty(), |this| {
+                        this.cursor_pointer()
+                            .hover(|style| style.text_color(theme::accent()))
+                            .on_click(cx.listener({
+                                let track = track.clone();
+                                move |root, _, _, cx| root.open_track_artist(track.clone(), cx)
+                            }))
+                    })
+                    .child(track.artist.clone()),
+            )
+        })
+        .when(!track.album.is_empty(), |this| {
+            this.when(!track.artist.is_empty(), |this| this.child("·"))
+                .child(
+                    div()
+                        .id("playback-album-link")
+                        .min_w(px(0.0))
+                        .truncate()
+                        .when(!track.album_id.is_empty(), |this| {
+                            this.cursor_pointer()
+                                .hover(|s| s.text_color(theme::accent()))
+                                .on_click(cx.listener({
+                                    let track = track.clone();
+                                    move |root, _, _, cx| root.open_track_album(track.clone(), cx)
+                                }))
+                        })
+                        .child(track.album.clone()),
+                )
+        });
     let track_info = div()
         .flex()
         .flex_col()
         .items_center()
         .gap(px(theme::space::XS))
-        .w(px(cover_size))
+        .w(px(info_width))
         .max_w_full()
         .child(
             div()
@@ -584,7 +741,7 @@ pub(crate) fn lyrics_view(root: &Root, window: &Window, cx: &mut Context<Root>) 
                     div()
                         .min_w(px(0.0))
                         .truncate()
-                        .text_size(theme::Text::Large.size())
+                        .text_size(px(theme::size::PLAYBACK_TITLE))
                         .font_weight(gpui::FontWeight::BOLD)
                         .text_color(theme::text())
                         .child(track.title.clone()),
@@ -592,89 +749,130 @@ pub(crate) fn lyrics_view(root: &Root, window: &Window, cx: &mut Context<Root>) 
                 .when(track.vip, |this| this.child(vip_badge()))
                 .child(like_button),
         )
-        .child(
-            div()
-                .id("playback-artist-link")
-                .max_w_full()
-                .truncate()
-                .cursor_pointer()
-                .text_size(theme::Text::Small.size())
-                .text_color(theme::text_muted())
-                .hover(|style| style.text_color(theme::accent()))
-                .on_mouse_down(MouseButton::Left, |_event, _window, cx| {
-                    cx.stop_propagation();
-                })
-                .on_click(cx.listener({
-                    let track = track.clone();
-                    move |root, _event: &ClickEvent, _window, cx| {
-                        root.open_track_artist(track.clone(), cx);
-                    }
-                }))
-                .child(track.artist.clone()),
-        );
+        .child(metadata);
 
-    let right_module = if root.queue_open {
-        div()
-            .w(px(lyrics_width))
-            .max_w(px(500.0))
-            .min_w(px(300.0))
-            .h_full()
-            .flex_none()
-            .min_h(px(0.0))
-            .child(crate::ui::player_bar::queue_panel(root, cx))
-            .into_any_element()
+    let cover_box = div()
+        .relative()
+        .rounded(px(theme::radius::CARD))
+        .shadow_lg()
+        .w(px(cover_size))
+        .h(px(cover_size))
+        .flex_none()
+        .child(crate::ui::artwork::cover_loading(
+            cover_path,
+            cover_size,
+            theme::radius::CARD,
+        ))
+        // 没缩略图时 cover_loading(None) 已经画过转圈占位，不用再叠。
+        .when(original_cover_pending && has_thumbnail, |this| {
+            this.child(crate::ui::artwork::cover_scrim(
+                cover_size,
+                theme::radius::CARD,
+            ))
+        })
+        // 原图加载失败：把重试按钮放进封面内（底部居中），不再占封面下方一行。
+        .when(original_cover_failed && !cover_loading_gate, |this| {
+            this.child(
+                div()
+                    .absolute()
+                    .left_0()
+                    .right_0()
+                    .bottom(px(cover_size * 0.10))
+                    .flex()
+                    .justify_center()
+                    .child(retry_button(root.language, cx)),
+            )
+        });
+
+    let sleeve = div()
+        .flex()
+        .flex_col()
+        .items_center()
+        .gap(px(if stacked {
+            theme::space::SM
+        } else {
+            theme::space::XL
+        }))
+        .w(px(info_width))
+        .flex_none()
+        .when(!stacked, |this| this.h_full().justify_center())
+        .child(cover_box)
+        .child(track_info);
+
+    let lyrics_content: AnyElement = if root.loading_lyrics {
+        centered_state(loading_state(root.tr("正在读取歌词…")).into_any_element())
+    } else if let Some(error) = &root.lyrics_error {
+        centered_state(
+            div()
+                .flex()
+                .flex_col()
+                .items_center()
+                .gap(px(theme::space::SM))
+                .child(
+                    div()
+                        .text_size(theme::Text::Small.size())
+                        .text_color(theme::text_muted())
+                        .child(error.clone()),
+                )
+                .child(retry_button(root.language, cx))
+                .into_any_element(),
+        )
+    } else if root.lyrics_kind == LyricsKind::Instrumental {
+        centered_state(
+            div()
+                .text_size(theme::Text::Large.size())
+                .font_weight(gpui::FontWeight::SEMIBOLD)
+                .text_color(theme::text_faint())
+                .child(root.tr("纯音乐，请欣赏"))
+                .into_any_element(),
+        )
+    } else if root.lyrics.is_empty() {
+        centered_state(
+            div()
+                .flex()
+                .flex_col()
+                .items_center()
+                .gap(px(theme::space::SM))
+                .child(empty_state("music", root.tr("这首歌暂时没有歌词")))
+                .child(retry_button(root.language, cx))
+                .into_any_element(),
+        )
     } else {
+        list.expect("loaded lyrics have a list")
+    };
+
+    let lyrics_pane = div()
+        .flex()
+        .flex_col()
+        .when(stacked, |this| this.w_full().flex_1().min_h(px(0.0)))
+        .when(!stacked, |this| {
+            this.w(px(lyrics_width)).h_full().flex_none().min_h(px(0.0))
+        })
+        .child(lyrics_content);
+
+    let body = if stacked {
         div()
             .flex()
             .flex_col()
-            .w(px(lyrics_width))
-            .max_w(px(500.0))
-            .min_w(px(300.0))
+            .items_center()
             .h_full()
-            .flex_none()
+            .w_full()
             .min_h(px(0.0))
-            .child(if root.loading_lyrics {
-                centered_state(loading_state(root.tr("正在读取歌词…")).into_any_element())
-            } else if let Some(error) = &root.lyrics_error {
-                centered_state(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .items_center()
-                        .gap(px(theme::space::SM))
-                        .child(
-                            div()
-                                .text_size(theme::Text::Small.size())
-                                .text_color(theme::text_muted())
-                                .child(error.clone()),
-                        )
-                        .child(retry_button(root.language, cx))
-                        .into_any_element(),
-                )
-            } else if root.lyrics_kind == LyricsKind::Instrumental {
-                centered_state(
-                    div()
-                        .text_size(theme::Text::Large.size())
-                        .font_weight(gpui::FontWeight::SEMIBOLD)
-                        .text_color(theme::text_faint())
-                        .child(root.tr("纯音乐，请欣赏"))
-                        .into_any_element(),
-                )
-            } else if root.lyrics.is_empty() {
-                centered_state(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .items_center()
-                        .gap(px(theme::space::SM))
-                        .child(empty_state("music", root.tr("这首歌暂时没有歌词")))
-                        .child(retry_button(root.language, cx))
-                        .into_any_element(),
-                )
-            } else {
-                list.expect("loaded lyrics have a list")
-            })
-            .into_any_element()
+            .gap(px(theme::space::MD))
+            .child(sleeve)
+            .child(lyrics_pane)
+    } else {
+        div()
+            .flex()
+            .flex_row()
+            .items_start()
+            .justify_center()
+            .h_full()
+            .w_full()
+            .min_h(px(0.0))
+            .gap(px(side_gap))
+            .child(sleeve)
+            .child(lyrics_pane)
     };
 
     div()
@@ -682,7 +880,7 @@ pub(crate) fn lyrics_view(root: &Root, window: &Window, cx: &mut Context<Root>) 
         .flex_col()
         .flex_1()
         .min_h(px(0.0))
-        .px(px(50.0))
+        .px(px(inner_pad))
         .child(
             div()
                 .flex()
@@ -691,75 +889,42 @@ pub(crate) fn lyrics_view(root: &Root, window: &Window, cx: &mut Context<Root>) 
                 .justify_center()
                 .flex_1()
                 .min_h(px(0.0))
-                .child(
-                    div()
-                        .flex()
-                        .flex_row()
-                        .h_full()
-                        .items_start()
-                        .justify_center()
-                        .max_w_full()
-                        .flex_none()
-                        .min_h(px(0.0))
-                        .gap(px(50.0))
-                        .child(
-                            div()
-                                .flex()
-                                .flex_col()
-                                .items_center()
-                                .justify_center()
-                                .h_full()
-                                .gap(px(theme::space::LG))
-                                .w(px(cover_size))
-                                .flex_none()
-                                .child(
-                                    div()
-                                        .relative()
-                                        .w(px(cover_size))
-                                        .h(px(cover_size))
-                                        .flex_none()
-                                        .child(crate::ui::artwork::cover_loading(
-                                            cover_path,
-                                            cover_size,
-                                            theme::radius::CARD,
-                                        ))
-                                        // 没缩略图时 cover_loading(None) 已经画过
-                                        // 转圈占位，不用再叠。
-                                        .when(original_cover_pending && has_thumbnail, |this| {
-                                            this.child(crate::ui::artwork::cover_scrim(
-                                                cover_size,
-                                                theme::radius::CARD,
-                                            ))
-                                        })
-                                        // 原图加载失败：把重试按钮放进封面内（底部居中），
-                                        // 不再占封面下方一行。
-                                        .when(
-                                            original_cover_failed && !cover_loading_gate,
-                                            |this| {
-                                                this.child(
-                                                    div()
-                                                        .absolute()
-                                                        .left_0()
-                                                        .right_0()
-                                                        .bottom(px(cover_size * 0.10))
-                                                        .flex()
-                                                        .justify_center()
-                                                        .child(retry_button(root.language, cx)),
-                                                )
-                                            },
-                                        ),
-                                )
-                                .child(track_info),
-                        )
-                        .child(right_module),
-                ),
+                .w_full()
+                .child(body),
         )
         .into_any_element()
 }
 
 #[cfg(test)]
 mod tests {
-    use super::reveal_x_from_glyphs;
+    use super::{reveal_x_from_glyphs, LyricReveal};
+
+    #[test]
+    fn current_lyric_stays_emphasized_until_the_next_line() {
+        for (queue_open, normal, current) in [(false, 18.0, 24.0), (true, 15.0, 18.0)] {
+            let rest = LyricReveal::None.typography(queue_open);
+            let full = LyricReveal::All.typography(queue_open);
+            assert_eq!(rest.0, normal);
+            assert_eq!(full.0, current);
+            assert!(full.1 > rest.1);
+            for done in [0.0, 2.5] {
+                assert_eq!(LyricReveal::Partial { done }.typography(queue_open), full);
+            }
+        }
+    }
+
+    #[test]
+    fn sleeve_keeps_title_space_and_stacks_with_drawer() {
+        let small = super::sleeve_layout(678.0, 372.0);
+        assert!(!small.stacked);
+        assert!((225.0..230.0).contains(&small.cover));
+        assert!(small.info > 280.0);
+        assert!((small.info + small.gap + small.lyrics + 2.0 * small.inset - 678.0).abs() < 0.01);
+        let narrow = super::sleeve_layout(378.0, 372.0);
+        assert!(narrow.stacked && narrow.cover < 110.0);
+        assert_eq!(narrow.info, narrow.lyrics);
+        assert_eq!(super::sleeve_layout(1100.0, 700.0).cover, 310.0);
+    }
 
     /// 5 个单字节字符（`abcde`）的字形：`(字节下标, 左边界 x)`。
     /// 宽度刻意不等：`b` 只有 10px，`d` 有 60px。

@@ -208,6 +208,8 @@ pub struct Settings {
     pub search_history: Vec<String>,
     /// 界面主题：`dark` / `light`；空 = 第一次启动跟随系统偏好。
     pub theme: String,
+    /// 深浅主题都可跟随当前封面的色相。
+    pub cover_tint: bool,
     /// 界面语言：`zh` / `en`；空或 `auto` = 跟随系统语言。
     pub language: String,
     /// Linux 下是否自绘窗口控制按钮：`auto`（默认，按桌面装饰能力）/ `always` / `never`。
@@ -702,6 +704,7 @@ fn sanitize_config_value(value: &mut serde_json::Value) -> Vec<String> {
     // 整份配置退默认值、连 Cookie 一起丢——类型不对就丢这个字段。
     for key in [
         "search_history_enabled",
+        "cover_tint",
         "detailed_logs",
         "signer_env_selected",
         "signer_env_destination_unknown",
@@ -1029,6 +1032,7 @@ impl Default for Settings {
             search_history_enabled: true,
             search_history: Vec::new(),
             theme: String::new(),
+            cover_tint: true,
             language: String::new(),
             titlebar: String::new(),
             close_action: String::new(),
@@ -2311,6 +2315,7 @@ impl Settings {
             search_history_enabled: _,
             search_history: _,
             theme: _,
+            cover_tint: _,
             language: _,
             titlebar: _,
             close_action: _,
@@ -4126,6 +4131,14 @@ mod tests {
 
     /// 详细日志：新配置默认关闭，旧配置缺字段也能读。
     #[test]
+    fn cover_tint_is_on_for_existing_configs_and_can_be_disabled() {
+        let old: Settings = serde_json::from_str("{}").unwrap();
+        assert!(old.cover_tint);
+        let off: Settings = serde_json::from_str(r#"{"cover_tint":false}"#).unwrap();
+        assert!(!off.cover_tint);
+    }
+
+    #[test]
     fn detailed_logs_defaults_off_and_reads_old_configs() {
         assert!(!Settings::default().detailed_logs);
         let parsed: Settings = serde_json::from_str(r#"{"cookie":"x"}"#).expect("老配置应能解析");
@@ -4625,6 +4638,7 @@ mod tests {
             search_history_enabled,
             search_history,
             theme,
+            cover_tint,
             language,
             titlebar,
             close_action,
@@ -4702,6 +4716,7 @@ mod tests {
                 s.search_history = vec![format!("{}x", search_history.len())]
             }),
             changed("theme", |s| s.theme = format!("{theme}light")),
+            changed("cover_tint", |s| s.cover_tint = !cover_tint),
             changed("language", |s| s.language = format!("{language}en")),
             changed("titlebar", |s| s.titlebar = format!("{titlebar}always")),
             changed("close_action", |s| {
