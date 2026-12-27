@@ -2,7 +2,24 @@
 
 use super::scenes::retry_button;
 use super::*;
-use sodam_core::models::LyricsKind;
+use sodam_core::models::{LyricLine, LyricsKind};
+use std::time::Instant;
+
+fn fade_progress(seconds: f32, duration: f32) -> f32 {
+    let t = (seconds / duration).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
+impl crate::app::OutgoingLyrics {
+    pub(crate) fn opacity_at(&self, now: Instant) -> f32 {
+        self.opacity
+            * (1.0
+                - fade_progress(
+                    now.saturating_duration_since(self.started).as_secs_f32(),
+                    0.16,
+                ))
+    }
+}
 
 /// 行高固定，字号和字重只在切句时变化，不随逐字进度改变。
 pub(crate) const LYRIC_LINE_HEIGHT: f32 = 32.0;
@@ -31,12 +48,7 @@ pub(crate) const LYRIC_ROW_GAP: f32 = 16.0;
 ///
 /// `done` 可带小数（`7.42` = 前 7 字已满 + 第 8 字亮 42%），小数部分按
 /// 该字形自身的宽度插值，所以亮光能停在**一个字中间**。
-fn reveal_x_from_chars(
-    line: &gpui::WrappedLine,
-    text: &str,
-    done: f32,
-    fallback_width: f32,
-) -> f32 {
+fn reveal_x_from_chars(line: &gpui::WrappedLine, text: &str, done: f32) -> f32 {
     // 用**字节下标**对齐字符与字形。
     //
     // `done` 是"第几个字符"，而 shaping 的产物是字形：连字（fi/fl）、组合符号、
@@ -49,7 +61,10 @@ fn reveal_x_from_chars(
         .flat_map(|run| run.glyphs.iter())
         .map(|glyph| (glyph.index, f32::from(glyph.position.x)))
         .collect();
-    reveal_x_from_glyphs(&glyphs, text, done, fallback_width)
+    let last_advance = glyphs.last().map_or(0.0, |(_, x)| {
+        (f32::from(line.unwrapped_layout.width) - x).max(0.0)
+    });
+    reveal_x_from_glyphs(&glyphs, text, done, last_advance)
 }
 
 /// [`reveal_x_from_chars`] 的纯计算部分：只依赖各字形的左边界 x。
@@ -173,9 +188,19 @@ impl LyricReveal {
     }
 }
 
+/// 每个视觉行按自己的实际宽度居中，与 GPUI 的 PlacedLine::rows 对齐。
+fn reveal_row_offset(centered: bool, available: f32, width: f32) -> f32 {
+    if centered {
+        (available - width) * 0.5
+    } else {
+        0.0
+    }
+}
+
 fn highlighted_line(
     text: &str,
     reveal: LyricReveal,
+    centered: bool,
     base: gpui::Rgba,
     lit: gpui::Rgba,
 ) -> AnyElement {
@@ -187,6 +212,7 @@ fn highlighted_line(
             base
         };
         return div()
+            .w_full()
             .text_color(color)
             .child(text.to_string())
             .into_any_element();
@@ -252,133 +278,62 @@ fn highlighted_line(
             (lines, line_height)
         },
         move |bounds, (lines, line_height), window, cx| {
-            // 已唱到的宽度按**像素**算，不对齐字符边界 —— 这是字内过渡的全部来源。
-            let origin_x = bounds.origin.x;
-
+            let align = if centered {
+                gpui::TextAlign::Center
+            } else {
+                gpui::TextAlign::Left
+            };
+            let mut block_origin = bounds.origin;
             for base_line in lines.iter() {
-                let block_origin = gpui::point(origin_x, bounds.origin.y);
-
-                // 第 1 遍：整块底色（未唱部分）。一次画完，不用管折行。
-                let _ = base_line.paint(
-                    block_origin,
-                    line_height,
-                    gpui::TextAlign::Left,
-                    None,
-                    window,
-                    cx,
-                );
-
-                // 第 2 遍：亮色重画，按**视觉行**逐段裁剪。
-                //
-                // 一个 `WrappedLine` 是**整段文本**，折行后含多个视觉行；`size()` 是
-                // 整块尺寸，不是单行尺寸（#80 实测：直接用它会让第二行整行亮或永远不亮）。
-                //
-                // 每个视觉行在**未折行**坐标里的 x 区间：
-                //   起点 = 上一个折行点 glyph 的 x，终点 = 本折行点（末行取整段宽度）。
-                // 相减就是该行的真实宽度。runs() 给的是未折行坐标，正好可以直接用。
-                let boundaries = base_line.wrap_boundaries();
-                let runs = base_line.runs();
-                let glyph_x = |run_ix: usize, glyph_ix: usize| -> f32 {
-                    runs.get(run_ix)
-                        .and_then(|run| run.glyphs.get(glyph_ix))
-                        .map(|glyph| f32::from(glyph.position.x))
-                        .unwrap_or(0.0)
-                };
-                // 每行的未折行 x 起点/终点。
-                let mut line_spans: Vec<(f32, f32)> = Vec::with_capacity(boundaries.len() + 1);
-                let mut cursor_x = 0.0f32;
-                for boundary in boundaries {
-                    let x = glyph_x(boundary.run_ix, boundary.glyph_ix);
-                    line_spans.push((cursor_x, x));
-                    cursor_x = x;
+                // 双向文字的视觉顺序与字节顺序不同，不能用左起的遮罩，退回整句高亮。
+                if !base_line.unwrapped_layout.reads_left_to_right() {
+                    let _ = base_line.paint_tinted(
+                        block_origin,
+                        line_height,
+                        align,
+                        Some(bounds),
+                        lit,
+                        window,
+                        cx,
+                    );
+                    block_origin.y += base_line.size(line_height).height;
+                    continue;
                 }
-                // 最后一行的右端：用**最后一个 glyph 的 x + 它的步进**，
-                // 不能用 `width()`——那是折行后的容器宽度（等于列宽），
-                // 末行通常远短于它，用错会把末行宽度算成“列宽 - 已用”。
-                let last_glyph_right = runs
-                    .iter()
-                    .flat_map(|run| run.glyphs.iter())
-                    .last()
-                    .map(|glyph| f32::from(glyph.position.x))
-                    .unwrap_or(0.0);
-                // 末字形没有"下一个字形"，它的宽度得单独估。
-                //
-                // 这个宽度有两个用途，缺了任何一个都会让**最后一个字永远不亮**：
-                //   1. 末字的字内插值（否则推进恒为 0，亮光卡在末字左边界）；
-                //   2. 末行总宽（`content_right` 若只取末字左边界，裁剪区域就
-                //      不包含末字本身，末字被裁掉）。
-                //
-                // 不能用 `text_system().advance(font_id, ..)` 查：`font_id` 是主字体，
-                // 而中日韩字符往往由 **fallback 字体**渲染，主字体查不到对应字形，
-                // `advance` 直接失败返回 0 —— 末字就又回到"永远不亮"。
-                // 这里改用与末字形**同一 run** 里前一个字形的间距：同一 run 意味着
-                // 同一个实际字体，间距才是对的。只有一个字形时退化成整行宽度。
-                let last_advance = {
-                    let glyphs: Vec<&gpui::ShapedGlyph> =
-                        runs.iter().flat_map(|run| run.glyphs.iter()).collect();
-                    match glyphs.len() {
-                        0 => 0.0,
-                        1 => f32::from(base_line.width()),
-                        _ => {
-                            let last = glyphs[glyphs.len() - 1];
-                            let prev = glyphs[glyphs.len() - 2];
-                            let gap = f32::from(last.position.x) - f32::from(prev.position.x);
-                            // 同一字体里中文等宽、西文差异不大；用一个正的间距兜底。
-                            gap.max(0.0)
-                        }
-                    }
+                let _ = base_line.paint(block_origin, line_height, align, Some(bounds), window, cx);
+                // 直接复用 GPUI 折行后的真实字形跨度，不再按上一个字宽估算末字。
+                let LyricReveal::Partial { done } = reveal else {
+                    return;
                 };
-
-                // 末行右端 = 末字形左边界 + 末字形宽度。
-                //
-                // 之前只取 `last_glyph_right`（左边界），末行宽度少了一个字，
-                // 裁剪区域永远覆盖不到最后一个字 —— 实测"最后一个字不亮、
-                // 直接跳到下一句"就是这个原因。
-                let content_right = (last_glyph_right + last_advance).max(cursor_x);
-                line_spans.push((cursor_x, content_right.max(cursor_x)));
-
-                // 把"亮到第几个字符"换算成**像素位置**。
-                //
-                // 不能拿字符比例乘内容总宽：字符宽度差异很大（`I` 窄、`friends` 宽），
-                // 比例和像素位置不成正比，末尾那段会被一次性点亮——表现为
-                // "最后一个字一闪而过"。这里按字形逐个累加真实宽度。
-                let revealed_x = match reveal {
-                    LyricReveal::Partial { done } => {
-                        reveal_x_from_chars(base_line, &paint_text, done, last_advance)
+                let revealed = reveal_x_from_chars(base_line, &paint_text, done);
+                for (visual, row) in base_line.rows().enumerate() {
+                    let width = f32::from(row.width());
+                    let visible = (revealed - f32::from(row.start_x())).min(width);
+                    if visible <= 0.0 {
+                        continue;
                     }
-                    _ => 0.0,
-                };
-                let mut remaining = revealed_x;
-                for (visual, (start_x, end_x)) in line_spans.iter().enumerate() {
-                    if remaining <= 0.0 {
-                        break;
-                    }
-                    let line_width = (end_x - start_x).max(0.0);
-                    let visible = remaining.min(line_width);
-                    if visible > 0.0 {
-                        let top = bounds.origin.y + line_height * visual as f32;
-                        let mask = gpui::ContentMask {
-                            bounds: gpui::Bounds {
-                                origin: gpui::point(origin_x, top),
-                                size: gpui::size(gpui::px(visible), line_height),
-                            },
-                        };
-                        // 第二遍用 `paint_tinted` 把字形染成亮色，
-                        // 复用同一份 shaping 结果。
-                        window.with_content_mask(Some(mask), |window| {
-                            let _ = base_line.paint_tinted(
-                                block_origin,
-                                line_height,
-                                gpui::TextAlign::Left,
-                                None,
-                                lit,
-                                window,
-                                cx,
-                            );
-                        });
-                    }
-                    remaining -= line_width;
+                    let left = block_origin.x
+                        + px(reveal_row_offset(
+                            centered,
+                            f32::from(bounds.size.width),
+                            width,
+                        ));
+                    let top = block_origin.y + line_height * visual as f32;
+                    let mask = gpui::ContentMask {
+                        bounds: Bounds::new(point(left, top), size(px(visible), line_height)),
+                    };
+                    window.with_content_mask(Some(mask), |window| {
+                        let _ = base_line.paint_tinted(
+                            block_origin,
+                            line_height,
+                            align,
+                            Some(bounds),
+                            lit,
+                            window,
+                            cx,
+                        );
+                    });
                 }
+                block_origin.y += base_line.size(line_height).height;
             }
         },
     )
@@ -463,13 +418,91 @@ fn sleeve_layout(width: f32, height: f32) -> SleeveLayout {
     }
 }
 
+fn lyric_rows<'a>(
+    lines: &'a [LyricLine],
+    position: f64,
+    queue_open: bool,
+    stacked: bool,
+    seekable: bool,
+    outgoing: bool,
+    cx: &'a Context<Root>,
+) -> impl Iterator<Item = AnyElement> + 'a {
+    lines.iter().enumerate().map(move |(index, line)| {
+        let next_start = lines.get(index + 1).map(|next| next.start_seconds());
+        // 本行此刻是否"正在唱"：区间是 `[start, 下一句开始)`。
+        //
+        // 上一句一直保持高亮到下一句接管为止 —— 走完后亮光停在整行全亮，
+        // 不会提前变暗。切句动画在**下一句开始之后**才起跑（滚动跟随
+        // 不再提前 250ms），所以顺序是：先切换高亮（上一句归还强调色、
+        // 下一句亮起），再播滚动动画把下一句带进来。
+
+        let reveal = if line.is_active_at(position, next_start) {
+            match line.chars_revealed(position) {
+                // 已经走满：直接走纯文本快路径。
+                // 否则"已唱满、等下一句"的整段都要走 canvas 两遍绘制，白花 CPU。
+                Some((done, total)) if done >= total => LyricReveal::All,
+                Some((done, _total)) => LyricReveal::Partial { done },
+                // 普通 LRC（没有逐字轴）：整行直接算已亮。
+                None => LyricReveal::All,
+            }
+        } else {
+            LyricReveal::None
+        };
+        // 点击歌词句定位到该句起点；直接用秒数，避免 f32 比例换算
+        // 在句首边界向下舍入后高亮成上一句。
+        let seek_seconds = seekable.then(|| line.start_seconds());
+        let (font_size, weight) = reveal.typography(queue_open);
+        div()
+            .id((
+                if outgoing {
+                    "old-lyric-line"
+                } else {
+                    "lyric-line"
+                },
+                index,
+            ))
+            .w_full()
+            .flex_none()
+            // 句间距用内边距表达，不能用 `min_h`：`min_h` 撑出的空当
+            // 会被折行文本吃掉，折成两行时间距就变成 0。
+            // 留白始终参与排版，悬停时只改变底色，文字和折行不跳动。
+            .px(px(theme::space::MD))
+            .when(stacked, |this| this.text_center())
+            .py(px(LYRIC_ROW_GAP / 2.0))
+            .rounded(px(theme::radius::ROW))
+            .when(seek_seconds.is_some(), |this| {
+                this.cursor_pointer()
+                    .hover(|style| style.bg(theme::accent().opacity(0.045)))
+            })
+            .when_some(seek_seconds, |this, seconds| {
+                this.on_click(cx.listener(move |root, _event: &ClickEvent, _window, cx| {
+                    root.seek_seconds(seconds);
+                    cx.notify();
+                }))
+            })
+            // 这里不能加 `flex`：flex 容器给子元素的可用宽度是 MaxContent，
+            // gpui 的文本只在拿到确定宽度时才折行，结果就是长句一路撑宽被裁。
+            .text_size(px(font_size))
+            .font_weight(weight)
+            .line_height(px(LYRIC_LINE_HEIGHT))
+            .child(highlighted_line(
+                line.text(),
+                reveal,
+                stacked,
+                theme::lyric_dim(),
+                theme::accent(),
+            ))
+            .into_any_element()
+    })
+}
+
 /// 歌词播放页：左封面，右滚动歌词，当前行跟随播放进度。
 ///
 /// 队列打开时不再替换歌词：主界面会在旁边渲染 `queue_drawer`，本页按剩余可用宽度
 /// 自适应——宽时左右并排，窄时封面与曲目信息在上、歌词占满剩余宽度（#438）。
 pub(crate) fn lyrics_view(
-    root: &Root,
-    window: &Window,
+    root: &mut Root,
+    window: &mut Window,
     content_top: f32,
     sidebar_width: f32,
     cx: &mut Context<Root>,
@@ -493,10 +526,6 @@ pub(crate) fn lyrics_view(
     };
 
     let liked = root.liked_ids.contains(&track.id);
-    let lines = root.lyrics.clone();
-    let duration_seconds = root.engine.snapshot().duration_seconds;
-    // 加载新曲时进度条不可拖；点击歌词定位也不应在切换中途作用到上一首的时长上。
-    let can_seek_lyrics = root.pending_track.is_none() && duration_seconds > 0.0;
 
     // 播放区实际可用宽高：扣掉侧边栏、已打开的队列抽屉与 views 内容区左右留白。
     let viewport_width = f32::from(window.viewport_size().width);
@@ -571,84 +600,33 @@ pub(crate) fn lyrics_view(
                         root.begin_middle_drag_lyrics(f32::from(event.position.y));
                     }),
                 )
-                .children(lines.iter().enumerate().map(|(index, line)| {
-                    let next_start = lines.get(index + 1).map(|next| next.start_seconds());
-                    // 本行此刻是否"正在唱"：区间是 `[start, 下一句开始)`。
-                    //
-                    // 上一句一直保持高亮到下一句接管为止 —— 走完后亮光停在整行全亮，
-                    // 不会提前变暗。切句动画在**下一句开始之后**才起跑（滚动跟随
-                    // 不再提前 250ms），所以顺序是：先切换高亮（上一句归还强调色、
-                    // 下一句亮起），再播滚动动画把下一句带进来。
-                    let position = root.lyrics_position_seconds;
-                    let reveal = if line.is_active_at(position, next_start) {
-                        match line.chars_revealed(position) {
-                            // 已经走满：直接走纯文本快路径。
-                            // 否则"已唱满、等下一句"的整段都要走 canvas 两遍绘制，白花 CPU。
-                            Some((done, total)) if done >= total => LyricReveal::All,
-                            Some((done, _total)) => LyricReveal::Partial { done },
-                            // 普通 LRC（没有逐字轴）：整行直接算已亮。
-                            None => LyricReveal::All,
-                        }
-                    } else {
-                        LyricReveal::None
-                    };
-                    // 点击歌词句定位到该句起点；直接用秒数，避免 f32 比例换算
-                    // 在句首边界向下舍入后高亮成上一句。
-                    let seek_seconds = can_seek_lyrics.then(|| line.start_seconds());
-                    let (font_size, weight) = reveal.typography(root.queue_open);
-                    div()
-                        .id(("lyric-line", index))
-                        .w_full()
-                        .flex_none()
-                        // 句间距用内边距表达，不能用 `min_h`：`min_h` 撑出的空当
-                        // 会被折行文本吃掉，折成两行时间距就变成 0。
-                        .py(px(LYRIC_ROW_GAP / 2.0))
-                        .rounded(px(theme::radius::ROW))
-                        .when(seek_seconds.is_some(), |this| {
-                            this.cursor_pointer()
-                                .hover(|style| style.bg(theme::accent().opacity(0.045)))
-                        })
-                        .when_some(seek_seconds, |this, seconds| {
-                            this.on_click(cx.listener(
-                                move |root, _event: &ClickEvent, _window, cx| {
-                                    root.seek_seconds(seconds);
-                                    cx.notify();
-                                },
-                            ))
-                        })
-                        // 这里不能加 `flex`：flex 容器给子元素的可用宽度是 MaxContent，
-                        // gpui 的文本只在拿到确定宽度时才折行，结果就是长句一路撑宽被裁。
-                        .text_size(px(font_size))
-                        .font_weight(weight)
-                        .line_height(px(LYRIC_LINE_HEIGHT))
-                        .child(highlighted_line(
-                            line.text(),
-                            reveal,
-                            theme::lyric_dim(),
-                            theme::accent(),
-                        ))
-                        .into_any_element()
-                }))
+                .children(lyric_rows(
+                    &root.lyrics,
+                    root.lyrics_position_seconds,
+                    root.queue_open,
+                    stacked,
+                    root.can_seek_lyrics,
+                    false,
+                    cx,
+                ))
                 .into_any_element(),
         )
     };
 
-    let original_cover_path = root.cover_store.original_path(&track.cover);
-    // 重试按钮只看原图是否已失败，不看「没就绪」：原图还在下载/排队时
-    // 封面里转圈就行，不该挂按钮。
     let original_cover_failed = root.cover_store.original_failed(&track.cover);
-    // 原图还在下载/排队时叠一层转圈，告诉用户原图在取。
-    let original_cover_pending = root.cover_store.original_pending(&track.cover);
-    let cover_path = original_cover_path.or_else(|| root.cover_of(&track.cover));
-    // 切曲后的前 200ms 强制显示加载态（即便图在缓存里）。
-    let cover_loading_gate = root
-        .lyrics_cover_gate
-        .as_ref()
-        .map(|(id, at)| id == &track.id && at.elapsed() < std::time::Duration::from_millis(200))
-        .unwrap_or(false);
-    let cover_path = if cover_loading_gate { None } else { cover_path };
-    // cover_path 之后会被 move 进 cover_loading，先把「有没有缩略图」记下来。
-    let has_thumbnail = cover_path.is_some();
+    let original = root.cover_store.original_path(&track.cover);
+    let thumbnail = root.cover_of(&track.cover);
+    let (cover, decode_failed) = root.playback_cover.render(
+        crate::ui::artwork::PlaybackArt {
+            url: &track.cover,
+            original,
+            thumbnail,
+            pending: root.cover_store.original_pending(&track.cover),
+        },
+        cover_size,
+        window,
+        cx,
+    );
     let like_button = div()
         .id("playback-like")
         .flex_none()
@@ -758,20 +736,8 @@ pub(crate) fn lyrics_view(
         .w(px(cover_size))
         .h(px(cover_size))
         .flex_none()
-        .child(crate::ui::artwork::cover_loading(
-            cover_path,
-            cover_size,
-            theme::radius::CARD,
-        ))
-        // 没缩略图时 cover_loading(None) 已经画过转圈占位，不用再叠。
-        .when(original_cover_pending && has_thumbnail, |this| {
-            this.child(crate::ui::artwork::cover_scrim(
-                cover_size,
-                theme::radius::CARD,
-            ))
-        })
-        // 原图加载失败：把重试按钮放进封面内（底部居中），不再占封面下方一行。
-        .when(original_cover_failed && !cover_loading_gate, |this| {
+        .child(cover)
+        .when(original_cover_failed || decode_failed, |this| {
             this.child(
                 div()
                     .absolute()
@@ -800,7 +766,7 @@ pub(crate) fn lyrics_view(
         .child(track_info);
 
     let lyrics_content: AnyElement = if root.loading_lyrics {
-        centered_state(loading_state(root.tr("正在读取歌词…")).into_any_element())
+        centered_state(loading_state(root.tr("正在读取歌词…")))
     } else if let Some(error) = &root.lyrics_error {
         centered_state(
             div()
@@ -841,14 +807,66 @@ pub(crate) fn lyrics_view(
         list.expect("loaded lyrics have a list")
     };
 
-    let lyrics_pane = div()
+    let now = Instant::now();
+    let start = *root.lyrics_fade_start.get_or_insert(now);
+    let elapsed = now.saturating_duration_since(start).as_secs_f32();
+    let opacity = if cx.reduce_motion() {
+        1.0
+    } else if root.loading_lyrics {
+        fade_progress(elapsed - 0.2, 0.14)
+    } else {
+        fade_progress(elapsed, 0.2)
+    };
+    root.lyrics_opacity = if root.lyrics.is_empty() { 0.0 } else { opacity };
+    if opacity < 1.0 {
+        window.request_animation_frame();
+    }
+    let content = div()
+        .size_full()
+        .flex()
+        .flex_col()
+        .opacity(opacity)
+        .child(lyrics_content);
+    let mut lyrics_pane = div()
+        .relative()
+        .overflow_hidden()
         .flex()
         .flex_col()
         .when(stacked, |this| this.w_full().flex_1().min_h(px(0.0)))
         .when(!stacked, |this| {
             this.w(px(lyrics_width)).h_full().flex_none().min_h(px(0.0))
-        })
-        .child(lyrics_content);
+        });
+    // 不挂载第二个滚动容器。只在原偏移位置绘制旧行，避免接管新歌词的输入或布局。
+    if let Some(old) = &root.outgoing_lyrics {
+        let old_opacity = old.opacity_at(now);
+        if old_opacity > 0.0 && !cx.reduce_motion() {
+            lyrics_pane = lyrics_pane.child(
+                div()
+                    .absolute()
+                    .top(old.offset + px(lyric_padding))
+                    .w_full()
+                    .opacity(old_opacity)
+                    .children(lyric_rows(
+                        &old.lines,
+                        old.position,
+                        root.queue_open,
+                        stacked,
+                        false,
+                        true,
+                        cx,
+                    )),
+            );
+            window.request_animation_frame();
+        } else {
+            root.outgoing_lyrics = None;
+        }
+    }
+    // opacity 不影响命中测试。旧歌词还在或新歌词尚未清晰可见时拦下点击与滚动。
+    let lyrics_pane = lyrics_pane
+        .child(content)
+        .when(root.outgoing_lyrics.is_some() || opacity < 0.5, |pane| {
+            pane.child(div().absolute().inset_0().occlude())
+        });
 
     let body = if stacked {
         div()
@@ -898,6 +916,32 @@ pub(crate) fn lyrics_view(
 #[cfg(test)]
 mod tests {
     use super::{reveal_x_from_glyphs, LyricReveal};
+
+    #[test]
+    fn interrupted_lyrics_never_get_brighter() {
+        let now = super::Instant::now();
+        let old = crate::app::OutgoingLyrics {
+            lines: Default::default(),
+            position: 0.0,
+            offset: gpui::px(0.),
+            started: now,
+            opacity: 0.08,
+        };
+        assert_eq!(old.opacity_at(now), 0.08);
+        assert!(old.opacity_at(now + std::time::Duration::from_millis(80)) < 0.08);
+        assert_eq!(
+            old.opacity_at(now + std::time::Duration::from_millis(160)),
+            0.0
+        );
+    }
+
+    #[test]
+    fn reveal_mask_follows_each_wrapped_row() {
+        assert_eq!(super::reveal_row_offset(false, 320.0, 120.0), 0.0);
+        assert_eq!(super::reveal_row_offset(true, 320.0, 300.0), 10.0);
+        assert_eq!(super::reveal_row_offset(true, 320.0, 120.0), 100.0);
+        assert_eq!(super::reveal_row_offset(true, 320.0, 320.0), 0.0);
+    }
 
     #[test]
     fn current_lyric_stays_emphasized_until_the_next_line() {

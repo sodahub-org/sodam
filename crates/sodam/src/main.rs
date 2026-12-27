@@ -43,6 +43,8 @@ fn main_window_options(cx: &mut App) -> WindowOptions {
     WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(bounds)),
         window_min_size: Some(size(px(MIN_SIZE.0), px(MIN_SIZE.1))),
+        // 失焦但仍可见时，逐字高亮和滚动继续跟随刷新率；保留省电和温控限制。
+        inactive_frame_interval: None,
         titlebar: Some(TitlebarOptions {
             title: Some("SodaM".into()),
             // macOS 隐藏系统标题栏（红绿灯悬浮）；Windows 同样隐藏，

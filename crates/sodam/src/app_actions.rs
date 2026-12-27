@@ -1143,6 +1143,10 @@ impl Root {
                         }
                         probe.engine_snapshot();
                         let snapshot = root.engine.snapshot();
+                        if !root.lyrics_match_snapshot(&snapshot) {
+                            was_playing = false;
+                            return (LYRICS_TICK_IDLE, false);
+                        }
                         // 暂停→播放的那一拍要记住：渲染侧可能已经跑过一帧（读到的还是
                         // 暂停快照），走字的帧链没起来。这里必须补一次叫醒。
                         //
@@ -2793,16 +2797,15 @@ impl Root {
 
     /// 打开歌词播放页，并按需加载当前（或正在装载）歌曲的歌词。
     pub fn open_lyrics(&mut self, cx: &mut Context<Self>) {
-        let Some(track) = self.current_track() else {
+        if self.current_track().is_none() {
             self.set_status_text(self.tr("还没有正在播放的歌曲"));
             cx.notify();
             return;
-        };
+        }
         if self.nav != Nav::Lyrics {
             self.lyrics_return_nav = Some(self.nav);
         }
-        self.set_nav(Nav::Lyrics, cx);
-        self.load_lyrics(track, false, cx);
+        self.open_playback(cx);
     }
 
     /// 界面上该当成"当前曲"的那首：正在装载的优先（还没进队列也要显示），
@@ -2884,6 +2887,49 @@ impl Root {
                 || !self.lyrics.is_empty())
     }
 
+    pub(crate) fn lyrics_match_snapshot(&self, snapshot: &PlaybackSnapshot) -> bool {
+        snapshot.track_id == self.lyrics_track_id
+            && (self.pending_track.is_none() || self.pending_engine_load == Some(snapshot.load_seq))
+    }
+
+    fn reset_lyrics_follow(&mut self) {
+        self.finish_middle_drag_for(DragTarget::Lyrics);
+        self.cancel_lyrics_scroll_tween();
+        self.pending_lyrics_scroll = None;
+        self.lyrics_user_scroll_until = None;
+        self.lyrics_position_anchor = None;
+        self.lyrics_position_seconds = 0.0;
+        self.lyrics_active = None;
+        self.can_seek_lyrics = false;
+        self.lyrics_scroll = gpui::ScrollHandle::new();
+    }
+
+    fn clear_lyrics(&mut self) {
+        self.lyrics_request_seq = self.lyrics_request_seq.wrapping_add(1);
+        self.reset_lyrics_follow();
+        self.outgoing_lyrics = None;
+        self.lyrics_fade_start = None;
+        self.lyrics_opacity = 0.0;
+        self.lyrics_track_id.clear();
+        self.lyrics_title.clear();
+        self.lyrics_artist.clear();
+        self.lyrics_cover.clear();
+        self.lyrics = Arc::default();
+        self.lyrics_kind = LyricsKind::Empty;
+        self.lyrics_error = None;
+        self.loading_lyrics = false;
+    }
+
+    /// 新播放轮次与歌词请求去重无关。单曲循环也要解除上一轮的手动滚动暂停。
+    fn start_track_lyrics(&mut self, track: &TrackItem, cx: &mut Context<Self>) {
+        if self.lyrics_track_id == track.id {
+            self.reset_lyrics_follow();
+        }
+        if self.nav == Nav::Lyrics {
+            self.load_lyrics(track.clone(), false, cx);
+        }
+    }
+
     pub(crate) fn load_lyrics(&mut self, track: TrackItem, force: bool, cx: &mut Context<Self>) {
         if !force && self.lyrics_ready_for(&track.id) {
             return;
@@ -2892,6 +2938,26 @@ impl Root {
         if self.lyrics_demo_position.is_some() {
             return;
         }
+        if self.lyrics_track_id != track.id {
+            // 连切时保留仍占主导的旧层，不能把刚开始淡入的中间曲重新画成不透明。
+            let now = std::time::Instant::now();
+            let old_opacity = self
+                .outgoing_lyrics
+                .as_ref()
+                .map_or(0.0, |old| old.opacity_at(now));
+            if self.lyrics_opacity > old_opacity && !self.lyrics.is_empty() && !cx.reduce_motion() {
+                self.outgoing_lyrics = Some(super::OutgoingLyrics {
+                    lines: self.lyrics.clone(),
+                    position: self.lyrics_position_seconds,
+                    offset: self.lyrics_scroll.offset().y,
+                    opacity: self.lyrics_opacity,
+                    started: now,
+                });
+            }
+            self.reset_lyrics_follow();
+        }
+        self.lyrics_fade_start = None;
+        self.lyrics_opacity = 0.0;
         self.lyrics_request_seq = self.lyrics_request_seq.wrapping_add(1);
         let request_seq = self.lyrics_request_seq;
         self.loading_lyrics = true;
@@ -2908,7 +2974,7 @@ impl Root {
         self.cover_store.retain_original_only(&track.cover);
         self.ensure_covers(std::slice::from_ref(&track.cover), cx);
         self.ensure_original_cover(&track.cover, cx);
-        self.set_status("正在读取「{}」歌词…", std::slice::from_ref(&track.title));
+        // 播放页延迟显示加载提示，不再同时弹出瞬时的全局提示。
         cx.notify();
 
         let settings = self.settings.clone();
@@ -2921,6 +2987,7 @@ impl Root {
                     return;
                 }
                 root.loading_lyrics = false;
+                root.lyrics_fade_start = None;
                 match result {
                     Ok(outcome) => {
                         let kind = outcome.kind;
@@ -3541,9 +3608,7 @@ impl Root {
         let Some(track) = self.queue.current().cloned() else {
             return;
         };
-        if self.nav == Nav::Lyrics {
-            self.load_lyrics(track.clone(), false, cx);
-        }
+        self.start_track_lyrics(&track, cx);
         self.pending_track = Some(track.clone());
         self.pending_engine_load = None;
         self.progress_preview = Some(0.0);
@@ -3635,12 +3700,13 @@ impl Root {
 
     /// 打开播放页；永远不改变当前队列来源。
     pub fn open_playback(&mut self, cx: &mut Context<Self>) {
-        self.set_nav(Nav::Lyrics, cx);
+        if self.nav == Nav::Lyrics {
+            self.ensure_playback_assets(cx);
+        } else {
+            self.set_nav(Nav::Lyrics, cx);
+        }
         if self.lyrics_return_nav.is_none() {
             self.lyrics_return_nav = Some(Nav::Home);
-        }
-        if let Some(track) = self.current_track() {
-            self.ensure_playback_assets(track, cx);
         }
         cx.notify();
     }
@@ -3834,11 +3900,7 @@ impl Root {
         self.playing = false;
         self.pending_track = None;
         self.drop_progress_preview();
-        self.lyrics = Arc::new(Vec::new());
-        self.lyrics_kind = LyricsKind::Empty;
-        self.lyrics_active = None;
-        self.lyrics_error = None;
-        self.loading_lyrics = false;
+        self.clear_lyrics();
         self.playback_error = None;
         self.new_playback_round();
         switch_seq
@@ -4020,23 +4082,45 @@ impl Root {
         self.scroll_lyrics_to(index);
     }
 
-    pub(crate) fn ensure_playback_assets(&mut self, track: TrackItem, cx: &mut Context<Self>) {
+    fn ensure_playback_assets(&mut self, cx: &mut Context<Self>) {
+        if self.switching_queue.is_some() {
+            return;
+        }
+        let Some(track) = self.current_track() else {
+            return;
+        };
         self.load_lyrics(track.clone(), false, cx);
         self.ensure_covers(std::slice::from_ref(&track.cover), cx);
         self.ensure_original_cover(&track.cover, cx);
     }
 
     pub fn retry_playback_assets(&mut self, track: TrackItem, cx: &mut Context<Self>) {
-        // 两格一起作废：在飞的那张等结果回来再放行，不会同一张并发下两遍。
-        self.cover_store.forget([track.cover.as_str()]);
-        if let Some(session) = self.session.as_mut() {
-            session.invalidate_original_cover(&track.cover);
-            session.invalidate_cover_path(&track.cover);
-        }
-        self.load_lyrics(track.clone(), true, cx);
-        self.ensure_covers(std::slice::from_ref(&track.cover), cx);
-        self.ensure_original_cover(&track.cover, cx);
-        cx.notify();
+        // 文件清理不能阻塞渲染；完成后再作废内存表，避免重新读到旧文件。
+        let settings = self.settings.clone();
+        let url = track.cover.clone();
+        let auth_epoch = self.auth_epoch;
+        let work = cx.background_spawn(async move {
+            let session = Session::new(settings);
+            session.invalidate_original_cover(&url);
+            session.invalidate_cover_path(&url);
+        });
+        cx.spawn(async move |this, cx| {
+            work.await;
+            let _ = this.update(cx, |root, cx| {
+                if auth_epoch != root.auth_epoch {
+                    return;
+                }
+                root.cover_store.forget([track.cover.as_str()]);
+                if root
+                    .current_track()
+                    .is_some_and(|current| current.id == track.id)
+                {
+                    root.load_lyrics(track, true, cx);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     /// 点击「推荐」：清空旧队列并切换到官方推荐队列。
@@ -4666,6 +4750,8 @@ impl Root {
         self.pending_track = None;
         // 旧账号留下的「刚恢复播放」标记不能叫醒新账号的重绘。
         self.lyrics_resume_pending = false;
+        self.clear_lyrics();
+        self.playback_cover = Default::default();
         self.play_seq = self.play_seq.wrapping_add(1);
         self.abandon_queue_switch();
     }
@@ -5476,6 +5562,10 @@ impl Root {
         // 还显示着「按下新的组合键…」，用户随手按一个键就被写进配置。
         self.shortcut_capture = None;
         self.clear_shortcut_note();
+        // 返回历史中的播放页也要对齐当前曲目，不能沿用离开时的歌词。
+        if self.nav == Nav::Lyrics {
+            self.ensure_playback_assets(cx);
+        }
         if !self.settings.cookie.trim().is_empty() {
             match self.nav {
                 // 已经有失败终态时不自动重发：否则「失败 → set_nav(Home) → 再发」会变成
@@ -6323,9 +6413,7 @@ impl Root {
         // 每次切歌都只留新曲目的原图需求；不在歌词页时也要清掉上一轮的排队和补排。
         self.cover_store.retain_original_only(&track.cover);
         self.ensure_covers(std::slice::from_ref(&track.cover), cx);
-        if self.nav == Nav::Lyrics {
-            self.load_lyrics(track.clone(), false, cx);
-        }
+        self.start_track_lyrics(&track, cx);
         cx.notify();
 
         let settings = self.settings.clone();
@@ -9489,6 +9577,89 @@ mod queue_switch_callback_tests {
         root.loading_lyrics = false;
         root.lyrics_demo_position = None;
         root.lyrics_track_id.clear();
+    }
+
+    #[gpui::test]
+    async fn switching_songs_starts_with_fresh_scroll_state(cx: &mut TestAppContext) {
+        let root = open_root(cx);
+        cx.update_entity(&root, |root, cx| {
+            reset_lyrics_state(root);
+            root.lyrics_track_id = "old".into();
+            root.lyrics = Arc::new(sodam_core::models::parse_lrc("[00:01.00]旧句"));
+            root.lyrics_opacity = 1.0;
+            root.lyrics_position_seconds = 95.0;
+            root.lyrics_scroll
+                .set_offset(gpui::point(gpui::px(0.), gpui::px(-300.)));
+            root.pause_lyrics_follow();
+            root.pending_lyrics_scroll = Some(22);
+            root.load_lyrics(track("next"), false, cx);
+            assert_eq!(root.lyrics_scroll.offset().y, gpui::px(0.));
+            assert_eq!(root.lyrics_position_seconds, 0.0);
+            assert!(root.pending_lyrics_scroll.is_none());
+            assert!(root.lyrics_user_scroll_until.is_none());
+            assert!(root.lyrics.is_empty());
+            if !cx.reduce_motion() {
+                let outgoing = root.outgoing_lyrics.as_ref().unwrap();
+                assert_eq!(outgoing.position, 95.0);
+                assert_eq!(outgoing.offset, gpui::px(-300.));
+            }
+        });
+    }
+
+    #[gpui::test]
+    async fn back_to_lyrics_loads_current_track(cx: &mut TestAppContext) {
+        let root = open_root(cx);
+        cx.update_entity(&root, |root, cx| {
+            reset_lyrics_state(root);
+            root.nav = Nav::Artist;
+            root.nav_history.push(Nav::Lyrics);
+            root.lyrics_track_id = "a".into();
+            root.queue.replace(vec![track("b")], 0);
+            root.go_back(cx);
+            assert_eq!(root.nav, Nav::Lyrics);
+            assert_eq!(root.lyrics_track_id, "b");
+            assert!(root.loading_lyrics);
+            let seq = root.lyrics_request_seq;
+            root.reset_playback_for_new_identity();
+            assert_ne!(seq, root.lyrics_request_seq);
+            assert!(!root.loading_lyrics);
+            assert!(root.lyrics_track_id.is_empty());
+        });
+    }
+
+    #[gpui::test]
+    async fn replay_resets_follow_without_reloading_lyrics(cx: &mut TestAppContext) {
+        let root = open_root(cx);
+        cx.update_entity(&root, |root, cx| {
+            reset_lyrics_state(root);
+            root.nav = Nav::Lyrics;
+            root.lyrics_track_id = "a".into();
+            root.lyrics = Arc::new(sodam_core::models::parse_lrc("[00:01.00]首句"));
+            root.pause_lyrics_follow();
+            root.lyrics_position_seconds = 120.0;
+            let seq = root.lyrics_request_seq;
+            root.start_track_lyrics(&track("a"), cx);
+            assert_eq!(root.lyrics_request_seq, seq);
+            assert!(root.lyrics_user_scroll_until.is_none());
+            assert_eq!(root.lyrics_position_seconds, 0.0);
+        });
+    }
+
+    #[gpui::test]
+    async fn lyrics_ignore_previous_track_and_pending_replay(cx: &mut TestAppContext) {
+        let root = open_root(cx);
+        cx.update_entity(&root, |root, _| {
+            let mut snap = root.engine.snapshot();
+            root.lyrics_track_id = "next".into();
+            snap.track_id = "old".into();
+            assert!(!root.lyrics_match_snapshot(&snap));
+            snap.track_id = "next".into();
+            root.pending_track = Some(track("next"));
+            root.pending_engine_load = None;
+            assert!(!root.lyrics_match_snapshot(&snap));
+            root.pending_engine_load = Some(snap.load_seq);
+            assert!(root.lyrics_match_snapshot(&snap));
+        });
     }
 
     /// 歌词加载状态机：在途、正常歌词、纯音乐终态都算就绪；空结果不算，就绪时不再发请求。

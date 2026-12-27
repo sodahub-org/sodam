@@ -691,7 +691,6 @@ impl Language {
             "非 VIP" => "Non-VIP",
             "主题已切换为{}" => "Theme switched to {}",
             "主题已恢复为跟随系统" => "Theme restored to system",
-            "正在读取「{}」歌词…" => "Loading lyrics for “{}”…",
             "已切换到{}队列" => "Switched to {} queue",
             "正在读取听歌模式…" => "Loading listening modes…",
             "正在加载更多探索歌单…" => "Loading more discovery playlists…",

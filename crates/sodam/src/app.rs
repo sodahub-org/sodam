@@ -462,6 +462,15 @@ pub enum ShortcutNote {
     },
 }
 
+/// 仅用于切歌时淡出上一帧的歌词；不再接受滚动、点击或引擎进度更新。
+pub(crate) struct OutgoingLyrics {
+    pub lines: Arc<Vec<LyricLine>>,
+    pub position: f64,
+    pub offset: gpui::Pixels,
+    pub opacity: f32,
+    pub started: std::time::Instant,
+}
+
 /// 根视图状态。
 pub struct Root {
     pub nav: Nav,
@@ -545,7 +554,11 @@ pub struct Root {
     pub(crate) recommendation_request_seq: u64,
     /// 推荐队列「装载」请求序号；与分页序号分开，两者可以同时在途。
     pub(crate) recommendation_load_seq: u64,
-    /// 搜索框内容与焦点。
+    pub(crate) outgoing_lyrics: Option<OutgoingLyrics>,
+    /// 以真正展示加载态/歌词的第一帧为起点，切歌取上一帧透明度，不把中间曲突然点亮。
+    pub(crate) lyrics_fade_start: Option<std::time::Instant>,
+    pub(crate) lyrics_opacity: f32,
+    pub(crate) can_seek_lyrics: bool,
     pub lyrics: Arc<Vec<LyricLine>>,
     /// 当前歌词的分类：正常歌词 / 纯音乐（无需歌词）/ 空。
     pub lyrics_kind: LyricsKind,
@@ -879,8 +892,8 @@ pub struct Root {
     pub(crate) last_error_seq: u64,
     /// 拖动进度条时的预览位置（0.0~1.0）：拖动中只改它，松手才真跳。
     pub progress_preview: Option<f32>,
-    /// 歌词页大封面：切曲后的 `(track_id, 开始时刻)`；管「至少 200ms 加载态」的门。
-    pub lyrics_cover_gate: Option<(String, std::time::Instant)>,
+    /// 播放页的封面过渡只保留当前和淡出中的一张已解码图片。
+    pub(crate) playback_cover: ui::artwork::PlaybackCover,
     /// 上一次记进日志的主题快照键：渲染路径上的 DEBUG 只在值变化时记一行。
     pub(crate) theme_snapshot_key: Option<String>,
     ambient_transition: theme::AmbientTransition,
@@ -1151,6 +1164,10 @@ impl Root {
             messages: Vec::new(),
             next_message_id: 0,
             message_timers: HashSet::new(),
+            outgoing_lyrics: None,
+            lyrics_fade_start: None,
+            lyrics_opacity: 0.0,
+            can_seek_lyrics: false,
             lyrics: Arc::new(Vec::new()),
             lyrics_kind: LyricsKind::Empty,
             lyrics_track_id: String::new(),
@@ -1301,7 +1318,7 @@ impl Root {
             last_seek_seq: engine_progress.seek_seq,
             last_error_seq: engine_progress.error_seq,
             progress_preview: None,
-            lyrics_cover_gate: None,
+            playback_cover: Default::default(),
             theme_snapshot_key: None,
             ambient_transition: theme::AmbientTransition::default(),
             queue_cache: (0, Arc::new(Vec::new())),
@@ -2614,25 +2631,28 @@ impl Render for Root {
         if self.ambient_transition.update(tint, frame_started) {
             window.request_animation_frame();
         }
-        // 上一帧布局未就绪时记下的歌词对齐，在这里补做一次。
-        self.flush_pending_lyrics_scroll();
-        // 展开/收起队列或窗口尺寸变化会改变歌词字号、折行和可视区高度：
-        // 当前一句的偏移要用新布局重算，否则会停留在旧几何上。
-        if self.nav == Nav::Lyrics {
+        // 滚动位置依赖排版。尺寸变化时必须等这一帧完成布局，不能用旧的行高启动补间。
+        let layout = (self.nav == Nav::Lyrics).then(|| {
             let size = window.viewport_size();
-            let key = (
+            (
                 self.queue_open,
                 f32::from(size.width).to_bits(),
                 f32::from(size.height).to_bits(),
-            );
-            if self.lyrics_layout_key != Some(key) {
-                self.lyrics_layout_key = Some(key);
-                if let Some(index) = self.lyrics_active {
-                    self.cancel_lyrics_scroll_tween();
-                    self.pending_lyrics_scroll = Some(index);
-                    window.request_animation_frame();
-                }
-            }
+            )
+        });
+        let layout_changed = self.lyrics_layout_key != layout;
+        self.lyrics_layout_key = layout;
+        if layout_changed {
+            self.cancel_lyrics_scroll_tween();
+            self.pending_lyrics_scroll = None;
+        } else {
+            self.flush_pending_lyrics_scroll();
+        }
+        if layout.is_none() {
+            self.playback_cover = Default::default();
+            self.outgoing_lyrics = None;
+            self.lyrics_opacity = 0.0;
+            self.lyrics_fade_start = None;
         }
         // 中键距离驱动自动滚动（#182）：指针只决定速度，位置由这里的帧循环
         // 每帧按 `速度 × dt` 积分。指针停住不动时没有鼠标事件，滚动全靠帧回调；
@@ -2658,6 +2678,7 @@ impl Render for Root {
             // 续帧只看「在播」；外推位置还要求时长已知（`duration > 0`）。
             // 两个判定分开：接口没给时长的曲目也要让逐字亮光按帧推进，只是位置不外推。
             let mut playing = false;
+            self.can_seek_lyrics = false;
             let position = if let Some(demo) = self.lyrics_demo_position {
                 demo
             } else {
@@ -2669,10 +2690,17 @@ impl Render for Root {
                 // “不回退”由 `extrapolate_position` 保证：`Instant` 单调，
                 // 且快照值变化时会重新锚定，不会把旧外推叠加上去。
                 let snapshot = self.engine.snapshot();
+                // 下载和歌词请求并行。新歌词先到时，不能拿旧曲的播放位置去滚动它。
+                let now = frame_started;
                 let raw = snapshot.position_seconds;
-                let now = std::time::Instant::now();
-                playing = snapshot.playing;
-                if snapshot.playing && snapshot.duration_seconds > 0.0 {
+                let matches = self.lyrics_match_snapshot(&snapshot);
+                self.can_seek_lyrics =
+                    matches && self.pending_track.is_none() && snapshot.duration_seconds > 0.0;
+                if !matches {
+                    self.lyrics_position_anchor = None;
+                    0.0
+                } else if snapshot.playing && snapshot.duration_seconds > 0.0 {
+                    playing = true;
                     let anchor = self.lyrics_position_anchor.unwrap_or((now, raw));
                     let (position, anchor) = sodam_core::models::extrapolate_position(
                         anchor,
@@ -2684,6 +2712,7 @@ impl Render for Root {
                     self.lyrics_position_anchor = Some(anchor);
                     position
                 } else {
+                    playing = snapshot.playing;
                     self.lyrics_position_anchor = Some((now, raw));
                     raw
                 }
@@ -2709,7 +2738,7 @@ impl Render for Root {
             // 上一句交出高亮的同时，才开始把它滑上去。
             if let Some(index) = active {
                 if !user_scrolling {
-                    if changed_line {
+                    if changed_line || layout_changed {
                         // 新句放大、旧句缩小都可能改变折行数。此时 ScrollHandle 仍是
                         // 上帧的行高，等本帧排完再按新几何启动滚动，避免二次修正。
                         self.cancel_lyrics_scroll_tween();
@@ -2740,24 +2769,6 @@ impl Render for Root {
                     .is_some_and(|line| actions::line_undergoing_reveal(line, position))
             {
                 window.request_animation_frame();
-            }
-            // 切曲后强制大封面显示至少 200ms 的加载态（即便图已在缓存里）。
-            if let Some(track) = self.queue.current() {
-                let fresh = self
-                    .lyrics_cover_gate
-                    .as_ref()
-                    .map(|(id, _)| id != &track.id)
-                    .unwrap_or(true);
-                if fresh {
-                    self.lyrics_cover_gate = Some((track.id.clone(), std::time::Instant::now()));
-                    cx.spawn(async move |this, cx| {
-                        cx.background_executor()
-                            .timer(std::time::Duration::from_millis(220))
-                            .await;
-                        let _ = this.update(cx, |_, cx| cx.notify());
-                    })
-                    .detach();
-                }
             }
         }
         // 倒计时文案是渲染时按钟表现算的，没人重绘它就停住；等待扫码时补一秒一拍（#353）。

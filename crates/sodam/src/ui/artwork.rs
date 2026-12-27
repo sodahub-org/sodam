@@ -71,28 +71,6 @@ pub(crate) fn loading_placeholder(size: f32, radius: f32) -> AnyElement {
         .into_any_element()
 }
 
-/// 原图下载中：在已有缩略图上叠一层半透明遮罩 + 转圈，缩略图透出来。
-pub(crate) fn cover_scrim(size: f32, radius: f32) -> AnyElement {
-    let mut bg = theme::surface();
-    bg.a = 0.45;
-    div()
-        .absolute()
-        .left_0()
-        .top_0()
-        .w(px(size))
-        .h(px(size))
-        .rounded(px(radius))
-        .bg(bg)
-        .flex()
-        .items_center()
-        .justify_center()
-        .child(crate::ui::spinner::spinner(
-            (size * 0.28).max(theme::ICON_LG),
-            theme::text(),
-        ))
-        .into_any_element()
-}
-
 /// 渲染封面。
 ///
 /// `path` 是已经下载到本地的封面文件（见 `sodam_core::Session::cover_path`）。
@@ -121,21 +99,6 @@ pub(crate) fn banner_image(path: PathBuf, edge: f32) -> impl IntoElement {
         .right_0()
         .w(gpui::relative(0.68))
         .h_full()
-}
-
-/// 大尺寸封面：缺图、以及**解码中**都显示旋转圆圈。
-///
-/// 存在性判断同样交给调用方的内存表（见 [`cover`] 注释），不在渲染路径 stat。
-/// 读图失败（文件已被缓存清理删掉）落回静态占位块：转圈是「解码中」的
-/// 过渡态，文件没了就该停。
-pub fn cover_loading(path: Option<PathBuf>, size: f32, radius: f32) -> AnyElement {
-    match path {
-        Some(path) => cover_img(path, size, radius)
-            .with_loading(move || loading_placeholder(size, radius))
-            .with_fallback(move || cover_placeholder(size, radius))
-            .into_any_element(),
-        None => loading_placeholder(size, radius),
-    }
 }
 
 /// 渲染内置听歌模式图标。
@@ -191,4 +154,148 @@ pub fn icon_button(
                 .size(px(size))
                 .text_color(color),
         )
+}
+
+/// 播放页原图解码时继续用缩略图。只从现有缓存取已解码帧，不在 UI 线程读文件。
+pub(crate) struct PlaybackArt<'a> {
+    pub url: &'a str,
+    pub original: Option<PathBuf>,
+    pub thumbnail: Option<PathBuf>,
+    pub pending: bool,
+}
+
+#[derive(Default)]
+pub(crate) struct PlaybackCover {
+    url: String,
+    current: Option<Arc<gpui::RenderImage>>,
+    previous: Option<Arc<gpui::RenderImage>>,
+    current_alpha: f32,
+    previous_alpha: f32,
+    previous_start: f32,
+    changed: Option<std::time::Instant>,
+    ready: Option<std::time::Instant>,
+}
+
+fn fade(elapsed: std::time::Duration) -> f32 {
+    let t = (elapsed.as_secs_f32() / 0.22).min(1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
+fn cover_layer(image: Arc<gpui::RenderImage>, size: f32, opacity: f32) -> impl IntoElement {
+    img(ImageSource::Render(image))
+        .absolute()
+        .inset_0()
+        .size(px(size))
+        .object_fit(ObjectFit::Cover)
+        .rounded(px(theme::radius::CARD))
+        .opacity(opacity)
+}
+
+impl PlaybackCover {
+    pub(crate) fn render(
+        &mut self,
+        art: PlaybackArt<'_>,
+        size: f32,
+        window: &mut gpui::Window,
+        cx: &mut gpui::App,
+    ) -> (AnyElement, bool) {
+        let now = std::time::Instant::now();
+        if self.url != art.url || self.changed.is_none() {
+            self.url = art.url.to_owned();
+            self.changed = Some(now);
+            self.ready = None;
+            // 快速连切只延续上一帧占主导的图层，按原透明度继续，不能突然全亮。
+            if self.current_alpha >= self.previous_alpha {
+                self.previous = self.current.take();
+                self.previous_alpha = self.current_alpha;
+            }
+            self.current = None;
+            self.current_alpha = 0.0;
+            self.previous_start = self.previous_alpha;
+        }
+        let edge = sample_edge(size, window.scale_factor());
+        let cache = CoverImageCache::entity(cx);
+        let mut waiting = art.pending;
+        let mut decoded = None;
+        let mut decode_failed = false;
+        for (original, path) in [(true, art.original), (false, art.thumbnail)] {
+            let Some(path) = path else {
+                continue;
+            };
+            let resource = Resource::from(path);
+            match cache.update(cx, |cache, cx| cache.load_at(&resource, edge, window, cx)) {
+                Some(Ok(image)) => {
+                    decoded = Some(image);
+                    break;
+                }
+                None => waiting = true,
+                Some(Err(_)) => decode_failed |= original,
+            }
+        }
+        let reduced = cx.reduce_motion();
+        if let Some(image) = decoded {
+            if self.current.is_none() {
+                self.ready = Some(now);
+            }
+            // 同一张封面从缩略图升级到原图、或窗口缩放时，不重新播放切歌动画。
+            self.current = Some(image);
+        }
+        let mut layer = div()
+            .relative()
+            .size(px(size))
+            .rounded(px(theme::radius::CARD))
+            .bg(theme::surface_elevated());
+        // 留出缓存解码时间，慢请求才先淡出旧图。
+        let fade_start = self.changed.unwrap_or(now) + std::time::Duration::from_millis(120);
+        let elapsed = now.saturating_duration_since(fade_start);
+        let ready = self.ready.map(|at| now.saturating_duration_since(at));
+        // 新图一到就叠在旧图上淡入；慢请求在等待 120ms 后逐渐淡出旧图，之后只留占位。
+        let opacity = if reduced {
+            1.0
+        } else {
+            fade(ready.unwrap_or(elapsed))
+        };
+        self.current_alpha = if self.current.is_some() { opacity } else { 0.0 };
+        // 透明 PNG 无法遮住底图；旧层也必须连续淡出到零。
+        self.previous_alpha = self.previous_start
+            * (1.0
+                - fade(
+                    self.ready
+                        .unwrap_or(now)
+                        .saturating_duration_since(fade_start),
+                ))
+            * (1.0 - self.current_alpha);
+        if opacity < 1.0 {
+            if let Some(old) = &self.previous {
+                layer = layer.child(cover_layer(old.clone(), size, self.previous_alpha));
+            }
+            window.request_animation_frame();
+        } else {
+            self.previous = None;
+            self.previous_alpha = 0.0;
+        }
+        if let Some(current) = &self.current {
+            layer = layer.child(cover_layer(current.clone(), size, opacity));
+        } else if opacity >= 1.0 {
+            layer = layer.child(if waiting {
+                loading_placeholder(size, theme::radius::CARD)
+            } else {
+                cover_placeholder(size, theme::radius::CARD)
+            });
+        }
+        (layer.into_any_element(), decode_failed)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn cover_fade_is_monotonic_and_finishes() {
+        let sample = |ms| super::fade(std::time::Duration::from_millis(ms));
+        assert_eq!(sample(0), 0.0);
+        assert!((sample(110) - 0.5).abs() < 0.001);
+        assert!(sample(55) < sample(165));
+        assert_eq!(sample(220), 1.0);
+        assert_eq!(sample(5000), 1.0);
+    }
 }

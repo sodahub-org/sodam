@@ -1168,7 +1168,7 @@ fn qr_canvas(matrix: Vec<Vec<bool>>) -> impl IntoElement {
 /// 渲染内容区。
 pub fn render(
     root: &mut Root,
-    window: &Window,
+    window: &mut Window,
     content_top: f32,
     sidebar_width: f32,
     cx: &mut Context<Root>,
