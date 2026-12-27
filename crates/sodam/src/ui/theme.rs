@@ -612,14 +612,8 @@ pub const BASE: f32 = 14.0;
 ///
 /// 先保留完整导航和设置入口，再把剩余高度分给歌单快捷入口。
 pub mod sidebar {
-    /// 英文的 Listening Modes 较长，窄窗也保留完整栏宽。
-    pub fn width(viewport: f32, chinese: bool) -> f32 {
-        if chinese && viewport < 1030.0 {
-            174.0
-        } else {
-            196.0
-        }
-    }
+    /// 固定为原英文界面宽度，切换语言或缩放窗口都不改变侧栏宽度。
+    pub const WIDTH: f32 = 196.0;
     /// 左右内边距。
     pub const PAD_X: f32 = 12.0;
     /// 顶部留白（标题栏之下）。
@@ -801,7 +795,7 @@ mod tests {
 
     #[test]
     fn compact_selected_nav_fits_six_chinese_characters() {
-        let text_width = sidebar::width(900.0, true)
+        let text_width = sidebar::WIDTH
             - 1.0
             - 2.0 * sidebar::PAD_X
             - sidebar::NAV_PAD_X
@@ -815,9 +809,7 @@ mod tests {
 
     #[test]
     fn sidebar_reserves_navigation_before_playlist_shortcuts() {
-        assert_eq!(sidebar::width(900.0, true), 174.0);
-        assert_eq!(sidebar::width(900.0, false), 196.0);
-        assert_eq!(sidebar::width(1030.0, true), 196.0);
+        assert_eq!(sidebar::WIDTH, 196.0);
         let top = titlebar::STRIP_H + sidebar::PAD_TOP;
         let capacity = |height| sidebar::playlist_capacity(height - PLAYER_H, top);
         assert_eq!(capacity(560.0), 0);

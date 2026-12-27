@@ -2525,10 +2525,7 @@ impl Render for Root {
         } else {
             0.0
         };
-        let sidebar_width = theme::sidebar::width(
-            f32::from(window.viewport_size().width),
-            self.language.is_zh(),
-        );
+        let sidebar_width = theme::sidebar::WIDTH;
         let titlebar_anchor = self.titlebar_anchor.clone();
         // 弹窗是模态：开着就把焦点收进弹窗，让 Esc/Enter 先落到它身上，全局快捷键也被
         // `modal` 上下文挡掉。只在打开时收一次（`modal_focus_pending`），收过就不再抢，
