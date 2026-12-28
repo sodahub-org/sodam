@@ -446,53 +446,46 @@ fn search_tabs(root: &Root, cx: &mut Context<Root>) -> AnyElement {
 fn artist_row(root: &Root, artist: &ArtistItem, cx: &mut Context<Root>) -> AnyElement {
     let avatar_path = root.cover_of(&artist.avatar);
     let item = artist.clone();
-    div()
-        .id(gpui::ElementId::Name(
-            format!("artist-{}", artist.id).into(),
-        ))
-        .flex()
-        .flex_row()
-        .items_center()
-        .gap(px(theme::space::MD))
-        .h(px(theme::size::LIST_ROW))
-        .px(px(ROW_PAD))
-        .rounded(px(theme::radius::ROW))
-        .cursor_pointer()
-        .hover(|style| style.bg(theme::surface_hover()))
-        .on_click(cx.listener(move |root, _event: &ClickEvent, _window, cx| {
-            root.open_artist_page(item.clone(), cx);
-        }))
-        .child(cover(avatar_path, theme::size::ROW_ART, 999.0))
-        .child(
-            div()
-                .flex_1()
-                .min_w(px(0.0))
-                .flex()
-                .flex_col()
-                .gap(px(theme::space::XS))
-                .child(
-                    div()
-                        .truncate()
-                        .text_size(theme::Text::Body.size())
-                        .font_weight(gpui::FontWeight::MEDIUM)
-                        .text_color(theme::text())
-                        .child(artist.name.clone()),
-                )
-                .child(
-                    div()
-                        .truncate()
-                        .text_size(theme::Text::Small.size())
-                        .text_color(theme::text_muted())
-                        .child(root.localized(
-                            "{}人关注 · {}首歌",
-                            &[
-                                compact_number(artist.follower_count, root.language),
-                                compact_number(artist.track_count, root.language),
-                            ],
-                        )),
-                ),
-        )
-        .into_any_element()
+    crate::ui::list_row(
+        gpui::ElementId::Name(format!("artist-{}", artist.id).into()),
+        false,
+    )
+    .gap(px(theme::space::MD))
+    .px(px(ROW_PAD))
+    .on_click(cx.listener(move |root, _event: &ClickEvent, _window, cx| {
+        root.open_artist_page(item.clone(), cx);
+    }))
+    .child(cover(avatar_path, theme::size::ROW_ART, 999.0))
+    .child(
+        div()
+            .flex_1()
+            .min_w(px(0.0))
+            .flex()
+            .flex_col()
+            .gap(px(theme::space::XS))
+            .child(
+                div()
+                    .truncate()
+                    .text_size(theme::Text::Body.size())
+                    .font_weight(gpui::FontWeight::MEDIUM)
+                    .text_color(theme::text())
+                    .child(artist.name.clone()),
+            )
+            .child(
+                div()
+                    .truncate()
+                    .text_size(theme::Text::Small.size())
+                    .text_color(theme::text_muted())
+                    .child(root.localized(
+                        "{}人关注 · {}首歌",
+                        &[
+                            compact_number(artist.follower_count, root.language),
+                            compact_number(artist.track_count, root.language),
+                        ],
+                    )),
+            ),
+    )
+    .into_any_element()
 }
 
 /// 搜索结果中的专辑行。
@@ -507,45 +500,40 @@ fn album_row(root: &Root, album: &AlbumItem, cx: &mut Context<Root>) -> AnyEleme
     if !release.is_empty() {
         subtitle.push_str(&format!(" · {release}"));
     }
-    div()
-        .id(gpui::ElementId::Name(format!("album-{}", album.id).into()))
-        .flex()
-        .flex_row()
-        .items_center()
-        .gap(px(theme::space::MD))
-        .h(px(theme::size::LIST_ROW))
-        .px(px(ROW_PAD))
-        .rounded(px(theme::radius::ROW))
-        .cursor_pointer()
-        .hover(|style| style.bg(theme::surface_hover()))
-        .on_click(cx.listener(move |root, _event: &ClickEvent, _window, cx| {
-            root.open_album_page(item.clone(), cx);
-        }))
-        .child(cover(cover_path, theme::size::ROW_ART, theme::radius::ART))
-        .child(
-            div()
-                .flex_1()
-                .min_w(px(0.0))
-                .flex()
-                .flex_col()
-                .gap(px(theme::space::XS))
-                .child(
-                    div()
-                        .truncate()
-                        .text_size(theme::Text::Body.size())
-                        .font_weight(gpui::FontWeight::MEDIUM)
-                        .text_color(theme::text())
-                        .child(album.title.clone()),
-                )
-                .child(
-                    div()
-                        .truncate()
-                        .text_size(theme::Text::Small.size())
-                        .text_color(theme::text_muted())
-                        .child(subtitle),
-                ),
-        )
-        .into_any_element()
+    crate::ui::list_row(
+        gpui::ElementId::Name(format!("album-{}", album.id).into()),
+        false,
+    )
+    .gap(px(theme::space::MD))
+    .px(px(ROW_PAD))
+    .on_click(cx.listener(move |root, _event: &ClickEvent, _window, cx| {
+        root.open_album_page(item.clone(), cx);
+    }))
+    .child(cover(cover_path, theme::size::ROW_ART, theme::radius::ART))
+    .child(
+        div()
+            .flex_1()
+            .min_w(px(0.0))
+            .flex()
+            .flex_col()
+            .gap(px(theme::space::XS))
+            .child(
+                div()
+                    .truncate()
+                    .text_size(theme::Text::Body.size())
+                    .font_weight(gpui::FontWeight::MEDIUM)
+                    .text_color(theme::text())
+                    .child(album.title.clone()),
+            )
+            .child(
+                div()
+                    .truncate()
+                    .text_size(theme::Text::Small.size())
+                    .text_color(theme::text_muted())
+                    .child(subtitle),
+            ),
+    )
+    .into_any_element()
 }
 
 /// 搜索结果中的歌单行。
@@ -560,47 +548,40 @@ fn search_playlist_row(
     if !playlist.creator.is_empty() {
         subtitle.push_str(&format!(" · {}", playlist.creator));
     }
-    div()
-        .id(gpui::ElementId::Name(
-            format!("search-playlist-{}", playlist.id).into(),
-        ))
-        .flex()
-        .flex_row()
-        .items_center()
-        .gap(px(theme::space::MD))
-        .h(px(theme::size::LIST_ROW))
-        .px(px(ROW_PAD))
-        .rounded(px(theme::radius::ROW))
-        .cursor_pointer()
-        .hover(|style| style.bg(theme::surface_hover()))
-        .on_click(cx.listener(move |root, _event: &ClickEvent, _window, cx| {
-            root.open_search_playlist(item.clone(), cx);
-        }))
-        .child(cover(cover_path, theme::size::ROW_ART, theme::radius::ART))
-        .child(
-            div()
-                .flex_1()
-                .min_w(px(0.0))
-                .flex()
-                .flex_col()
-                .gap(px(theme::space::XS))
-                .child(
-                    div()
-                        .truncate()
-                        .text_size(theme::Text::Body.size())
-                        .font_weight(gpui::FontWeight::MEDIUM)
-                        .text_color(theme::text())
-                        .child(playlist.title.clone()),
-                )
-                .child(
-                    div()
-                        .truncate()
-                        .text_size(theme::Text::Small.size())
-                        .text_color(theme::text_muted())
-                        .child(subtitle),
-                ),
-        )
-        .into_any_element()
+    crate::ui::list_row(
+        gpui::ElementId::Name(format!("search-playlist-{}", playlist.id).into()),
+        false,
+    )
+    .gap(px(theme::space::MD))
+    .px(px(ROW_PAD))
+    .on_click(cx.listener(move |root, _event: &ClickEvent, _window, cx| {
+        root.open_search_playlist(item.clone(), cx);
+    }))
+    .child(cover(cover_path, theme::size::ROW_ART, theme::radius::ART))
+    .child(
+        div()
+            .flex_1()
+            .min_w(px(0.0))
+            .flex()
+            .flex_col()
+            .gap(px(theme::space::XS))
+            .child(
+                div()
+                    .truncate()
+                    .text_size(theme::Text::Body.size())
+                    .font_weight(gpui::FontWeight::MEDIUM)
+                    .text_color(theme::text())
+                    .child(playlist.title.clone()),
+            )
+            .child(
+                div()
+                    .truncate()
+                    .text_size(theme::Text::Small.size())
+                    .text_color(theme::text_muted())
+                    .child(subtitle),
+            ),
+    )
+    .into_any_element()
 }
 
 /// 综合页歌曲行：转发到歌曲列表的共用行实现。
@@ -699,7 +680,6 @@ fn search_groups_view(root: &Root, cx: &mut Context<Root>) -> AnyElement {
             div()
                 .flex()
                 .flex_col()
-                .gap(px(theme::space::XS))
                 .p(px(theme::space::SM))
                 .rounded(px(theme::radius::CARD))
                 .bg(theme::surface())
@@ -709,7 +689,7 @@ fn search_groups_view(root: &Root, cx: &mut Context<Root>) -> AnyElement {
                     this.child(
                         div()
                             .px(px(theme::space::MD))
-                            .pt(px(theme::space::XS))
+                            .py(px(theme::space::XS))
                             .text_size(theme::Text::Small.size())
                             .font_weight(gpui::FontWeight::SEMIBOLD)
                             .text_color(theme::text_muted())
@@ -758,7 +738,6 @@ fn search_results_view(root: &Root, cx: &mut Context<Root>) -> AnyElement {
             .flex_col()
             .flex_1()
             .min_h(px(0.0))
-            .gap(px(theme::space::XS))
             .overflow_y_scroll()
             .track_scroll(&root.search_artists_scroll)
             .on_mouse_down(
@@ -792,7 +771,6 @@ fn search_results_view(root: &Root, cx: &mut Context<Root>) -> AnyElement {
             .flex_col()
             .flex_1()
             .min_h(px(0.0))
-            .gap(px(theme::space::XS))
             .overflow_y_scroll()
             .track_scroll(&root.search_albums_scroll)
             .on_mouse_down(
@@ -826,7 +804,6 @@ fn search_results_view(root: &Root, cx: &mut Context<Root>) -> AnyElement {
             .flex_col()
             .flex_1()
             .min_h(px(0.0))
-            .gap(px(theme::space::XS))
             .overflow_y_scroll()
             .track_scroll(&root.search_playlists_scroll)
             .on_mouse_down(

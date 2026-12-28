@@ -609,8 +609,6 @@ pub fn deck_bg() -> Background {
 pub const BASE: f32 = 14.0;
 
 /// 侧栏尺寸：集中放在这里，`sidebar.rs` 不再散落 magic number。
-///
-/// 先保留完整导航和设置入口，再把剩余高度分给歌单快捷入口。
 pub mod sidebar {
     /// 固定为原英文界面宽度，切换语言或缩放窗口都不改变侧栏宽度。
     pub const WIDTH: f32 = 196.0;
@@ -646,39 +644,8 @@ pub mod sidebar {
     pub const ICON: f32 = 18.0;
     /// 选中项右侧圆点直径。
     pub const DOT: f32 = 4.0;
-
     /// 「我的音乐」分组标题行高。
     pub const CAPTION_H: f32 = 36.0;
-
-    /// 最近歌单快捷区标题行高。
-    pub const RECENT_HEADER_H: f32 = 36.0;
-    /// 最近歌单快捷行高。
-    pub const RECENT_ROW_H: f32 = 39.0;
-    /// 最近歌单封面边长。
-    pub const RECENT_ART: f32 = 27.0;
-    /// 最近歌单封面圆角。
-    pub const RECENT_ART_RADIUS: f32 = 4.0;
-    /// 最近歌单标题字号（频域 `.pl` 为 13px）。
-    pub const RECENT_FONT: f32 = 13.0;
-    /// 多出的歌单通过「全部歌单」进入。
-    pub const RECENT_MAX: usize = 4;
-
-    pub fn playlist_capacity(height: f32, top: f32) -> usize {
-        // 六个入口（含设置）和品牌、留白、两处分组标题、分隔线、九处间距。
-        let fixed = top
-            + PAD_BOTTOM
-            + BRAND_H
-            + BRAND_GAP_BOTTOM
-            + 6.0 * NAV_H
-            + CAPTION_H
-            + RECENT_HEADER_H
-            // 歌单和底部设置分隔线之间至少保留一段留白。
-            + super::space::MD
-            + FOOTER_GAP
-            + 1.0
-            + 9.0 * SECTION_GAP;
-        (((height - fixed) / RECENT_ROW_H).floor() as usize).min(RECENT_MAX)
-    }
 }
 
 /// 标题栏尺寸（Windows 自绘 / Linux 客户端装饰共用）。
@@ -795,6 +762,7 @@ mod tests {
 
     #[test]
     fn compact_selected_nav_fits_six_chinese_characters() {
+        assert_eq!(sidebar::WIDTH, 196.0);
         let text_width = sidebar::WIDTH
             - 1.0
             - 2.0 * sidebar::PAD_X
@@ -805,17 +773,6 @@ mod tests {
             - space::XS
             - sidebar::DOT;
         assert!(text_width >= 6.0 * sidebar::NAV_FONT);
-    }
-
-    #[test]
-    fn sidebar_reserves_navigation_before_playlist_shortcuts() {
-        assert_eq!(sidebar::WIDTH, 196.0);
-        let top = titlebar::STRIP_H + sidebar::PAD_TOP;
-        let capacity = |height| sidebar::playlist_capacity(height - PLAYER_H, top);
-        assert_eq!(capacity(560.0), 0);
-        assert_eq!(capacity(640.0), 2);
-        assert_eq!(capacity(720.0), 4);
-        assert_eq!(capacity(1080.0), sidebar::RECENT_MAX);
     }
 
     /// 主题是进程级全局状态（`CURRENT_THEME` / `AMBIENT_HUE`），依赖它的测试共用这把锁串行

@@ -201,21 +201,19 @@ pub(crate) fn scenes_view(root: &Root, cx: &mut Context<Root>) -> AnyElement {
         // 常用模式虚拟网格行
         else if index <= common_rows {
             let row = index - 1;
-            // 页面级没有加载态，也没有空态：进页就装了种子或快照，列表不会是空的。
+            // 显式等宽列让末行和完整行共享列宽，不依赖空占位的内边距。
             let mut row_element = div()
                 .id(("scene-mode-row", row))
                 .w_full()
-                .flex()
-                .flex_row()
-                .items_center()
+                .grid()
+                .grid_cols(common_columns as u16)
                 .gap(px(theme::space::MD))
                 .h(px(theme::size::MODE_ROW + theme::space::SM))
                 .pb(px(theme::space::SM));
 
             for column in 0..common_columns {
                 let Some(scene) = scenes.get(row * common_columns + column) else {
-                    row_element = row_element.child(div().flex_1().min_w(px(0.0)));
-                    continue;
+                    break;
                 };
                 let selected = selected_scene
                     .as_ref()
@@ -239,7 +237,7 @@ pub(crate) fn scenes_view(root: &Root, cx: &mut Context<Root>) -> AnyElement {
                         .flex_row()
                         .items_center()
                         .gap(px(theme::space::MD))
-                        .flex_1()
+                        .w_full()
                         .min_w(px(0.0))
                         .h(px(theme::size::MODE_ROW))
                         .px(px(theme::space::MD))
@@ -381,16 +379,15 @@ pub(crate) fn scenes_view(root: &Root, cx: &mut Context<Root>) -> AnyElement {
                 let mut row_element = div()
                     .id(("scene-card-row", row))
                     .w_full()
-                    .flex()
-                    .flex_row()
+                    .grid()
+                    .grid_cols(card_columns as u16)
                     .items_start()
                     .gap(px(theme::space::LG))
                     .h(px(CARD_ROW_H));
 
                 for column in 0..card_columns {
                     let Some(card) = cards.get(row * card_columns + column) else {
-                        row_element = row_element.child(div().flex_1().min_w(px(0.0)));
-                        continue;
+                        break;
                     };
                     let url = &card.playlist.cover;
                     let lookup = covers.lookup(url);
@@ -410,9 +407,9 @@ pub(crate) fn scenes_view(root: &Root, cx: &mut Context<Root>) -> AnyElement {
                             ))
                             .flex()
                             .flex_col()
-                            .items_start()
+                            .items_center()
                             .gap(px(theme::space::SM))
-                            .flex_1()
+                            .w_full()
                             .min_w(px(0.0))
                             .p(px(theme::space::SM))
                             .rounded(px(theme::radius::CARD))
@@ -427,10 +424,22 @@ pub(crate) fn scenes_view(root: &Root, cx: &mut Context<Root>) -> AnyElement {
                                     });
                                 }
                             })
-                            .child(cover(lookup.path, EXPLORE_COVER, theme::radius::CARD))
                             .child(
                                 div()
                                     .w_full()
+                                    .max_w(px(EXPLORE_COVER))
+                                    .h(px(EXPLORE_COVER))
+                                    .flex_none()
+                                    .flex()
+                                    .justify_center()
+                                    .overflow_hidden()
+                                    .rounded(px(theme::radius::CARD))
+                                    .child(cover(lookup.path, EXPLORE_COVER, theme::radius::CARD)),
+                            )
+                            .child(
+                                div()
+                                    .w_full()
+                                    .max_w(px(EXPLORE_COVER))
                                     .truncate()
                                     .text_size(theme::Text::Body.size())
                                     .font_weight(gpui::FontWeight::MEDIUM)
@@ -440,6 +449,7 @@ pub(crate) fn scenes_view(root: &Root, cx: &mut Context<Root>) -> AnyElement {
                             .child(
                                 div()
                                     .w_full()
+                                    .max_w(px(EXPLORE_COVER))
                                     .truncate()
                                     .text_size(theme::Text::Small.size())
                                     .text_color(theme::text_muted())

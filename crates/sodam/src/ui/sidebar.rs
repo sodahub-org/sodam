@@ -1,4 +1,4 @@
-//! 左侧导航栏：品牌区 + 发现/听歌模式/搜索 + 「我的音乐」分组 + 最近歌单快捷入口 + 底部设置。
+//! 左侧导航栏：品牌区 + 发现/听歌模式/搜索 + 「我的音乐」分组 + 底部设置。
 //!
 //! 布局节奏与选中态对齐 #438「频域 C」修订版：
 //!
@@ -7,15 +7,12 @@
 //! * 悬停项：同样换成强调色文字与强调色低透明底，但保持常规字重、不显示圆点；
 //! * 未选中项：`text_muted`，图标同色；
 //! * 所有尺寸来自 `theme::sidebar`，最小窗口 900×560 下不溢出。
-//!
-//! 快捷入口只展示已加载的 `root.playlists`，依可用高度显示 0～4 条，完整列表从「我的歌单」进入。
 
 use gpui::prelude::*;
 use gpui::{div, img, px, svg, AnyElement, ClickEvent, Context, FontWeight, IntoElement};
-use sodam_core::models::PlaylistItem;
 
 use crate::app::{Nav, QueueOrigin, Root};
-use crate::ui::{artwork, icons, theme};
+use crate::ui::{icons, theme};
 
 /// 导航项的图标名（Lucide 线性图标）。
 fn icon_name(nav: Nav) -> &'static str {
@@ -165,115 +162,6 @@ fn section_label(text: &str) -> impl IntoElement {
         .child(text.to_string())
 }
 
-/// 标题整行可点，不在窄栏里并排放两个相近的标签。
-fn recent_header(root: &Root, cx: &mut Context<Root>) -> AnyElement {
-    const GROUP: &str = "sidebar-all-playlists";
-    div()
-        .id(GROUP)
-        .group(GROUP)
-        .cursor_pointer()
-        .flex()
-        .flex_row()
-        .items_center()
-        .justify_between()
-        .h(px(theme::sidebar::RECENT_HEADER_H))
-        .pt(px(theme::space::SM))
-        .flex_none()
-        .px(px(theme::sidebar::NAV_PAD_X))
-        .text_size(theme::Text::Small.size())
-        .child(
-            div()
-                .min_w(px(0.0))
-                .truncate()
-                .text_color(theme::text_faint())
-                .child(root.tr("全部歌单")),
-        )
-        .on_click(cx.listener(|root, _event: &ClickEvent, _window, cx| {
-            if root.settings.cookie.trim().is_empty() {
-                root.set_nav(Nav::Settings, cx);
-                root.set_status("请先在「设置 → 账户」扫码登录", &[]);
-                return;
-            }
-            if root.nav == Nav::Library && root.open_playlist.is_some() {
-                // 正在看歌单详情：退回「全部歌单」网格。
-                root.go_back(cx);
-            } else if root.nav != Nav::Library {
-                root.set_nav(Nav::Library, cx);
-            }
-        }))
-        .child(
-            svg()
-                .path(icons::path("chevron-right"))
-                .size(px(theme::ICON_SM))
-                .flex_none()
-                .text_color(theme::text_faint())
-                .group_hover(GROUP, |style| style.text_color(theme::accent())),
-        )
-        .into_any_element()
-}
-
-/// 一条最近歌单快捷行：封面 + 歌单名，点击进入 `/library` 并打开歌单详情。
-fn playlist_row(
-    root: &Root,
-    playlist: &PlaylistItem,
-    index: usize,
-    active: bool,
-    cx: &mut Context<Root>,
-) -> AnyElement {
-    let id = playlist.id.clone();
-    let title = playlist.title.clone();
-    let click_title = title.clone();
-    let cover_path = root.cover_of(&playlist.cover);
-
-    div()
-        .id(("sidebar-playlist", index))
-        .flex()
-        .flex_row()
-        .items_center()
-        .gap(px(theme::sidebar::BRAND_GAP))
-        .h(px(theme::sidebar::RECENT_ROW_H))
-        .flex_none()
-        .px(px(theme::sidebar::NAV_PAD_X))
-        .rounded(px(theme::radius::ROW))
-        .cursor_pointer()
-        .when(active, |this| {
-            this.bg(theme::accent_soft()).text_color(theme::accent())
-        })
-        .when(!active, |this| {
-            this.text_color(theme::text_muted())
-                .hover(|style| style.bg(theme::surface_hover()))
-        })
-        .text_size(px(theme::sidebar::RECENT_FONT))
-        .on_click(cx.listener(move |root, _event: &ClickEvent, _window, cx| {
-            root.track_menu = None;
-            // 已经在看这张歌单（含正在加载）：不重复发请求、不闪加载态。
-            let already_open = root.nav == Nav::Library
-                && root
-                    .open_playlist
-                    .as_ref()
-                    .is_some_and(|(open_id, _, _)| open_id == &id);
-            if already_open {
-                return;
-            }
-            if root.settings.cookie.trim().is_empty() {
-                root.set_nav(Nav::Settings, cx);
-                root.set_status("请先在「设置 → 账户」扫码登录", &[]);
-                return;
-            }
-            if root.nav != Nav::Library {
-                root.set_nav(Nav::Library, cx);
-            }
-            root.open_playlist(id.clone(), Some(click_title.clone()), cx);
-        }))
-        .child(artwork::cover(
-            cover_path,
-            theme::sidebar::RECENT_ART,
-            theme::sidebar::RECENT_ART_RADIUS,
-        ))
-        .child(div().flex_1().min_w(px(0.0)).truncate().child(title))
-        .into_any_element()
-}
-
 /// 渲染导航栏：点击切换 [`Root::nav`]。
 /// `content_top`：与内容区共用窗口控件预留高度。
 pub fn render(
@@ -281,7 +169,6 @@ pub fn render(
     cx: &mut Context<Root>,
     content_top: f32,
     width: f32,
-    height: f32,
 ) -> impl IntoElement {
     let current = root.nav;
     let playing = current == Nav::Lyrics;
@@ -309,17 +196,6 @@ pub fn render(
         matches!(active_origin, QueueOrigin::Playlist(_))
     } else {
         current == Nav::Library
-    };
-    // 最近歌单快捷行的选中态：跟当前正在听 / 正在看的歌单一致。
-    let active_playlist_id: Option<&str> = if playing {
-        match &active_origin {
-            QueueOrigin::Playlist(id) => Some(id.as_str()),
-            _ => None,
-        }
-    } else if current == Nav::Library {
-        root.open_playlist.as_ref().map(|(id, _, _)| id.as_str())
-    } else {
-        None
     };
 
     let main_items: Vec<AnyElement> = [Nav::Home, Nav::Scenes, Nav::Search]
@@ -351,35 +227,6 @@ pub fn render(
         cx,
     );
     let top_pad = theme::sidebar::PAD_TOP + content_top.max(theme::space::LG);
-    let capacity = theme::sidebar::playlist_capacity(height, top_pad);
-
-    // 最近歌单只用真实加载到的数据：未登录或还没拉过歌单时不显示这一段。
-    let recent_group: Option<AnyElement> =
-        if capacity > 0 && !root.settings.cookie.trim().is_empty() && !root.playlists.is_empty() {
-            let rows: Vec<AnyElement> = root
-                .playlists
-                .iter()
-                .take(capacity)
-                .enumerate()
-                .map(|(index, playlist)| {
-                    let active = active_playlist_id == Some(playlist.id.as_str());
-                    playlist_row(root, playlist, index, active, cx)
-                })
-                .collect();
-            Some(
-                div()
-                    .flex()
-                    .flex_col()
-                    .flex_none()
-                    .w_full()
-                    .child(recent_header(root, cx))
-                    .children(rows)
-                    .into_any_element(),
-            )
-        } else {
-            None
-        };
-
     div()
         .flex()
         .flex_col()
@@ -398,7 +245,6 @@ pub fn render(
         .children(main_items)
         .child(section_label(root.tr("我的音乐")))
         .children(library_items)
-        .when_some(recent_group, |this, group| this.child(group))
         // 底部设置区推到底边；分隔线用 1px 实色，对齐原型 `.navEnd`。
         .child(
             div()

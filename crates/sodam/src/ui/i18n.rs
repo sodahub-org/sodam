@@ -97,7 +97,6 @@ impl Language {
             "曲风" => "Genre",
             "展开全部 {} 个模式" => "Show all {} modes",
             "收起模式" => "Show less",
-            "全部歌单" => "All playlists",
             "登录后这里会显示为你准备的推荐" => "Sign in to see recommendations picked for you",
             "暂时没有推荐歌曲" => "No recommendations yet",
             "为你推荐" => "Recommended for you",

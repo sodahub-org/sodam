@@ -386,7 +386,13 @@ pub(crate) fn quality_menu(
                             .child(notice),
                     )
                 })
-                .children(rows)
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(theme::space::XS))
+                        .children(rows),
+                )
                 // 回退规则只说一次（#93 §2.2）：档位是上限，曲库没有更低候选时由服务端回退。
                 // 菜单是档位意图的唯一入口，播放条与设置页共用，说明放这里不会重复。
                 .child(
@@ -1147,18 +1153,7 @@ pub fn queue_drawer(root: &Root, cx: &mut Context<Root>, own_titlebar: bool) -> 
                             // 标记只说「是哪一首」，不禁用、不隐藏：点击行为保持不变。
                             let marked = unplayable.contains(&track.id);
                             let entity = entity.clone();
-                            div()
-                                .id(("queue-slot", slot_index))
-                                .w_full()
-                                .flex()
-                                .flex_row()
-                                .items_center()
-                                .gap(px(theme::space::MD))
-                                .h(px(QUEUE_ROW_H))
-                                .px(px(theme::space::SM))
-                                .rounded(px(theme::radius::ROW))
-                                .cursor_pointer()
-                                .hover(|style| style.bg(theme::surface_hover()))
+                            crate::ui::list_row(("queue-slot",slot_index),false).gap(px(theme::space::MD)).px(px(theme::space::SM))
                                 .on_click({
                                     let entity = entity.clone();
                                     move |_event: &ClickEvent, _window, cx: &mut gpui::App| {

@@ -34,7 +34,6 @@ use sodam_core::models::{AlbumItem, ArtistItem, SearchEntry};
 /// 官方客户端那种整宽列布局：`# / 歌曲 / 歌手 / 专辑 / 时长`。
 ///
 /// 列表用 `uniform_list`（只渲染可见行），行内不发任何请求。
-const TRACK_GROUP: &str = "track-row";
 const COL_INDEX: f32 = 40.0;
 const COL_ARTIST: f32 = 190.0;
 const COL_ALBUM: f32 = 240.0;
@@ -228,20 +227,9 @@ fn track_row(
     let cover_entity = entity.clone();
     let artist_entity = entity.clone();
     let is_current = current_track_id.as_ref() == Some(&track.id);
-    div()
-        .id(("track", index))
-        .group(TRACK_GROUP)
-        .w_full()
-        .flex()
-        .flex_row()
-        .items_center()
+    crate::ui::list_row(("track", index), is_current)
         .gap(px(COL_GAP))
-        .h(px(theme::size::LIST_ROW))
         .px(px(ROW_PAD))
-        .rounded(px(theme::radius::ROW))
-        .cursor_pointer()
-        .when(is_current, |this| this.bg(theme::surface_hover()))
-        .hover(|style| style.bg(theme::surface_hover()))
         .on_click(move |_event: &ClickEvent, _window, cx: &mut gpui::App| {
             play_entity.update(cx, |root, cx| {
                 root.track_menu = None;
@@ -274,7 +262,9 @@ fn track_row(
                 .text_size(theme::Text::Small.size())
                 .text_color(theme::text_faint())
                 .when(is_current, |this| this.text_color(theme::accent()))
-                .group_hover(TRACK_GROUP, |style| style.text_color(theme::accent()))
+                .group_hover(crate::ui::LIST_ROW_GROUP, |style| {
+                    style.text_color(theme::accent())
+                })
                 .child(format!("{}", index + 1)),
         )
         .child({
@@ -732,54 +722,47 @@ pub(crate) fn scrolling_detail_page(
         if lookup.should_request {
             cover_mailbox.request(&album.cover);
         }
-        div()
-            .id(gpui::ElementId::Name(
-                format!("detail-album-{}", album.id).into(),
-            ))
-            .flex()
-            .flex_row()
-            .items_center()
-            .gap(px(theme::space::MD))
-            .h(px(theme::size::LIST_ROW))
-            .px(px(ROW_PAD))
-            .rounded(px(theme::radius::ROW))
-            .cursor_pointer()
-            .hover(|style| style.bg(theme::surface_hover()))
-            .on_click({
+        crate::ui::list_row(
+            gpui::ElementId::Name(format!("detail-album-{}", album.id).into()),
+            false,
+        )
+        .gap(px(theme::space::MD))
+        .px(px(ROW_PAD))
+        .on_click({
+            let item = item.clone();
+            let entity = entity.clone();
+            move |_event: &ClickEvent, _window, cx| {
                 let item = item.clone();
-                let entity = entity.clone();
-                move |_event: &ClickEvent, _window, cx| {
-                    let item = item.clone();
-                    entity.update(cx, |root, cx| {
-                        root.open_album_page(item.clone(), cx);
-                    });
-                }
-            })
-            .child(cover(lookup.path, theme::size::ROW_ART, theme::radius::ART))
-            .child(
-                div()
-                    .flex_1()
-                    .min_w(px(0.0))
-                    .flex()
-                    .flex_col()
-                    .gap(px(theme::space::XS))
-                    .child(
-                        div()
-                            .truncate()
-                            .text_size(theme::Text::Body.size())
-                            .font_weight(gpui::FontWeight::MEDIUM)
-                            .text_color(theme::text())
-                            .child(album.title.clone()),
-                    )
-                    .child(
-                        div()
-                            .truncate()
-                            .text_size(theme::Text::Small.size())
-                            .text_color(theme::text_muted())
-                            .child(album.artist.clone()),
-                    ),
-            )
-            .into_any_element()
+                entity.update(cx, |root, cx| {
+                    root.open_album_page(item.clone(), cx);
+                });
+            }
+        })
+        .child(cover(lookup.path, theme::size::ROW_ART, theme::radius::ART))
+        .child(
+            div()
+                .flex_1()
+                .min_w(px(0.0))
+                .flex()
+                .flex_col()
+                .gap(px(theme::space::XS))
+                .child(
+                    div()
+                        .truncate()
+                        .text_size(theme::Text::Body.size())
+                        .font_weight(gpui::FontWeight::MEDIUM)
+                        .text_color(theme::text())
+                        .child(album.title.clone()),
+                )
+                .child(
+                    div()
+                        .truncate()
+                        .text_size(theme::Text::Small.size())
+                        .text_color(theme::text_muted())
+                        .child(album.artist.clone()),
+                ),
+        )
+        .into_any_element()
     })
     .flex_1()
     .min_h(px(0.0));
@@ -859,8 +842,10 @@ fn subtitle_for(root: &Root) -> String {
             None => {
                 if !logged_in {
                     root.tr("未登录：先在「登录」页扫码").to_string()
-                } else if root.playlists.is_empty() {
+                } else if root.loading_library {
                     root.tr("正在读取…").to_string()
+                } else if root.library_load_failed {
+                    String::new()
                 } else {
                     root.localized("{} 个歌单", &[root.playlists.len().to_string()])
                 }
@@ -1009,18 +994,13 @@ fn empty_state(icon: &'static str, text: &str) -> AnyElement {
 /// 歌单卡片网格（我的歌单 / 收藏）。
 fn playlist_grid(root: &Root, cx: &mut Context<Root>) -> AnyElement {
     if root.playlists.is_empty() {
-        // 加载中显示圆圈；加载完才说「还没有歌单」
-        return if root.loading_library {
-            loading_state(root.tr("正在读取歌单…"))
-        } else {
-            empty_state("list-music", root.tr("还没有歌单"))
-        };
+        return empty_state("list-music", root.tr("还没有歌单"));
     }
     let cards: Vec<AnyElement> = root
         .playlists
         .iter()
         .map(|playlist| {
-            let cover_path = root.cover_of(&playlist.cover);
+            let lookup = root.cover_store.paths_handle().lookup(&playlist.cover);
             let id = playlist.id.clone();
             div()
                 .id(gpui::ElementId::Name(
@@ -1035,13 +1015,30 @@ fn playlist_grid(root: &Root, cx: &mut Context<Root>) -> AnyElement {
                 .hover(|style| style.bg(theme::surface_hover()))
                 .on_click(cx.listener(move |root, _event: &ClickEvent, _window, cx| {
                     root.track_menu = None;
-                    root.open_playlist(id.clone(), None, cx);
+                    root.open_playlist(id.clone(), cx);
                 }))
                 .child(cover(
-                    cover_path,
+                    lookup.path,
                     theme::size::CARD_COVER,
                     theme::radius::CARD,
                 ))
+                .when(lookup.should_request, |card| {
+                    // 歌单网格不是虚拟列表，只为可见的缺图卡片投递请求，避免长列表挤掉首屏。
+                    let url = playlist.cover.clone();
+                    let mailbox = root.cover_mailbox.clone();
+                    card.relative().child(
+                        canvas(
+                            move |bounds, window, _| {
+                                if window.content_mask().bounds.intersects(&bounds) {
+                                    mailbox.request(&url);
+                                }
+                            },
+                            |_, _, _, _| {},
+                        )
+                        .absolute()
+                        .inset_0(),
+                    )
+                })
                 .child(
                     div()
                         .w(px(theme::size::CARD_COVER))
@@ -1281,6 +1278,18 @@ pub fn render(
             (None, true) if root.loading_library && root.playlists.is_empty() => {
                 loading_state(root.tr("正在读取歌单…"))
             }
+            (None, true) if root.library_load_failed => div()
+                .w_full()
+                .flex()
+                .flex_col()
+                .items_center()
+                .child(empty_state("list-music", root.tr(crate::app::REMOTE_TEXT)))
+                .child(
+                    compact_retry_pill("retry-library", root.tr("重试加载")).on_click(cx.listener(
+                        |root, _event: &ClickEvent, _window, cx| root.load_playlists(cx),
+                    )),
+                )
+                .into_any_element(),
             (None, true) => div()
                 .id("library-scroll")
                 .flex()

@@ -49,7 +49,7 @@ use std::time::SystemTime;
 use super::{
     apply_verify_window_result, status_label, verify_window_step, BatchUpgradeProgress, LoginState,
     Nav, QueueOrigin, Root, SceneModesOrigin, SceneModesState, VerifyWindowState, VerifyWindowStep,
-    QUEUE_STOPPED_TEXT, REMOTE_TEXT, RETRY_TEXT, ROW_BATCH, SAVE_TEXT, STARTUP_SAVE_TEXT,
+    QUEUE_STOPPED_TEXT, REMOTE_TEXT, RETRY_TEXT, SAVE_TEXT, STARTUP_SAVE_TEXT,
 };
 
 use sodam_core::queue::{PlayMode, Queue};
@@ -2436,6 +2436,8 @@ impl Root {
                                 }
                                 if root.nav == Nav::Scenes {
                                     root.load_scenes(cx);
+                                } else if root.nav == Nav::Library {
+                                    root.load_playlists(cx);
                                 }
                                 // 新 Cookie 已生效，旧账号 id 不能再和它配对；范围缺失时按放行处理。
                                 root.account = None;
@@ -2468,7 +2470,6 @@ impl Root {
                         }
                         root.refresh_account(cx);
                         root.load_liked_ids(cx);
-                        root.prefetch_playlists(cx);
                     });
                     return;
                 }
@@ -2718,7 +2719,6 @@ impl Root {
                         if root.liked_ids_failed {
                             root.load_liked_ids(cx);
                         }
-                        root.prefetch_playlists(cx);
                         let message = root.localized(
                             "已登录：{}（{}）",
                             &[
@@ -4833,6 +4833,7 @@ impl Root {
         self.results = Arc::new(Vec::new());
         self.searching = false;
         self.playlists.clear();
+        self.library_load_failed = false;
         self.liked = Arc::new(Vec::new());
         self.liked_ids = Arc::new(HashSet::new());
         self.liked_ids_failed = false;
@@ -5724,30 +5725,18 @@ impl Root {
 
     /// 拉「我的歌单」（自己创建的 + 收藏的）。
     pub fn load_playlists(&mut self, cx: &mut Context<Self>) {
-        self.load_playlists_inner(true, cx);
-    }
-
-    /// 启动或登录后静默预取歌单，供侧栏快捷入口使用，不抢状态行。
-    pub fn prefetch_playlists(&mut self, cx: &mut Context<Self>) {
-        self.load_playlists_inner(false, cx);
-    }
-
-    fn load_playlists_inner(&mut self, announce: bool, cx: &mut Context<Self>) {
         if self.loading_library || !self.playlists.is_empty() {
             return;
         }
         if self.session.is_none() {
-            if announce {
-                self.set_status_text(self.tr("需要先登录才能读取歌单"));
-                cx.notify();
-            }
+            self.set_status_text(self.tr("需要先登录才能读取歌单"));
+            cx.notify();
             return;
         }
         let settings = self.settings.clone();
+        self.library_load_failed = false;
         self.loading_library = true;
-        if announce {
-            self.set_status_text(self.tr("正在读取歌单…"));
-        }
+        self.set_status_text(self.tr("正在读取歌单…"));
         cx.notify();
         // 请求归属发起时的身份：外部换号后旧结果整份丢弃，不让旧账号的
         // 歌单写回缓存，也把新身份的重拉接上（#185）。
@@ -5761,27 +5750,24 @@ impl Root {
             let _ = this.update(cx, |root, cx| {
                 root.loading_library = false;
                 if root.auth_epoch != auth_epoch {
-                    if !root.settings.cookie.trim().is_empty() {
-                        root.prefetch_playlists(cx);
+                    if root.nav == Nav::Library && !root.settings.cookie.trim().is_empty() {
+                        root.load_playlists(cx);
                     }
                     return;
                 }
                 match result {
                     Ok(playlists) => {
-                        if announce {
+                        if root.nav == Nav::Library {
                             root.set_status("共 {} 个歌单", &[playlists.len().to_string()]);
                         }
-                        let covers: Vec<String> = playlists
-                            .iter()
-                            .take(ROW_BATCH)
-                            .map(|item| item.cover.clone())
-                            .collect();
                         root.playlists = playlists;
-                        root.ensure_covers(&covers, cx);
                     }
                     Err(err) => {
                         let message = root.failure_text("读取歌单失败", &err, REMOTE_TEXT);
-                        root.notify_error_once("library-load-failed", message);
+                        root.library_load_failed = true;
+                        if root.nav == Nav::Library {
+                            root.notify_error_once("library-load-failed", message);
+                        }
                     }
                 }
                 cx.notify();
@@ -6158,24 +6144,18 @@ impl Root {
     }
 
     /// 打开歌单：拉取曲目并展示（标题来自列表，曲目来自接口）。
-    pub fn open_playlist(
-        &mut self,
-        playlist_id: String,
-        known_title: Option<String>,
-        cx: &mut Context<Self>,
-    ) {
+    pub fn open_playlist(&mut self, playlist_id: String, cx: &mut Context<Self>) {
         if self.loading_playlist_detail {
             return;
         }
         // 从歌单网格点进详情，可拖的列表换了，旧起点作废。
         self.finish_middle_drag();
-        let playlist_title = known_title.unwrap_or_else(|| {
-            self.playlists
-                .iter()
-                .find(|playlist| playlist.id == playlist_id)
-                .map(|playlist| playlist.title.clone())
-                .unwrap_or_else(|| self.tr("歌单").to_string())
-        });
+        let playlist_title = self
+            .playlists
+            .iter()
+            .find(|playlist| playlist.id == playlist_id)
+            .map(|playlist| playlist.title.clone())
+            .unwrap_or_else(|| self.tr("歌单").to_string());
 
         // 立刻切到详情页（曲目先空着），页面内显示 loading ——
         // 不然大歌单要等好几秒才「进得去」。
@@ -6983,6 +6963,7 @@ impl Root {
                 // 旧账号的歌单/收藏缓存是身份私有数据：换号不清，新账号会直接
                 // 看到旧账号的列表（加载守卫会拦住重拉）。保留当前播放。
                 self.playlists.clear();
+                self.library_load_failed = false;
                 self.liked = Arc::new(Vec::new());
                 self.liked_ids = Arc::new(HashSet::new());
                 self.liked_ids_failed = false;
@@ -6997,6 +6978,8 @@ impl Root {
                 }
                 if self.nav == Nav::Scenes {
                     self.load_scenes(cx);
+                } else if self.nav == Nav::Library {
+                    self.load_playlists(cx);
                 }
                 self.refresh_account(cx);
                 self.load_liked_ids(cx);

@@ -129,10 +129,6 @@ impl CoverMailbox {
     }
 }
 
-/// 列表一次渲染的行数上限：GPUI 没有虚拟滚动，一次性布局几百行 + 解码封面
-/// 会把主线程顶住；分批渲染 + 「显示更多」是这里最稳的做法。
-pub const ROW_BATCH: usize = 40;
-
 /// 逐字高亮最多往前外推多久（秒）。
 ///
 /// 音频线程 100ms 一拍，正常外推不超过 100ms；250ms 是给「快照刚好停住」留的余量——
@@ -711,6 +707,7 @@ pub struct Root {
     /// 收藏 ids 拉取失败（网络等）：置位后等网络就绪信号自动重试。
     pub liked_ids_failed: bool,
     pub loading_library: bool,
+    pub library_load_failed: bool,
     pub loading_liked: bool,
     pub liked_loaded: bool,
     /// 列表滚动句柄：交给 `uniform_list` 之后，UI 滚动位置由 GPUI 维护，
@@ -1275,6 +1272,7 @@ impl Root {
             liked_loading: false,
             liked_ids_failed: false,
             loading_library: false,
+            library_load_failed: false,
             loading_liked: false,
             liked_loaded: false,
             liked_scroll: gpui::UniformListScrollHandle::new(),
@@ -1390,7 +1388,6 @@ impl Root {
         if logged_in {
             root.refresh_account(cx);
             root.load_liked_ids(cx);
-            root.prefetch_playlists(cx);
             root.start_recommendation(false, cx);
         } else if !had_startup_recovery {
             // 配置恢复提示已在状态行里：不要被登录提示覆盖，用户需要知道坏文件的去向。
@@ -2842,13 +2839,7 @@ impl Render for Root {
                     .flex_row()
                     .flex_1()
                     .min_h(px(0.0))
-                    .child(ui::sidebar::render(
-                        self,
-                        cx,
-                        content_top,
-                        sidebar_width,
-                        f32::from(window.viewport_size().height) - theme::PLAYER_H,
-                    ))
+                    .child(ui::sidebar::render(self, cx, content_top, sidebar_width))
                     .child(
                         div()
                             .flex_1()
