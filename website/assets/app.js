@@ -1,5 +1,5 @@
 // 站点公用脚本：注入最新版本、下载链接、平台选择、复制按钮、更新日志渲染、
-// 主题切换、首屏歌曲示例与交互预览联动。
+// 主题切换、首屏截图轮播与交互预览联动。
 // 不依赖任何 CDN —— 包体积小、离线/CDN 被墙时也能正常用。
 
 const REPO = "https://github.com/sodahub-org/sodam";
@@ -139,52 +139,69 @@ function wireCopyButtons() {
   });
 }
 
-/* ---------------- 首屏封面示例 ---------------- */
+/* ---------------- 首屏实机截图轮播 ---------------- */
 
-const HERO_TRACKS = [
-  { art: 0, title: "暮色航线", artist: "林屿 · Nami" },
-  { art: 1, title: "斜阳剧场", artist: "远山声社" },
-  { art: 2, title: "蓝色脉冲", artist: "Violet 9" },
-  { art: 3, title: "无人港", artist: "白鲸电台" },
-  { art: 4, title: "逆光散步", artist: "无影灯" },
-  { art: 5, title: "日落花园", artist: "琥珀岛" },
-  { art: 6, title: "电波慢递", artist: "秋野" },
-  { art: 7, title: "南方来信", artist: "山间公寓" },
-];
+function initHeroShots() {
+  const root = $("[data-shots]");
+  if (!root) return;
+  const slides = $$("[data-shot]", root);
+  const dots = $$("[data-shot-dot]", root);
+  if (slides.length < 2) return;
 
-function initHeroTrack() {
-  const btn = $("#shift-song");
-  if (!btn) return;
-  const bloom = $(".bloom");
-  const thumb = $("#thumb");
-  const song = $("#song");
-  const artist = $("#artist");
-  const progress = $("#progress");
-  let index = 2;
+  const reduced = window.matchMedia
+    ? window.matchMedia("(prefers-reduced-motion: reduce)")
+    : null;
+  let index = 0;
+  let timer = 0;
+  let paused = false;
 
-  const paint = () => {
-    const track = HERO_TRACKS[index];
-    if (!track) return;
-    if (bloom) {
-      bloom.style.setProperty(
-        "--bloom",
-        `url(${new URL(`assets/art${track.art}.jpg`, location.href).href})`
-      );
-    }
-    if (thumb) {
-      thumb.style.backgroundImage = `url(assets/art${track.art}.jpg)`;
-      thumb.setAttribute("aria-label", `示例封面：${track.title}`);
-    }
-    if (song) song.textContent = track.title;
-    if (artist) artist.textContent = track.artist;
-    if (progress) progress.style.width = `${15 + index * 9}%`;
+  const schedule = () => {
+    clearInterval(timer);
+    if (paused || document.hidden || (reduced && reduced.matches)) return;
+    timer = setInterval(() => show(index + 1), 5000);
   };
 
-  paint();
-  btn.addEventListener("click", () => {
-    index = (index + 1) % HERO_TRACKS.length;
-    paint();
+  const show = (next) => {
+    index = (next + slides.length) % slides.length;
+    slides.forEach((slide, i) => {
+      const active = i === index;
+      slide.classList.toggle("is-active", active);
+      slide.setAttribute("aria-hidden", active ? "false" : "true");
+    });
+    dots.forEach((dot, i) => {
+      const active = i === index;
+      dot.classList.toggle("is-active", active);
+      dot.setAttribute("aria-pressed", active ? "true" : "false");
+    });
+  };
+
+  dots.forEach((dot, i) => {
+    dot.addEventListener("click", () => {
+      show(i);
+      schedule();
+    });
   });
+  root.addEventListener("mouseenter", () => {
+    paused = true;
+    schedule();
+  });
+  root.addEventListener("mouseleave", () => {
+    paused = false;
+    schedule();
+  });
+  root.addEventListener("focusin", () => {
+    paused = true;
+    schedule();
+  });
+  root.addEventListener("focusout", () => {
+    paused = false;
+    schedule();
+  });
+  document.addEventListener("visibilitychange", schedule);
+  if (reduced && reduced.addEventListener) reduced.addEventListener("change", schedule);
+
+  show(0);
+  schedule();
 }
 
 /* ---------------- 交互预览 ---------------- */
@@ -511,7 +528,7 @@ function mountThemeToggle() {
 (async function boot() {
   mountThemeToggle();
   wireCopyButtons();
-  initHeroTrack();
+  initHeroShots();
   initPreview();
   initDownloadPlatform();
   await loadReleases();

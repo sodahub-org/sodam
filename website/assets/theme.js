@@ -17,7 +17,7 @@
     dark: "主题：深色",
   };
   // 与 style.css 里的 --bg 保持一致：浏览器地址栏 / PWA 标题栏取这个值
-  var COLORS = { light: "#f6f4fc", dark: "#090a10" };
+  var COLORS = { light: "#f8fbfb", dark: "#0e1616" };
 
   var root = document.documentElement;
   var media = window.matchMedia ? window.matchMedia("(prefers-color-scheme: light)") : null;

@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>SodaM — 高性能的汽水音乐第三方桌面客户端</title>
 <meta name="description" content="SodaM 是开源的汽水音乐第三方桌面客户端，基于 GPUI + Rust 原生渲染：十段均衡器、场景推荐、桌面播放队列，支持 Linux、macOS 与 Windows。">
-<meta name="theme-color" content="#090a10">
+<meta name="theme-color" content="#0e1616">
 <meta name="format-detection" content="telephone=no">
 <link rel="icon" href="assets/logo.svg">
 <link rel="stylesheet" href="assets/style.css">
@@ -13,7 +13,7 @@
 <script src="assets/theme.js"></script>
 <meta property="og:type" content="website">
 <meta property="og:title" content="SodaM — 高性能的汽水音乐第三方桌面客户端">
-<meta property="og:description" content="汽水音乐的第三方桌面客户端，GPUI + Rust 原生渲染：高性能、低占用，频域新界面。">
+<meta property="og:description" content="汽水音乐的第三方桌面客户端，GPUI + Rust 原生渲染：高性能、低占用，全新界面。">
 <meta property="og:image" content="assets/art2.jpg">
 <meta name="twitter:card" content="summary_large_image">
 </head>
@@ -48,8 +48,8 @@
   <div class="top">
     <div class="shell intro">
       <div class="copy">
-        <span class="kicker">频域 · 汽水音乐第三方桌面客户端</span>
-        <h1>SodaM <b>频域</b></h1>
+        <span class="kicker">汽水音乐第三方桌面客户端</span>
+        <h1>SodaM</h1>
         <p class="lead">为习惯边工作边听歌的人设计。封面换色，歌词随行。需要时展开队列，听完收起。</p>
         <div class="acts">
           <a class="cta" href="#download">
@@ -62,21 +62,26 @@
         <p class="meta subtle disclaimer">非官方项目：SodaM 由社区开发维护，与汽水音乐官方无关；账号与曲库仍来自汽水音乐官方服务。</p>
       </div>
 
-      <div class="bloom">
-        <div class="orbit" aria-hidden="true"></div>
-        <div class="glass">
-          <span id="thumb" class="art" style="background-image:url(assets/art2.jpg)" role="img" aria-label="示例封面：蓝色脉冲"></span>
-          <div class="grow">
-            <h3 id="song" aria-live="polite">蓝色脉冲</h3>
-            <div class="meta" id="artist">Violet 9</div>
-            <div class="seekbar" aria-hidden="true"><i id="progress"></i></div>
-          </div>
-          <button type="button" class="circle" id="shift-song" title="下一张封面" aria-label="切换示例歌曲封面">
-            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-              <path d="M21 4v16"/>
-              <path d="M6.029 4.285A2 2 0 0 0 3 6v12a2 2 0 0 0 3.029 1.715l9.997-5.998a2 2 0 0 0 .003-3.432z"/>
-            </svg>
-          </button>
+      <div class="shots" data-shots role="region" aria-roledescription="carousel" aria-label="SodaM 实机软件截图">
+        <div class="shots-viewport">
+          <figure class="shot is-active" data-shot aria-hidden="false">
+            <img src="assets/app-discover.jpg" width="994" height="647" alt="SodaM 发现页实机截图：推荐横幅、常用模式与为你挑选列表" decoding="async" fetchpriority="high">
+          </figure>
+          <figure class="shot" data-shot aria-hidden="true">
+            <img src="assets/app-playing.jpg" width="994" height="647" alt="SodaM 正在播放页实机截图：专辑封面、同步歌词与播放控制" loading="lazy" decoding="async">
+          </figure>
+          <figure class="shot" data-shot aria-hidden="true">
+            <img src="assets/app-modes.jpg" width="994" height="647" alt="SodaM 听歌模式页实机截图：常用模式与探索歌单" loading="lazy" decoding="async">
+          </figure>
+          <figure class="shot" data-shot aria-hidden="true">
+            <img src="assets/app-search.jpg" width="994" height="647" alt="SodaM 搜索页实机截图：歌曲、音乐人、专辑与歌单搜索" loading="lazy" decoding="async">
+          </figure>
+        </div>
+        <div class="shots-dots" role="group" aria-label="切换实机截图">
+          <button type="button" class="shots-dot is-active" data-shot-dot aria-label="查看发现页截图" aria-pressed="true"></button>
+          <button type="button" class="shots-dot" data-shot-dot aria-label="查看正在播放页截图" aria-pressed="false"></button>
+          <button type="button" class="shots-dot" data-shot-dot aria-label="查看听歌模式页截图" aria-pressed="false"></button>
+          <button type="button" class="shots-dot" data-shot-dot aria-label="查看搜索页截图" aria-pressed="false"></button>
         </div>
       </div>
     </div>
@@ -127,7 +132,7 @@
     </div>
 
     <div class="mock">
-      <iframe id="demo" title="SodaM 频域界面交互示例" src="player.html" loading="eager"></iframe>
+      <iframe id="demo" title="SodaM 界面交互示例" src="player.html" loading="eager"></iframe>
     </div>
 
     <div class="line">
