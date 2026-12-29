@@ -524,6 +524,8 @@ pub struct Root {
     pub discover_source: Option<RecommendationSource>,
     pub loading_discover: bool,
     pub loading_more_discover: bool,
+    /// 预览分页期间点播后，接收这页的推荐请求代数。再次换队后只更新预览缓存。
+    pub(crate) discover_page_feed_seq: Option<u64>,
     pub discover_error: Option<String>,
     pub(crate) discover_request_seq: u64,
     /// 推荐队列**首次装载**失败的原因（用户可见的那一句，`None` = 没有失败）。
@@ -1154,6 +1156,7 @@ impl Root {
             discover_source: None,
             loading_discover: false,
             loading_more_discover: false,
+            discover_page_feed_seq: None,
             discover_error: None,
             discover_request_seq: 0,
             recommendation_error: None,

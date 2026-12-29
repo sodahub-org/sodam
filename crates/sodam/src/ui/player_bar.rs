@@ -408,54 +408,42 @@ pub(crate) fn quality_menu(
     .with_priority(2)
 }
 
-/// 已播放历史在队列里的下标（去掉当前曲目）。
-fn played_history_indices(root: &Root) -> Vec<usize> {
-    let tracks = root.queue.tracks();
-    let current = root.queue.index();
-    root.played_history
-        .iter()
-        .filter_map(|id| tracks.iter().position(|track| &track.id == id))
-        .filter(|index| *index != current)
-        .collect()
-}
-
-/// 抽屉「接下来」的真实顺序：列表循环在末尾回绕到开头，已出现在
-/// 「已播放」里的曲目不再重复；随机播放沿用预先算好的轮次。
-fn queue_upcoming(queue: &sodam_core::queue::Queue, history: &[usize]) -> Vec<usize> {
-    let len = queue.len();
-    let current = queue.index();
-    let mut upcoming: Vec<usize> = queue
-        .upcoming()
-        .into_iter()
-        .filter(|index| *index < len && *index != current)
-        .collect();
-    if queue.mode == PlayMode::ListLoop {
-        for index in 0..len.min(current) {
-            if !history.contains(&index) && !upcoming.contains(&index) {
-                upcoming.push(index);
-            }
-        }
+/// 待播顺序由队列决定。只在历史区排除当前项和待播项，同一首保留最近一次。
+fn played_history_indices(
+    queue: &sodam_core::queue::Queue,
+    history: &[String],
+    upcoming: &[usize],
+) -> Vec<usize> {
+    if history.is_empty() || queue.mode == PlayMode::ListLoop {
+        // 列表循环的一整轮已经覆盖除当前项外的所有曲目。
+        return Vec::new();
     }
-    upcoming
+    let mut remaining: std::collections::HashMap<_, _> = queue
+        .tracks()
+        .iter()
+        .enumerate()
+        .map(|(index, track)| (track.id.as_str(), index))
+        .collect();
+    if let Some(current) = queue.current() {
+        remaining.remove(current.id.as_str());
+    }
+    for &index in upcoming {
+        remaining.remove(queue.tracks()[index].id.as_str());
+    }
+    let mut played: Vec<_> = history
+        .iter()
+        .rev()
+        .filter_map(|id| remaining.remove(id.as_str()))
+        .collect();
+    played.reverse();
+    played
 }
 
-/// 与队列抽屉「接下来」一致的数量；列表循环把尚未展示的回绕前缀也算上。
+/// 播放条每帧只取数量，列表循环不需要构造一轮下标。
 fn upcoming_count(root: &Root) -> usize {
     match root.queue.mode {
         PlayMode::RepeatOne => 0,
-        PlayMode::ListLoop => {
-            let current = root.queue.index();
-            let len = root.queue.len();
-            let direct = len.saturating_sub(current.saturating_add(1));
-            if current == 0 {
-                return direct;
-            }
-            let history = played_history_indices(root);
-            let wrap = (0..len.min(current))
-                .filter(|index| !history.contains(index))
-                .count();
-            direct + wrap
-        }
+        PlayMode::ListLoop => root.queue.len().saturating_sub(1),
         PlayMode::Shuffle => root.queue.upcoming().len(),
     }
 }
@@ -942,16 +930,16 @@ const QUEUE_ROW_H: f32 = theme::size::LIST_ROW;
 
 /// 队列抽屉的槽位：当前歌曲不重复出现在队列里，只呈现「已播放」与「接下来」。
 ///
-/// * 「已播放」= 真实播过的歌（`root.played_history` 按播放顺序追加，最近在后），
-///   过滤掉当前歌；保持时序：最老的在顶，刚播完的一首紧邻「接下来」。
+/// * 「已播放」只列未出现在「接下来」里的历史曲目，按最近一次播放时间排序。
+///   列表循环时所有非当前曲目都会再播，因此只显示「接下来」。
 /// * 「接下来」= `Queue::upcoming()` 的真实播放顺序：列表循环是列表顺序，
 ///   随机播放是预先算好的随机轮次，单曲循环为空。不按 `current + 1..len`
 ///   顺序伪造——随机模式下那样显示的和实际播放不符。
 fn queue_slots(root: &Root) -> Vec<QueueSlot> {
     let mut slots = Vec::new();
 
-    let history = played_history_indices(root);
-    let upcoming = queue_upcoming(&root.queue, &history);
+    let upcoming = root.queue.upcoming();
+    let history = played_history_indices(&root.queue, &root.played_history, &upcoming);
 
     if !history.is_empty() {
         slots.push(QueueSlot::History(history.len()));
@@ -1467,7 +1455,7 @@ pub fn queue_drawer(root: &Root, cx: &mut Context<Root>, own_titlebar: bool) -> 
 
 #[cfg(test)]
 mod tests {
-    use super::{localized_quality, queue_upcoming};
+    use super::{localized_quality, played_history_indices};
     use crate::ui::i18n::Language;
 
     #[test]
@@ -1480,11 +1468,14 @@ mod tests {
             .collect();
         let mut queue = sodam_core::queue::Queue::new(tracks);
         queue.jump(2);
-        assert_eq!(queue_upcoming(&queue, &[]), vec![0, 1]);
-        assert_eq!(queue_upcoming(&queue, &[1]), vec![0]);
-        queue.jump(1);
-        assert_eq!(queue_upcoming(&queue, &[]), vec![2, 0]);
-        assert_eq!(queue_upcoming(&queue, &[0]), vec![2]);
+        let history = ["0".into(), "1".into(), "0".into(), "2".into()];
+        let upcoming = queue.upcoming();
+        assert_eq!(upcoming, vec![0, 1]);
+        assert!(played_history_indices(&queue, &history, &upcoming).is_empty());
+        queue.mode = super::PlayMode::RepeatOne;
+        assert_eq!(played_history_indices(&queue, &history, &[]), vec![1, 0]);
+        queue.mode = super::PlayMode::Shuffle;
+        assert_eq!(played_history_indices(&queue, &history, &[0]), vec![1]);
     }
 
     /// 徽章文本是“档位名 + 码率”的拼接，翻译必须只换档位名、保留码率。

@@ -49,50 +49,6 @@ fn search_box(root: &Root, window: &Window, cx: &mut Context<Root>) -> impl Into
             .min_w(px(0.0))
             .h(px(26.0))
             .text_color(color)
-            .cursor_text()
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|root, event: &MouseDownEvent, window, cx| {
-                    window.focus(&root.search_focus, cx);
-                    // 单击定位插入点、双击选词、三击全选（Chromium 的单行框三击就是全选）。
-                    let changed =
-                        root.search_pointer_down(event.position.x, event.click_count, window);
-                    if changed {
-                        cx.notify();
-                    }
-                }),
-            )
-            .on_mouse_move(cx.listener(|root, event: &MouseMoveEvent, window, cx| {
-                if event.pressed_button != Some(MouseButton::Left) {
-                    return;
-                }
-                let mut changed = root.search_pointer_drag(event.position.x, window);
-                // 拖到边缘内侧 16px 就横滚，滚完必须再算一次端点：指针没动，但字动了。
-                if let Some(bounds) = root.search_bounds.get() {
-                    let width = bounds.size.width;
-                    let left_edge = bounds.origin.x + px(16.0);
-                    let right_edge = bounds.origin.x + width - px(16.0);
-                    let scrolled = if event.position.x < left_edge {
-                        root.search_scroll_by(-px(12.0), window, width)
-                    } else if event.position.x > right_edge {
-                        root.search_scroll_by(px(12.0), window, width)
-                    } else {
-                        false
-                    };
-                    if scrolled {
-                        changed |= root.search_pointer_drag(event.position.x, window);
-                    }
-                }
-                if changed {
-                    cx.notify();
-                }
-            }))
-            .on_mouse_up(
-                MouseButton::Left,
-                cx.listener(|root, _event: &MouseUpEvent, _window, _cx| {
-                    root.search_pointer_up();
-                }),
-            )
             // 编辑键不在 on_key_down 里逐个匹配字符串：gpui 的 keymap 匹配修饰键是精确的，
             // 绑定表集中在 app_text::bindings()，一处读得全（可输入字符仍走 EntityInputHandler）。
             .on_action(cx.listener(Root::text_backspace))
@@ -201,11 +157,51 @@ fn search_box(root: &Root, window: &Window, cx: &mut Context<Root>) -> impl Into
         .gap(px(theme::space::MD))
         .h(px(theme::size::CONTROL + theme::space::LG))
         .px(px(theme::space::LG))
+        // 输入区与上下留白统一接收指针事件，避免子元素冒泡导致一次点击定位两次。
+        .cursor_text()
         .on_mouse_down(
             MouseButton::Left,
-            cx.listener(|root, _event: &MouseDownEvent, window, cx| {
+            cx.listener(|root, event: &MouseDownEvent, window, cx| {
                 window.focus(&root.search_focus, cx);
+                root.search_pointer_down(event.position.x, event.click_count, window);
                 cx.notify();
+            }),
+        )
+        .on_mouse_move(cx.listener(|root, event: &MouseMoveEvent, window, cx| {
+            if event.pressed_button != Some(MouseButton::Left) {
+                return;
+            }
+            let mut changed = root.search_pointer_drag(event.position.x, window);
+            // 拖到边缘内侧 16px 就横滚，滚完必须再算一次端点：指针没动，但字动了。
+            if let Some(bounds) = root.search_bounds.get() {
+                let width = bounds.size.width;
+                let left_edge = bounds.origin.x + px(16.0);
+                let right_edge = bounds.origin.x + width - px(16.0);
+                let scrolled = if event.position.x < left_edge {
+                    root.search_scroll_by(-px(12.0), window, width)
+                } else if event.position.x > right_edge {
+                    root.search_scroll_by(px(12.0), window, width)
+                } else {
+                    false
+                };
+                if scrolled {
+                    changed |= root.search_pointer_drag(event.position.x, window);
+                }
+            }
+            if changed {
+                cx.notify();
+            }
+        }))
+        .on_mouse_up(
+            MouseButton::Left,
+            cx.listener(|root, _event: &MouseUpEvent, _window, _cx| {
+                root.search_pointer_up();
+            }),
+        )
+        .on_mouse_up_out(
+            MouseButton::Left,
+            cx.listener(|root, _event: &MouseUpEvent, _window, _cx| {
+                root.search_pointer_up();
             }),
         )
         .rounded(px(theme::radius::CARD))

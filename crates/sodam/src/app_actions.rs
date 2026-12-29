@@ -2177,7 +2177,9 @@ impl Root {
         }
         if self.queue.jump(index).is_some() {
             // 用户主动点了当前队列里的歌：放弃还在飞的换队，别让晚到的结果抢回去。
-            self.abandon_queue_switch();
+            if self.switching_queue.is_some() {
+                self.abandon_queue_switch();
+            }
             self.sync_queue_cache();
             self.start_track(true, cx);
         }
@@ -3743,9 +3745,8 @@ impl Root {
 
     /// 打开发现页：只切换页面并加载独立推荐缓存，不打断当前播放或替换队列。
     pub fn activate_recommendation(&mut self, cx: &mut Context<Self>) {
-        // 正在把推荐队列切换到别的来源时回到发现页：作废在途换队，避免旧结果
-        // 回来把用户从发现页强行拉去播放页。
-        if self.queue_origin == QueueOrigin::Feed && self.switching_queue.is_some() {
+        // 当前来源可能仍是上一个歌单。只要有换队在途，就让它的回调失效。
+        if self.switching_queue.is_some() {
             self.abandon_queue_switch();
         }
         self.set_nav(Nav::Home, cx);
@@ -3833,6 +3834,7 @@ impl Root {
             return;
         }
         self.loading_more_discover = true;
+        self.discover_page_feed_seq = None;
         self.discover_request_seq = self.discover_request_seq.wrapping_add(1);
         let request_seq = self.discover_request_seq;
         if manual {
@@ -3850,31 +3852,46 @@ impl Root {
                 if root.discover_request_seq != request_seq {
                     return;
                 }
-                root.loading_more_discover = false;
-                match result {
-                    Ok(batch) => {
-                        let mut tracks = root.discover_tracks.as_ref().clone();
-                        let added = batch.tracks.len();
-                        tracks.extend(batch.tracks);
-                        root.discover_tracks = Arc::new(tracks);
-                        root.discover_source = Some(batch.source);
-                        let covers: Vec<String> = root
-                            .discover_tracks
-                            .iter()
-                            .map(|track| track.cover.clone())
-                            .collect();
-                        root.ensure_covers(&covers, cx);
-                        root.set_status("已加载 {} 首推荐", &[added.to_string()]);
-                    }
-                    Err(err) => {
-                        let message = root.failure_text("加载更多推荐失败", &err, REMOTE_TEXT);
-                        root.notify_warning_once("recommendation-more-failed", message);
-                    }
-                }
-                cx.notify();
+                root.finish_discover_page(result, cx);
             });
         })
         .detach();
+    }
+
+    fn finish_discover_page(
+        &mut self,
+        result: anyhow::Result<sodam_core::library::RecommendedBatch>,
+        cx: &mut Context<Self>,
+    ) {
+        self.loading_more_discover = false;
+        let promoted = self.discover_page_feed_seq.take() == Some(self.recommendation_request_seq)
+            && self.live_discover_feed();
+        if promoted {
+            self.loading_recommendation = false;
+        }
+        match result {
+            Ok(batch) => {
+                // 预览仍要保留这页。若已点播，则把同一批结果追加到现有队列，保留用户的队列编辑。
+                let tracks = Arc::make_mut(&mut self.discover_tracks);
+                let before = tracks.len();
+                let mut added = sodam_core::queue::append_unique_tracks(tracks, batch.tracks);
+                self.discover_source = Some(batch.source);
+                let new_tracks = &tracks[before..];
+                let covers: Vec<_> = new_tracks.iter().map(|track| track.cover.clone()).collect();
+                if promoted {
+                    added = self.queue.append(new_tracks.to_vec());
+                    self.recommendation = self.discover_source.clone();
+                    self.sync_queue_cache();
+                }
+                self.ensure_covers(&covers, cx);
+                self.set_status("已加载 {} 首推荐", &[added.to_string()]);
+            }
+            Err(err) => {
+                let message = self.failure_text("加载更多推荐失败", &err, REMOTE_TEXT);
+                self.notify_warning_once("recommendation-more-failed", message);
+            }
+        }
+        cx.notify();
     }
 
     pub(crate) fn retry_recommendation_or_discover(&mut self, cx: &mut Context<Self>) {
@@ -3926,7 +3943,11 @@ impl Root {
         if self.lyrics_return_nav.is_none() {
             self.lyrics_return_nav = Some(Nav::Home);
         }
-        self.engine.stop();
+        // 队列仍保留到新来源就绪，但旧下载、引擎回执及快照都不能继续冒充已装载。
+        self.play_seq = self.play_seq.wrapping_add(1);
+        self.pending_engine_load = None;
+        self.progress_token = None;
+        self.engine.stop_and_forget();
         self.playing = false;
         self.pending_preload = None;
         self.pending_track = None;
@@ -5566,6 +5587,9 @@ impl Root {
             Nav::Home
         };
         let nav = self.nav_history.pop().unwrap_or(fallback);
+        if nav == Nav::Home && self.switching_queue.is_some() {
+            self.abandon_queue_switch();
+        }
         self.nav = nav;
         self.on_nav_changed(cx);
         cx.notify();
@@ -6063,6 +6087,13 @@ impl Root {
             // 从发现页显式点播推荐曲目：切到推荐队列并使用无限流的列表循环。
             self.queue.mode = PlayMode::ListLoop;
             self.recommendation = self.discover_source.clone();
+            self.recommendation_error = None;
+            if self.loading_more_discover {
+                self.discover_page_feed_seq = Some(self.recommendation_request_seq);
+                self.loading_recommendation = true;
+            }
+        } else if !self.queue_origin.is_feed_like() {
+            self.recommendation = None;
         }
         self.set_status("已入队：{}", std::slice::from_ref(&title));
         // `queue.replace` 会清空随机轮次。随机模式下直接点歌单里某首歌时，
@@ -9724,6 +9755,45 @@ mod queue_switch_callback_tests {
         });
     }
 
+    #[gpui::test]
+    async fn search_padding_handles_pointer_selection(cx: &mut TestAppContext) {
+        use gpui::{point, px, MouseButton, MouseDownEvent};
+        write_sandbox_config();
+        let (root, mut window) = cx.add_window_view(|_, cx| {
+            let mut root = Root::build(
+                cx,
+                Settings::config_path(),
+                sodam_core::audio::PlaybackEngine::with_no_device,
+            );
+            root.nav = Nav::Search;
+            root.search_field.set_text("one two");
+            root.search_field.set_caret(7);
+            root
+        });
+        theme::set_theme(ThemeKind::Dark);
+        window.run_until_parked();
+        let bounds = window.update(|_, cx| root.read(cx).search_bounds.get().unwrap());
+        let top = point(bounds.origin.x, bounds.origin.y - px(5.0));
+        let bottom = point(bounds.origin.x, bounds.bottom() + px(5.0));
+        window.simulate_click(top, Default::default());
+        window.update(|_, cx| assert_eq!(root.read(cx).search_field.caret(), 0));
+        let end = point(bounds.right() - px(2.0), bottom.y);
+        window.simulate_mouse_down(top, MouseButton::Left, Default::default());
+        window.simulate_mouse_move(end, MouseButton::Left, Default::default());
+        window.simulate_mouse_up(end, MouseButton::Left, Default::default());
+        window.update(|_, cx| assert_eq!(root.read(cx).search_field.selected_text(), "one two"));
+        for (click_count, expected) in [(2, "one"), (3, "one two")] {
+            window.simulate_event(MouseDownEvent {
+                button: MouseButton::Left,
+                position: bottom,
+                click_count,
+                ..Default::default()
+            });
+            window.simulate_mouse_up(bottom, MouseButton::Left, Default::default());
+            window.update(|_, cx| assert_eq!(root.read(cx).search_field.selected_text(), expected));
+        }
+    }
+
     /// 听歌单时点开发现页，只切页面并加载独立推荐缓存，不打断当前播放。
     #[gpui::test]
     async fn opening_discover_keeps_playing_playlist(cx: &mut TestAppContext) {
@@ -9740,6 +9810,106 @@ mod queue_switch_callback_tests {
             assert!(matches!(root.queue_origin, QueueOrigin::Playlist(_)));
             assert!(!root.loading_recommendation);
         });
+    }
+
+    #[gpui::test]
+    async fn opening_discover_cancels_pending_playlist_from_another_playlist(
+        cx: &mut TestAppContext,
+    ) {
+        let root = open_root(cx);
+        cx.update_entity(&root, |root, cx| {
+            root.queue.replace(vec![track("mine")], 0);
+            root.queue_origin = QueueOrigin::Playlist("p".into());
+            let seq = root.begin_queue_switch(QueueOrigin::Playlist("q".into()), "Q", cx);
+            let nav_seq = root.nav_seq;
+            root.activate_recommendation(cx);
+            assert!(root.switching_queue.is_none());
+            assert_ne!(root.queue_switch_seq, seq);
+            root.scene_playlist_load_settled(
+                seq,
+                nav_seq,
+                Nav::Home,
+                playlist("q", "Q"),
+                Ok(vec![track("late")]),
+                cx,
+            );
+            assert_eq!(root.nav, Nav::Home);
+            assert_eq!(root.queue_origin, QueueOrigin::Playlist("p".into()));
+            assert_eq!(root.queue.current().unwrap().id, "mine");
+        });
+    }
+
+    #[gpui::test]
+    async fn back_to_discover_invalidates_old_playback_and_playlist_loads(cx: &mut TestAppContext) {
+        let root = open_root(cx);
+        cx.update_entity(&root, |root, cx| {
+            root.nav = Nav::Home;
+            root.queue_origin = QueueOrigin::Feed;
+            root.queue.replace(vec![track("old")], 0);
+            root.pending_track = Some(track("old"));
+            root.pending_engine_load = Some(42);
+            let play_seq = root.play_seq;
+            let ticket = root.begin_queue_switch(QueueOrigin::Playlist("q".into()), "Q", cx);
+            assert_ne!(play_seq, root.play_seq);
+            assert!(root.pending_engine_load.is_none() && root.pending_track.is_none());
+            let nav_seq = root.nav_seq;
+            root.go_back(cx);
+            root.scene_playlist_load_settled(
+                ticket,
+                nav_seq,
+                Nav::Home,
+                playlist("q", "Q"),
+                Ok(vec![track("late")]),
+                cx,
+            );
+            assert_eq!(root.nav, Nav::Home);
+            assert_eq!(root.queue.current().unwrap().id, "old");
+            assert!(root.switching_queue.is_none());
+        });
+    }
+
+    #[gpui::test]
+    async fn promoted_discover_page_survives_a_jump_but_not_another_queue(cx: &mut TestAppContext) {
+        for switch_away in [false, true] {
+            let root = open_root(cx);
+            cx.update_entity(&root, |root, cx| {
+                root.nav = Nav::Home;
+                root.discover_tracks = Arc::new(vec![track("a"), track("b")]);
+                root.discover_source = Some(RecommendationSource::new());
+                root.recommendation_error = Some("old failure".into());
+                root.loading_more_discover = true;
+                root.play_from(root.discover_tracks.as_ref().clone(), 0, cx);
+                assert!(root.recommendation_error.is_none());
+                let seq = root.recommendation_request_seq;
+                root.jump_in_queue(1, cx);
+                assert_eq!(seq, root.recommendation_request_seq);
+                assert!(root.loading_recommendation);
+                if switch_away {
+                    root.nav = Nav::Search;
+                    root.play_from(vec![track("other")], 0, cx);
+                }
+                let mut source = RecommendationSource::new();
+                source.has_more = false;
+                root.finish_discover_page(
+                    Ok(sodam_core::library::RecommendedBatch {
+                        source: source.clone(),
+                        tracks: vec![track("b"), track("c"), track("c")],
+                    }),
+                    cx,
+                );
+                assert_eq!(root.discover_tracks.len(), 3);
+                assert!(!root.loading_recommendation && !root.loading_more_discover);
+                if switch_away {
+                    assert_eq!(root.queue.current().unwrap().id, "other");
+                    assert_eq!(root.queue.len(), 1);
+                    assert!(root.recommendation.is_none());
+                } else {
+                    assert_eq!(root.queue.current().unwrap().id, "b");
+                    assert_eq!(root.queue.len(), 3);
+                    assert_eq!(root.recommendation, Some(source));
+                }
+            });
+        }
     }
 
     #[gpui::test]

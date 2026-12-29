@@ -82,6 +82,7 @@ impl Root {
         self.discover_source = None;
         self.loading_discover = false;
         self.loading_more_discover = false;
+        self.discover_page_feed_seq = None;
         self.discover_error = None;
         self.recommendation_error = None;
         self.carousel = Carousel {
