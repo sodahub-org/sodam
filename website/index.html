@@ -50,7 +50,7 @@
       <div class="copy">
         <span class="kicker">汽水音乐第三方桌面客户端</span>
         <h1>SodaM</h1>
-        <p class="lead">为习惯边工作边听歌的人设计。封面换色，歌词随行。需要时展开队列，听完收起。</p>
+        <p class="lead">把汽水音乐带到桌面，按心情挑一首歌。歌词随节奏逐字亮起，界面随封面换色。</p>
         <div class="acts">
           <a class="cta" href="#download">
             <svg fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3v13M6 10l6 6 6-6M3 16v5h18v-5"/></svg>
@@ -58,30 +58,34 @@
           </a>
           <a class="ghost" href="player.html" data-player>体验播放器 <span aria-hidden="true">↗</span></a>
         </div>
-        <p class="meta subtle">GPUI + Rust 原生渲染 · 支持 Linux / macOS / Windows · 当前版本 <code data-version>—</code></p>
+        <p class="meta subtle">GPUI + Rust 原生渲染 · 支持 Linux / macOS / Windows<span data-release hidden> · 当前版本 <code data-version></code></span></p>
         <p class="meta subtle disclaimer">非官方项目：SodaM 由社区开发维护，与汽水音乐官方无关；账号与曲库仍来自汽水音乐官方服务。</p>
       </div>
 
       <div class="shots" data-shots role="region" aria-roledescription="carousel" aria-label="SodaM 实机软件截图">
         <div class="shots-viewport">
           <figure class="shot is-active" data-shot aria-hidden="false">
-            <img src="assets/app-discover.jpg" width="994" height="647" alt="SodaM 发现页实机截图：推荐横幅、常用模式与为你挑选列表" decoding="async" fetchpriority="high">
+            <img src="assets/app-discover.webp" width="978" height="638" alt="SodaM 发现页：推荐横幅、常用模式与为你挑选" decoding="async" fetchpriority="high">
+            <img class="shot-light" src="assets/app-discover-light.webp" width="978" height="638" alt="" decoding="async" fetchpriority="high">
           </figure>
           <figure class="shot" data-shot aria-hidden="true">
-            <img src="assets/app-playing.jpg" width="994" height="647" alt="SodaM 正在播放页实机截图：专辑封面、同步歌词与播放控制" loading="lazy" decoding="async">
+            <img src="assets/app-playing.webp" width="978" height="638" alt="SodaM 正在播放页：专辑封面与同步歌词" decoding="async" loading="lazy">
+            <img class="shot-light" src="assets/app-playing-light.webp" width="978" height="638" alt="" decoding="async" loading="lazy">
           </figure>
           <figure class="shot" data-shot aria-hidden="true">
-            <img src="assets/app-modes.jpg" width="994" height="647" alt="SodaM 听歌模式页实机截图：常用模式与探索歌单" loading="lazy" decoding="async">
+            <img src="assets/app-modes.webp" width="978" height="638" alt="SodaM 听歌模式页：按曲风选择模式、探索歌单" decoding="async" loading="lazy">
+            <img class="shot-light" src="assets/app-modes-light.webp" width="978" height="638" alt="" decoding="async" loading="lazy">
           </figure>
           <figure class="shot" data-shot aria-hidden="true">
-            <img src="assets/app-search.jpg" width="994" height="647" alt="SodaM 搜索页实机截图：歌曲、音乐人、专辑与歌单搜索" loading="lazy" decoding="async">
+            <img src="assets/app-artist.webp" width="978" height="638" alt="SodaM 音乐人页：音乐人头像与热门歌曲" decoding="async" loading="lazy">
+            <img class="shot-light" src="assets/app-artist-light.webp" width="978" height="638" alt="" decoding="async" loading="lazy">
           </figure>
         </div>
         <div class="shots-dots" role="group" aria-label="切换实机截图">
           <button type="button" class="shots-dot is-active" data-shot-dot aria-label="查看发现页截图" aria-pressed="true"></button>
           <button type="button" class="shots-dot" data-shot-dot aria-label="查看正在播放页截图" aria-pressed="false"></button>
           <button type="button" class="shots-dot" data-shot-dot aria-label="查看听歌模式页截图" aria-pressed="false"></button>
-          <button type="button" class="shots-dot" data-shot-dot aria-label="查看搜索页截图" aria-pressed="false"></button>
+          <button type="button" class="shots-dot" data-shot-dot aria-label="查看音乐人页截图" aria-pressed="false"></button>
         </div>
       </div>
     </div>
@@ -110,7 +114,7 @@
     <div class="previewHead">
       <div>
         <span class="kicker accent">INTERACTIVE PREVIEW</span>
-        <h2>你的桌面，你的听法。</h2>
+        <h2>先试试播放器。</h2>
       </div>
       <a class="feedback" href="install.html">安装与校验说明 ↗</a>
     </div>
@@ -121,7 +125,6 @@
       <button type="button" data-preview-view="2" aria-pressed="false">听歌模式</button>
       <button type="button" data-preview-view="3" aria-pressed="false">我喜欢</button>
       <button type="button" data-preview-view="5" aria-pressed="false">设置</button>
-      <button type="button" data-preview-view="9">深浅切换</button>
     </div>
 
     <div class="platformDemo" role="group" aria-label="切换预览窗口的平台样式">
@@ -238,7 +241,7 @@
         <small class="download-note">先在 <code>/etc/pacman.conf</code> 添加 <code>[sodam]</code> 源，步骤见 <a href="install.html#linux">Linux 安装说明</a> · 也可以让 <a href="llm.html">AI 帮我装</a></small>
       </div>
 
-      <p class="download-note" role="status">当前版本 <code data-version>—</code> · 开源 AGPL-3.0-or-later · 下载前请核对系统与处理器架构</p>
+      <p class="download-note" role="status"><span data-release hidden>当前版本 <code data-version></code> · </span>开源 AGPL-3.0-or-later · 下载前请核对系统与处理器架构</p>
     </div>
   </section>
 </main>

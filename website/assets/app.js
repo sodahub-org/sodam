@@ -64,6 +64,7 @@ function fillVersion() {
   $$("[data-version]").forEach((el) => {
     el.textContent = el.dataset.version === "tag" ? latestTag() : version;
   });
+  $$("[data-release]").forEach((el) => { el.hidden = false; });
 }
 
 /** 生成带版本的下载地址 */
@@ -153,11 +154,13 @@ function initHeroShots() {
     : null;
   let index = 0;
   let timer = 0;
-  let paused = false;
+  let hovering = false;
+  let focused = false;
+  let visible = true;
 
   const schedule = () => {
     clearInterval(timer);
-    if (paused || document.hidden || (reduced && reduced.matches)) return;
+    if (hovering || focused || !visible || document.hidden || (reduced && reduced.matches)) return;
     timer = setInterval(() => show(index + 1), 5000);
   };
 
@@ -182,21 +185,27 @@ function initHeroShots() {
     });
   });
   root.addEventListener("mouseenter", () => {
-    paused = true;
+    hovering = true;
     schedule();
   });
   root.addEventListener("mouseleave", () => {
-    paused = false;
+    hovering = false;
     schedule();
   });
   root.addEventListener("focusin", () => {
-    paused = true;
+    focused = true;
     schedule();
   });
-  root.addEventListener("focusout", () => {
-    paused = false;
+  root.addEventListener("focusout", (event) => {
+    focused = root.contains(event.relatedTarget);
     schedule();
   });
+  if ("IntersectionObserver" in window) {
+    new IntersectionObserver(([entry]) => {
+      visible = entry.isIntersecting;
+      schedule();
+    }).observe(root);
+  }
   document.addEventListener("visibilitychange", schedule);
   if (reduced && reduced.addEventListener) reduced.addEventListener("change", schedule);
 
@@ -244,7 +253,7 @@ function initPreview() {
 
   const post = (message) => {
     try {
-      frame.contentWindow?.postMessage(message, "*");
+      frame.contentWindow?.postMessage(message, location.protocol === "file:" ? "*" : location.origin);
     } catch (_) {
       /* iframe 尚未就绪：等 load 后再同步 */
     }
@@ -269,15 +278,19 @@ function initPreview() {
     post(targetOs);
   };
 
+  const syncTheme = () => post({ theme: document.documentElement.dataset.theme });
+  window.SodamTheme?.onChange(syncTheme);
   setOsButtons(targetOs);
 
   frame.addEventListener("load", () => {
+    syncTheme();
     markReady();
     syncOs();
   });
 
   // 兜底：缓存命中时 iframe 可能早于脚本加载完成，窗口 load 时一定就绪
   window.addEventListener("load", () => {
+    syncTheme();
     markReady();
     syncOs();
   });
@@ -322,8 +335,6 @@ function initPreview() {
       const value = Number(btn.dataset.previewView);
       if (!Number.isInteger(value)) return;
       send(value);
-      // 深浅切换（9）是动作，不改变当前选中的界面标签
-      if (value === 9) return;
       viewButtons.forEach((b) => {
         const on = b === btn;
         b.classList.toggle("current", on);
@@ -343,6 +354,7 @@ function initPreview() {
   });
 
   if (document.readyState === "complete") {
+    syncTheme();
     markReady();
     syncOs();
   }
