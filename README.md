@@ -41,11 +41,11 @@ SodaM 是**汽水音乐的第三方桌面客户端**，面向 Linux / macOS / Wi
 > 非官方项目：由社区开发维护，与汽水音乐官方无关；账号登录与曲库仍来自汽水音乐官方服务。
 
 <div align="center">
-  <img src="docs/img/main/1.jpg" width="880" alt="SodaM 主界面预览 1">
+  <a href="website/assets/app-discover.webp"><img src="website/assets/app-discover.webp" width="880" alt="SodaM 发现页（深色模式）"></a>
 </div>
 
 <div align="center">
-  <img src="docs/img/main/2.jpg" width="880" alt="SodaM 主界面预览 2">
+  <a href="website/assets/app-discover-light.webp"><img src="website/assets/app-discover-light.webp" width="880" alt="SodaM 发现页（浅色模式）"></a>
 </div>
 
 <div align="center">
@@ -72,23 +72,11 @@ SodaM 是**汽水音乐的第三方桌面客户端**，面向 Linux / macOS / Wi
 
 ## 界面预览
 
-| 推荐流 | 听歌模式 |
+| 深色模式 | 浅色模式 |
 | --- | --- |
-| <a href="docs/img/Discover.png"><img src="docs/img/Discover.png" width="880" alt="SodaM 推荐流页面"></a> | <a href="docs/img/Modes.png"><img src="docs/img/Modes.png" width="880" alt="SodaM 听歌模式页面"></a> |
-| **搜索** | **我的歌单** |
-| <a href="docs/img/Search.png"><img src="docs/img/Search.png" width="880" alt="SodaM 搜索页面"></a> | <a href="docs/img/Playlists.png"><img src="docs/img/Playlists.png" width="880" alt="SodaM 我的歌单页面"></a> |
-| **我喜欢的音乐** | **设置** |
-| <a href="docs/img/Liked.png"><img src="docs/img/Liked.png" width="880" alt="SodaM 我喜欢的音乐页面"></a> | <a href="docs/img/Settings.png"><img src="docs/img/Settings.png" width="880" alt="SodaM 设置页面"></a> |
-
-### macOS（Apple Silicon）
-
-| 听歌模式 | 推荐流 |
-| --- | --- |
-| <a href="docs/img/macos/Modes.png"><img src="docs/img/macos/Modes.png" width="880" alt="SodaM macOS 听歌模式页面"></a> | <a href="docs/img/macos/Discover.png"><img src="docs/img/macos/Discover.png" width="880" alt="SodaM macOS 播放页与歌词"></a> |
-| **搜索** | **我的歌单** |
-| <a href="docs/img/macos/Search.png"><img src="docs/img/macos/Search.png" width="880" alt="SodaM macOS 搜索页面"></a> | <a href="docs/img/macos/Playlists.png"><img src="docs/img/macos/Playlists.png" width="880" alt="SodaM macOS 我的歌单页面"></a> |
-| **我喜欢的音乐** | **设置** |
-| <a href="docs/img/macos/Liked.png"><img src="docs/img/macos/Liked.png" width="880" alt="SodaM macOS 我喜欢的音乐页面"></a> | <a href="docs/img/macos/Settings.png"><img src="docs/img/macos/Settings.png" width="880" alt="SodaM macOS 设置页面"></a> |
+| <a href="website/assets/app-playing.webp"><img src="website/assets/app-playing.webp" width="880" alt="SodaM 正在播放（深色模式）"></a> | <a href="website/assets/app-playing-light.webp"><img src="website/assets/app-playing-light.webp" width="880" alt="SodaM 正在播放（浅色模式）"></a> |
+| <a href="website/assets/app-modes.webp"><img src="website/assets/app-modes.webp" width="880" alt="SodaM 听歌模式（深色模式）"></a> | <a href="website/assets/app-modes-light.webp"><img src="website/assets/app-modes-light.webp" width="880" alt="SodaM 听歌模式（浅色模式）"></a> |
+| <a href="website/assets/app-artist.webp"><img src="website/assets/app-artist.webp" width="880" alt="SodaM 音乐人（深色模式）"></a> | <a href="website/assets/app-artist-light.webp"><img src="website/assets/app-artist-light.webp" width="880" alt="SodaM 音乐人（浅色模式）"></a> |
 
 ## 功能特性
 
