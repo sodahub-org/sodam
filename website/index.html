@@ -187,7 +187,7 @@
       <span class="kicker">SODAM FOR DESKTOP</span>
       <h2>选你的桌面，开始听。</h2>
 
-      <div class="platforms" role="group" aria-label="选择下载平台">
+      <div class="platforms" role="group" aria-label="选择下载平台" hidden>
         <button type="button" data-platform-pick="windows" class="on" aria-pressed="true">Windows</button>
         <button type="button" data-platform-pick="macos" aria-pressed="false">macOS</button>
         <button type="button" data-platform-pick="linux" aria-pressed="false">Linux</button>
@@ -209,7 +209,7 @@
         <small class="download-note">校验下载、卸载与 SmartScreen 提示见 <a href="install.html#windows">Windows 安装说明</a> · 也可以让 <a href="llm.html">AI 帮我装</a></small>
       </div>
 
-      <div class="platform-panel" data-platform-panel="macos" hidden>
+      <div class="platform-panel" data-platform-panel="macos">
         <p class="platform-tip">Apple Silicon（arm64）· macOS Monterey (12) 或更高。</p>
         <a class="cta" data-download="macos" href="https://github.com/sodahub-org/sodam/releases/latest" target="_blank" rel="noopener noreferrer">
           <svg fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3v13M6 10l6 6 6-6M3 16v5h18v-5"/></svg>
@@ -225,7 +225,7 @@
         <small class="download-note">首次打开如被 Gatekeeper 拦截，放行步骤见 <a href="install.html#macos">macOS 安装说明</a> · 也可以让 <a href="llm.html">AI 帮我装</a></small>
       </div>
 
-      <div class="platform-panel" data-platform-panel="linux" hidden>
+      <div class="platform-panel" data-platform-panel="linux">
         <p class="platform-tip">Arch Linux / Arch Linux ARM · 提供 x86_64 与 aarch64 的 pacman 包。</p>
         <a class="cta" data-download="linux" href="https://github.com/sodahub-org/sodam/releases/latest" target="_blank" rel="noopener noreferrer">
           <svg fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3v13M6 10l6 6 6-6M3 16v5h18v-5"/></svg>

@@ -398,6 +398,7 @@ function initDownloadPlatform() {
   buttons.forEach((btn) => {
     btn.addEventListener("click", () => selectDownloadPlatform(btn.dataset.platformPick));
   });
+  buttons[0].closest(".platforms").hidden = false;
 }
 
 /* ---------------- 更新日志渲染 ---------------- */

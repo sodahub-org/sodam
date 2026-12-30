@@ -978,7 +978,7 @@ td { color: var(--text-soft); }
 }
 @supports (animation-timeline: view()) and (animation-range: entry 0% cover 30%) {
   @media (prefers-reduced-motion: no-preference) {
-    .previewHead, .highlights article, .download .shell {
+    .previewHead, .highlights article, .download h2 {
       animation: rise-in linear both;
       animation-timeline: view();
       animation-range: entry var(--enter, 0%) cover 26%;
@@ -989,7 +989,7 @@ td { color: var(--text-soft); }
       animation-timeline: view();
       animation-range: entry 0% cover 36%;
     }
-    .mock:focus-within, .download .shell:focus-within, .previewHead:focus-within {
+    .mock:focus-within, .previewHead:focus-within {
       animation: none;
     }
   }
