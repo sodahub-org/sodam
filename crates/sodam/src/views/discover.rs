@@ -19,7 +19,8 @@ pub(crate) fn discover_view(root: &Root, cx: &mut Context<Root>) -> AnyElement {
         return signed_out_state(root, cx);
     }
     // 当前队列正在使用或装载推荐流时，发现页直接显示这份推荐队列。
-    let feed_flow = root.live_discover_feed()
+    let feed_flow = root.initial_feed_failed()
+        || root.live_discover_feed()
         || matches!(root.switching_queue.as_ref(), Some(QueueOrigin::Feed));
     if feed_flow {
         if let Some(message) = &root.recommendation_error {
@@ -286,11 +287,7 @@ fn render_discovery(
     let liked_ids = root.liked_ids.clone();
     let covers = root.cover_store.paths_handle();
     let cover_mailbox = root.cover_mailbox.clone();
-    let current_track_id = if live_feed {
-        root.queue.current().map(|track| track.id.clone())
-    } else {
-        None
-    };
+    let current_index = live_feed.then(|| root.queue.index());
     let unplayable = root.unplayable.snapshot();
     // 缩略图只作下载失败时的后备；不要用列表的 160px 图片撑满整个横幅。
     let original = root.cover_store.original_path(&hero.cover);
@@ -673,7 +670,7 @@ fn render_discovery(
                 liked_ids.clone(),
                 covers.clone(),
                 cover_mailbox.clone(),
-                current_track_id.clone(),
+                (current_index == Some(track_index)).then(|| track.id.clone()),
                 unplayable.contains(&track.id),
             );
         }

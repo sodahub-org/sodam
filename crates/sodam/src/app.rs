@@ -558,7 +558,8 @@ pub struct Root {
     /// 以真正展示加载态/歌词的第一帧为起点，切歌取上一帧透明度，不把中间曲突然点亮。
     pub(crate) lyrics_fade_start: Option<std::time::Instant>,
     pub(crate) lyrics_opacity: f32,
-    pub(crate) can_seek_lyrics: bool,
+    /// 歌词可点击时记录该帧对应的引擎装载序号，同曲重播也会换序号。
+    pub(crate) lyrics_seek_load: Option<u64>,
     pub lyrics: Arc<Vec<LyricLine>>,
     /// 当前歌词的分类：正常歌词 / 纯音乐（无需歌词）/ 空。
     pub lyrics_kind: LyricsKind,
@@ -1172,7 +1173,7 @@ impl Root {
             outgoing_lyrics: None,
             lyrics_fade_start: None,
             lyrics_opacity: 0.0,
-            can_seek_lyrics: false,
+            lyrics_seek_load: None,
             lyrics: Arc::new(Vec::new()),
             lyrics_kind: LyricsKind::Empty,
             lyrics_track_id: String::new(),
@@ -2684,7 +2685,7 @@ impl Render for Root {
             // 续帧只看「在播」；外推位置还要求时长已知（`duration > 0`）。
             // 两个判定分开：接口没给时长的曲目也要让逐字亮光按帧推进，只是位置不外推。
             let mut playing = false;
-            self.can_seek_lyrics = false;
+            self.lyrics_seek_load = None;
             let position = if let Some(demo) = self.lyrics_demo_position {
                 demo
             } else {
@@ -2700,8 +2701,9 @@ impl Render for Root {
                 let now = frame_started;
                 let raw = snapshot.position_seconds;
                 let matches = self.lyrics_match_snapshot(&snapshot);
-                self.can_seek_lyrics =
-                    matches && self.pending_track.is_none() && snapshot.duration_seconds > 0.0;
+                self.lyrics_seek_load =
+                    (matches && self.pending_track.is_none() && snapshot.duration_seconds > 0.0)
+                        .then_some(snapshot.load_seq);
                 if !matches {
                     self.lyrics_position_anchor = None;
                     0.0

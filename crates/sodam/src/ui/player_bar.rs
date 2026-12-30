@@ -1158,11 +1158,9 @@ pub fn queue_drawer(root: &Root, cx: &mut Context<Root>, own_titlebar: bool) -> 
                                     move |event: &MouseDownEvent, _window, cx: &mut gpui::App| {
                                         let position = event.position;
                                         entity.update(cx, |root, cx| {
-                                            // 正在播放的曲目不弹菜单：它不能从队列移除
-                                            // （还挂在引擎上）。除了当前下标，还要拦「引擎仍在播
-                                            // 但下标已跳走」的 pending 窗口（收尾瞬间切歌）。
-                                            let engine_id = root.engine.snapshot().track_id;
-                                            if track_id == engine_id {
+                                            // 同一首歌可以排队多次。只保护当前项和切歌时仍挂在引擎上的旧曲。
+                                            if index == root.queue.index()
+                                                || (root.pending_track.is_some() && root.engine.snapshot().track_id == track_id) {
                                                 return;
                                             }
                                             root.queue_menu = Some((index, position));

@@ -529,8 +529,7 @@ impl Queue {
             let insert_at = self.index + 1;
             let inserted = tracks.len();
             self.tracks.splice(insert_at..insert_at, tracks);
-            // 插入点之后的曲目整体右移，轮次、历史和 redo 里的下标要跟着 +1，
-            // 否则它们会指向错位的歌（「下一首播放」在随机模式下会失效）。
+            // 插入点之后的曲目整体右移，轮次和历史里的下标要同步调整。
             let shift = |value: &mut usize| {
                 if *value >= insert_at {
                     *value += inserted;
@@ -538,17 +537,11 @@ impl Queue {
             };
             self.shuffle_round.iter_mut().for_each(shift);
             self.history.iter_mut().for_each(shift);
-            if let Some(redo) = self.redo {
-                if redo >= insert_at {
-                    self.redo = Some(redo + inserted);
-                }
-            }
-            // 「下一首播放」的语义：紧接着播新插入的这批，所以插到轮次最前。
+            // rewind 已把回退目标放回轮次，取消它的额外优先级即可保留原曲。
+            self.redo = None;
             if self.mode == PlayMode::Shuffle {
-                let front: Vec<usize> = (insert_at..insert_at + inserted).collect();
-                let mut combined = front;
-                combined.append(&mut self.shuffle_round);
-                self.shuffle_round = combined;
+                self.shuffle_round
+                    .splice(0..0, insert_at..insert_at + inserted);
             }
         }
         self.bump();
@@ -649,9 +642,18 @@ impl Queue {
         if index < self.tracks.len() {
             if self.mode == PlayMode::Shuffle && index != self.index {
                 self.history.push(self.index);
+                if self.redo == Some(index) {
+                    self.redo = None;
+                }
                 // 用户点了「接下来」里的某一首：它已经播了，必须从待播轮次里去掉，
                 // 否则 `advance` 会把它再播一次。
+                let had_round = !self.shuffle_round.is_empty();
                 self.shuffle_round.retain(|value| *value != index);
+                if had_round && self.shuffle_round.is_empty() {
+                    // 点播最后一项也要补齐下一轮。保留历史，上一首仍能回到点播前的曲目。
+                    self.index = index;
+                    self.prepare_shuffle_round();
+                }
             }
             self.index = index;
         }
@@ -743,14 +745,37 @@ mod tests {
     }
 
     #[test]
-    fn insert_next_shifts_redo_after_insertion_point() {
-        let mut queue = Queue::new(tracks(3));
+    fn insert_next_after_rewind_takes_priority_and_keeps_the_return_track() {
+        let mut queue = Queue::new(tracks(4));
         queue.mode = PlayMode::Shuffle;
-        queue.redo = Some(2);
+        queue.prepare_shuffle_round();
+        queue.jump(2);
+        queue.rewind();
+        assert_eq!(queue.redo, Some(2));
+        queue.insert_next(tracks(6).split_off(4));
 
-        queue.insert_next(tracks(1));
+        // 两首插到 0 后，原来的 2 右移到 4，仍应排在两首新歌后面。
+        assert_eq!(&queue.upcoming()[..3], &[1, 2, 4]);
+        assert_eq!(queue.next_playable(|_| false), Some(1));
+        let mut automatic = queue.clone();
+        for id in ["4", "5", "2"] {
+            assert_eq!(queue.advance().unwrap().id, id);
+            assert_eq!(automatic.advance_playable(|_| false).unwrap().id, id);
+        }
+    }
 
-        assert_eq!(queue.redo, Some(3));
+    #[test]
+    fn explicit_jump_to_redo_does_not_repeat_the_current_song() {
+        let mut queue = Queue::new(tracks(4));
+        queue.mode = PlayMode::Shuffle;
+        queue.prepare_shuffle_round();
+        queue.rewind();
+        queue.jump(0);
+        let expected = queue.upcoming()[0];
+        assert_ne!(expected, queue.index());
+        assert_eq!(queue.next_playable(|_| false), Some(expected));
+        queue.advance();
+        assert_eq!(queue.index(), expected);
     }
 
     #[test]
@@ -1059,6 +1084,16 @@ mod tests {
             );
             queue.advance();
         }
+    }
+
+    #[test]
+    fn jumping_to_last_shuffle_entry_prepares_the_next_round() {
+        let mut queue = Queue::new(tracks(2));
+        queue.mode = PlayMode::Shuffle;
+        queue.prepare_shuffle_round();
+        queue.jump(1);
+        assert_eq!(queue.upcoming(), vec![0]);
+        assert_eq!(queue.advance().unwrap().id, "0");
     }
 
     #[test]

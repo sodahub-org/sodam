@@ -756,6 +756,13 @@ pub fn nav_row() -> Pixels {
     px(size::NAV_ROW)
 }
 
+/// 窗口渲染和调色板测试都会改写进程共享的主题及封面色。持锁到最后一帧结束。
+#[cfg(test)]
+pub(crate) fn theme_lock() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    LOCK.lock().unwrap_or_else(|err| err.into_inner())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -773,15 +780,6 @@ mod tests {
             - space::XS
             - sidebar::DOT;
         assert!(text_width >= 6.0 * sidebar::NAV_FONT);
-    }
-
-    /// 主题是进程级全局状态（`CURRENT_THEME` / `AMBIENT_HUE`），依赖它的测试共用这把锁串行
-    /// 执行：一个测试切主题（如 WCAG 测试遍历 Light/Dark）时，另一个测试
-    /// 可能正在按当时主题读色值，读到一半被换主题会间歇性失败
-    /// （PR #348 审查意见：Rust 测试默认并行跑）。
-    fn theme_lock() -> &'static std::sync::Mutex<()> {
-        static LOCK: std::sync::OnceLock<std::sync::Mutex<()>> = std::sync::OnceLock::new();
-        LOCK.get_or_init(|| std::sync::Mutex::new(()))
     }
 
     /// 相对亮度（WCAG），用来比较两种颜色在感知上的"重量"。
@@ -804,7 +802,7 @@ mod tests {
     /// 一致性由调用点保证；这里守住两者的**层级差**。
     #[test]
     fn dimmed_color_is_weaker_than_lit() {
-        let _guard = theme_lock().lock().unwrap_or_else(|err| err.into_inner());
+        let _guard = theme_lock();
         // 视图里两者都取 `lyric_dim()`，这里直接验证它与 `accent` 的层级关系：
         // 未点亮必须比已唱到更弱，且差距足够看得出来。
         let dim = luminance(lyric_dim());
@@ -820,7 +818,7 @@ mod tests {
     /// 未点亮色必须能与纯背景区分开，否则歌词读不清。
     #[test]
     fn dimmed_lyric_stays_readable() {
-        let _guard = theme_lock().lock().unwrap_or_else(|err| err.into_inner());
+        let _guard = theme_lock();
         let (_, _, lightness) = rgba_to_hsl(lyric_dim());
         if is_dark() {
             assert!(lightness > 0.20, "深色主题下未点亮色太暗：{}", lightness);
@@ -842,7 +840,7 @@ mod tests {
     /// （4.5:1），防止日后调色回退（见 `text_muted` / `text_faint` 注释）。
     #[test]
     fn muted_and_faint_meet_wcag_aa_on_both_backgrounds() {
-        let _guard = theme_lock().lock().unwrap_or_else(|err| err.into_inner());
+        let _guard = theme_lock();
         for theme in [ThemeKind::Dark, ThemeKind::Light] {
             set_theme(theme);
             let background = bg();
@@ -873,7 +871,7 @@ mod tests {
             "请同步客户端和 Web 的标志色相：{logo_hue}°"
         );
         assert_eq!(ambient_hue(pack_ambient(Some((130, 130, 130)))), LOGO_HUE);
-        let _guard = theme_lock().lock().unwrap_or_else(|err| err.into_inner());
+        let _guard = theme_lock();
         set_ambient_rgb(None);
         for theme in [ThemeKind::Light, ThemeKind::Dark] {
             set_theme(theme);
@@ -894,7 +892,7 @@ mod tests {
     /// 任意封面色相（含浅色主题的黄绿系）下强调色、主色前景与歌词层级都不破线。
     #[test]
     fn accent_and_lyrics_stay_readable_for_any_ambient_hue() {
-        let _guard = theme_lock().lock().unwrap_or_else(|err| err.into_inner());
+        let _guard = theme_lock();
         let samples = [
             None,
             Some((30, 20, 10)),   // 低饱和：按未取色处理

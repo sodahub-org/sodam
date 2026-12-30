@@ -78,6 +78,8 @@ pub struct PlayReporter {
     was_audible: bool,
     /// 换身份后的观察闸门：到点前喂来的曲目都可能是排队旧装载写回的残留。
     gate: Option<IdentityGate>,
+    /// 热换号保留声音时，旧账号已经提交给引擎的装载不能计入新账号。
+    ignore_through_load: Option<u64>,
     /// 是否真的发网络请求（单测里关掉，避免真发埋点）。
     emit: bool,
     /// 单测用：每次上报结束记一笔（是不是暂停, 时长），用来断言上报口径。
@@ -99,6 +101,7 @@ impl PlayReporter {
             #[cfg(test)]
             ended: Vec::new(),
             gate: None,
+            ignore_through_load: None,
             emit: true,
         }
     }
@@ -130,6 +133,20 @@ impl PlayReporter {
     /// 快照里的 `forget_seq` 才追到它，到点前喂来的曲目一律忽略。两个计数
     /// 必须一一对应——命令要是可能被丢掉，闸门会提前开。
     pub fn reset_identity(&mut self, settings: Settings, forget_seq_target: u64) {
+        self.clear_identity(settings);
+        self.gate = Some(IdentityGate {
+            until_forget_seq: forget_seq_target,
+            deadline: Instant::now() + IDENTITY_GATE_TIMEOUT,
+        });
+    }
+
+    /// 热换号不停止当前播放。等新账号的第一首装载完成再开始上报。
+    pub fn reset_while_playing(&mut self, settings: Settings, last_load: u64) {
+        self.clear_identity(settings);
+        self.ignore_through_load = Some(last_load);
+    }
+
+    fn clear_identity(&mut self, settings: Settings) {
         self.identity = identity_for(&settings);
         self.settings = settings;
         self.current = None;
@@ -137,10 +154,8 @@ impl PlayReporter {
         self.was_playing = false;
         self.was_audible = false;
         self.last_observe = Instant::now();
-        self.gate = Some(IdentityGate {
-            until_forget_seq: forget_seq_target,
-            deadline: Instant::now() + IDENTITY_GATE_TIMEOUT,
-        });
+        self.gate = None;
+        self.ignore_through_load = None;
     }
 
     /// 喂一拍播放快照（UI 心跳热档 200ms、空闲档 1s）。
@@ -155,6 +170,13 @@ impl PlayReporter {
             .as_millis()
             .min(MAX_TICK_MS as u128) as i64;
         self.last_observe = now;
+
+        if let Some(last_load) = self.ignore_through_load {
+            if snapshot.load_seq <= last_load {
+                return;
+            }
+            self.ignore_through_load = None;
+        }
 
         // 0) 换身份后的观察闸门：等引擎确认 Stop 落地（`forget_seq` 到位）再收曲。
         //    到点前快照里的曲目都可能是排队旧装载写回的残留；空拍也证明不了
@@ -691,6 +713,31 @@ mod tests {
         assert!(!text.contains("FP-MUST-NOT-LEAK"));
         assert!(!text.contains("user_id"));
         assert!(!text.contains("device_id"));
+    }
+
+    #[test]
+    fn hot_switch_ignores_retained_and_already_queued_audio() {
+        let mut reporter = PlayReporter::silent(Settings::default());
+        let start = Instant::now();
+        for (tick, id) in ["first", "first", "old", "old"].into_iter().enumerate() {
+            reporter.observe_at(
+                &snapshot(id, 1.0, true),
+                start + Duration::from_secs(tick as u64),
+            );
+        }
+        assert!(!reporter.played_media().is_empty());
+        reporter.reset_while_playing(Settings::default(), 4);
+        assert!(reporter.played_media().is_empty());
+        for seq in [3, 4, 4] {
+            let mut old = snapshot("old", 30.0, true);
+            old.load_seq = seq;
+            reporter.observe(&old);
+            assert!(reporter.current.is_none());
+        }
+        let mut new = snapshot("new", 0.0, true);
+        new.load_seq = 5;
+        reporter.observe(&new);
+        assert_eq!(reporter.current.unwrap().track_id, "new");
     }
 
     #[test]

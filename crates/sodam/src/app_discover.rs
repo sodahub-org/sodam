@@ -80,6 +80,7 @@ impl Root {
         self.discover_request_seq = self.discover_request_seq.wrapping_add(1);
         self.discover_tracks = Default::default();
         self.discover_source = None;
+        self.recommendation = None;
         self.loading_discover = false;
         self.loading_more_discover = false;
         self.discover_page_feed_seq = None;
@@ -91,6 +92,12 @@ impl Root {
             ..Default::default()
         };
         self.discover_list.reset(0);
+    }
+
+    pub(crate) fn initial_feed_failed(&self) -> bool {
+        self.queue_origin == QueueOrigin::None
+            && self.queue.is_empty()
+            && self.recommendation_error.is_some()
     }
 
     pub(crate) fn live_discover_feed(&self) -> bool {

@@ -423,7 +423,7 @@ fn lyric_rows<'a>(
     position: f64,
     queue_open: bool,
     stacked: bool,
-    seekable: bool,
+    seek_load: Option<u64>,
     outgoing: bool,
     cx: &'a Context<Root>,
 ) -> impl Iterator<Item = AnyElement> + 'a {
@@ -450,7 +450,7 @@ fn lyric_rows<'a>(
         };
         // 点击歌词句定位到该句起点；直接用秒数，避免 f32 比例换算
         // 在句首边界向下舍入后高亮成上一句。
-        let seek_seconds = seekable.then(|| line.start_seconds());
+        let seek_target = seek_load.map(|seq| (seq, line.start_seconds()));
         let (font_size, weight) = reveal.typography(queue_open);
         div()
             .id((
@@ -470,13 +470,13 @@ fn lyric_rows<'a>(
             .when(stacked, |this| this.text_center())
             .py(px(LYRIC_ROW_GAP / 2.0))
             .rounded(px(theme::radius::ROW))
-            .when(seek_seconds.is_some(), |this| {
+            .when(seek_target.is_some(), |this| {
                 this.cursor_pointer()
                     .hover(|style| style.bg(theme::accent().opacity(0.045)))
             })
-            .when_some(seek_seconds, |this, seconds| {
+            .when_some(seek_target, |this, (seq, seconds)| {
                 this.on_click(cx.listener(move |root, _event: &ClickEvent, _window, cx| {
-                    root.seek_seconds(seconds);
+                    root.seek_lyric(seq, seconds);
                     cx.notify();
                 }))
             })
@@ -605,7 +605,7 @@ pub(crate) fn lyrics_view(
                     root.lyrics_position_seconds,
                     root.queue_open,
                     stacked,
-                    root.can_seek_lyrics,
+                    root.lyrics_seek_load,
                     false,
                     cx,
                 ))
@@ -851,7 +851,7 @@ pub(crate) fn lyrics_view(
                         old.position,
                         root.queue_open,
                         stacked,
-                        false,
+                        None,
                         true,
                         cx,
                     )),

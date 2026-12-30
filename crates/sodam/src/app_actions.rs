@@ -1512,18 +1512,25 @@ impl Root {
         self.lyrics_position_anchor = None;
     }
 
-    /// 按秒跳转（歌词点击等场景直接给原始时间，避免经 f32 比例往返丢精度）。
-    pub fn seek_seconds(&mut self, seconds: f64) {
-        if !seconds.is_finite() {
+    /// 歌词行只能定位渲染它的那次装载。切歌到下一帧之间仍可能收到旧行的点击。
+    pub(crate) fn seek_lyric(&mut self, load_seq: u64, seconds: f64) {
+        if self.lyrics_seek_load != Some(load_seq)
+            || self.switching_queue.is_some()
+            || self.pending_track.is_some()
+            || self.pending_engine_load.is_some()
+            || !self
+                .queue
+                .current()
+                .is_some_and(|track| track.id == self.lyrics_track_id)
+        {
             return;
         }
-        let snapshot = self.engine.snapshot();
-        if snapshot.duration_seconds <= 0.0 {
-            return;
+        if self
+            .engine
+            .seek_for_track(&self.lyrics_track_id, load_seq, seconds)
+        {
+            self.lyrics_position_anchor = None;
         }
-        let target = seconds.clamp(0.0, snapshot.duration_seconds);
-        self.engine.seek(target);
-        self.lyrics_position_anchor = None;
     }
 
     /// 设置音量（0.0~1.0）。
@@ -2916,7 +2923,7 @@ impl Root {
         self.lyrics_position_anchor = None;
         self.lyrics_position_seconds = 0.0;
         self.lyrics_active = None;
-        self.can_seek_lyrics = false;
+        self.lyrics_seek_load = None;
         self.lyrics_scroll = gpui::ScrollHandle::new();
     }
 
@@ -3759,7 +3766,7 @@ impl Root {
     fn ensure_discover_loaded(&mut self, cx: &mut Context<Self>) {
         self.prepare_carousel(cx);
         // 仅复用当前登录身份启动的推荐队列，热换号保留的旧队列只用于播放。
-        if self.live_discover_feed() {
+        if self.live_discover_feed() || self.initial_feed_failed() {
             return;
         }
         if self.switching_queue.is_some() || self.loading_discover {
@@ -3895,7 +3902,7 @@ impl Root {
     }
 
     pub(crate) fn retry_recommendation_or_discover(&mut self, cx: &mut Context<Self>) {
-        if self.live_discover_feed() {
+        if self.live_discover_feed() || self.initial_feed_failed() {
             self.retry_recommendation(cx);
             return;
         }
@@ -3922,12 +3929,7 @@ impl Root {
         label: &str,
         cx: &mut Context<Self>,
     ) -> u64 {
-        // 推荐流没有播放模式（按钮也不显示），统一按列表循环推进，
-        // 避免上一张歌单留下的单曲循环让流停在同一首。
-        if origin.is_feed_like() {
-            self.queue.mode = sodam_core::queue::PlayMode::ListLoop;
-            self.queue.reset_shuffle_round();
-        }
+        // 在装载成功后再应用新来源的播放模式，取消时保留原队列和随机轮次。
         self.queue_switch_seq = self.queue_switch_seq.wrapping_add(1);
         let switch_seq = self.queue_switch_seq;
         self.switching_queue = Some(origin.clone());
@@ -4532,6 +4534,9 @@ impl Root {
         cx: &mut Context<Self>,
     ) {
         self.queue.replace(tracks, 0);
+        if origin.is_feed_like() {
+            self.queue.mode = PlayMode::ListLoop;
+        }
         self.played_history.clear();
         self.playback_error = None;
         self.new_playback_round();
@@ -6350,7 +6355,7 @@ impl Root {
 
     /// 播放 / 暂停：引擎没装载当前曲目时先装载，否则只切换播放状态。
     pub fn toggle_play(&mut self, cx: &mut Context<Self>) {
-        if self.pending_track.is_some() {
+        if self.switching_queue.is_some() || self.pending_track.is_some() {
             return;
         }
         let snapshot = self.engine.snapshot();
@@ -6765,7 +6770,9 @@ impl Root {
 
     /// 用户点了下一首（按钮 / 快捷键 / 媒体键）：算主动播放，自动路径见 [`Self::advance_next`]。
     pub fn next_track(&mut self, cx: &mut Context<Self>) {
-        self.advance_next(true, cx);
+        if self.switching_queue.is_none() {
+            self.advance_next(true, cx);
+        }
     }
 
     /// 推进到下一首。`user_initiated` 区分用户按钮与自动路径（播完重播、
@@ -6781,6 +6788,9 @@ impl Root {
 
     /// 用户点了上一首：同样算主动播放。
     pub fn prev_track(&mut self, cx: &mut Context<Self>) {
+        if self.switching_queue.is_some() {
+            return;
+        }
         self.drop_progress_preview();
         self.queue.rewind();
         self.sync_queue_cache();
@@ -6975,12 +6985,20 @@ impl Root {
                 None => self.session = Some(Session::new(&incoming)),
             }
         }
-        self.play_reporter.apply_settings(incoming.clone());
+        if !cookie_changed {
+            self.play_reporter.apply_settings(incoming.clone());
+        }
         // Cookie 变了就是换了身份：旧身份的结论全部作废，账号与「我喜欢的」按新身份刷新。
         if cookie_changed {
             if incoming.cookie.trim().is_empty() {
                 self.clear_identity_state(&old.cookie, cx);
             } else {
+                // 推荐请求会立即读取 played_media，必须先清掉旧身份的历史和当前播放。
+                let last_load = self
+                    .pending_engine_load
+                    .unwrap_or_else(|| self.engine.snapshot().load_seq);
+                self.play_reporter
+                    .reset_while_playing(incoming.clone(), last_load);
                 // 换号但保留当前播放：队列不清，可在飞的歌单 / 电台装载必须作废。
                 // 不推这一格的话，旧账号的装载回来照样认领得到，把旧队列顶掉。
                 self.abandon_queue_switch();
@@ -9614,6 +9632,7 @@ mod queue_switch_callback_tests {
 
     fn open_root(cx: &mut TestAppContext) -> gpui::Entity<Root> {
         write_sandbox_config();
+        let _theme = theme::theme_lock();
         // 不接真实音频设备：Windows 上 cpal 的 COM 初始化/析构撞车会让整个测试
         // 进程崩掉（STATUS_ACCESS_VIOLATION）。生产构造走 `Root::new`。
         let root = cx.new(|cx| {
@@ -9759,6 +9778,7 @@ mod queue_switch_callback_tests {
     async fn search_padding_handles_pointer_selection(cx: &mut TestAppContext) {
         use gpui::{point, px, MouseButton, MouseDownEvent};
         write_sandbox_config();
+        let _theme = theme::theme_lock();
         let (root, mut window) = cx.add_window_view(|_, cx| {
             let mut root = Root::build(
                 cx,
@@ -9836,6 +9856,31 @@ mod queue_switch_callback_tests {
             assert_eq!(root.nav, Nav::Home);
             assert_eq!(root.queue_origin, QueueOrigin::Playlist("p".into()));
             assert_eq!(root.queue.current().unwrap().id, "mine");
+        });
+    }
+
+    #[gpui::test]
+    async fn pending_feed_does_not_mutate_or_restart_the_previous_playlist(
+        cx: &mut TestAppContext,
+    ) {
+        let root = open_root(cx);
+        cx.update_entity(&root, |root, cx| {
+            root.queue
+                .replace(vec![track("a"), track("b"), track("c")], 0);
+            root.queue_origin = QueueOrigin::Playlist("p".into());
+            root.queue.mode = PlayMode::Shuffle;
+            root.queue.prepare_shuffle_round();
+            let upcoming = root.queue.upcoming();
+            root.begin_queue_switch(QueueOrigin::FeedMode("fresh".into()), "Fresh", cx);
+            let seq = root.play_seq;
+            root.toggle_play(cx);
+            root.next_track(cx);
+            root.prev_track(cx);
+            assert_eq!(seq, root.play_seq);
+            assert_eq!(root.queue.index(), 0);
+            root.activate_recommendation(cx);
+            assert_eq!(root.queue.mode, PlayMode::Shuffle);
+            assert_eq!(root.queue.upcoming(), upcoming);
         });
     }
 
@@ -9919,6 +9964,7 @@ mod queue_switch_callback_tests {
             root.queue.replace(vec![track("old")], 0);
             root.queue_origin = QueueOrigin::Feed;
             root.playing = true;
+            root.recommendation = Some(RecommendationSource::new());
             root.discover_tracks = Arc::new(vec![track("stale")]);
             root.discover_source = Some(RecommendationSource::new());
             root.loading_discover = true;
@@ -9929,6 +9975,7 @@ mod queue_switch_callback_tests {
             assert_ne!(seq, root.discover_request_seq);
             assert!(!root.live_discover_feed());
             assert!(root.discover_tracks.is_empty() && root.discover_source.is_none());
+            assert!(root.recommendation.is_none());
             assert!(
                 !root.loading_discover
                     && !root.loading_more_discover
@@ -10676,9 +10723,13 @@ mod queue_switch_callback_tests {
             r#"{"signer_url":"http://127.0.0.1:1","cookie":"","eq":{"enabled":true,"preset":"rock","bands":[0,0,0,0,0,0,0,0,0,0]}}"#,
         )
         .unwrap();
-        let root =
-            cx.new(|cx| Root::build(cx, path, sodam_core::audio::PlaybackEngine::with_no_device));
-        theme::set_theme(ThemeKind::Dark);
+        let root = {
+            let _theme = theme::theme_lock();
+            let root = cx
+                .new(|cx| Root::build(cx, path, sodam_core::audio::PlaybackEngine::with_no_device));
+            theme::set_theme(ThemeKind::Dark);
+            root
+        };
         cx.update_entity(&root, |root, _cx| {
             let (enabled, gains) = root.engine.eq_control_params();
             assert!(enabled, "启动时要把 enabled 推给引擎");
@@ -10850,14 +10901,18 @@ mod queue_switch_callback_tests {
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("config.json");
         std::fs::write(&path, r#"{"signer_url":"http://127.0.0.1:1","cookie":""}"#).unwrap();
-        let root = cx.new(|cx| {
-            Root::build(
-                cx,
-                path.clone(),
-                sodam_core::audio::PlaybackEngine::with_no_device,
-            )
-        });
-        theme::set_theme(ThemeKind::Dark);
+        let root = {
+            let _theme = theme::theme_lock();
+            let root = cx.new(|cx| {
+                Root::build(
+                    cx,
+                    path.clone(),
+                    sodam_core::audio::PlaybackEngine::with_no_device,
+                )
+            });
+            theme::set_theme(ThemeKind::Dark);
+            root
+        };
         cx.update_entity(&root, |root, _cx| {
             slider_test_bounds(&root.eq_bounds, 0.0, 100.0, 300.0, 180.0);
             enable_rock_eq(root);
