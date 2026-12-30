@@ -2,6 +2,110 @@
 
 use super::*;
 use crate::ui::middle_drag::DragTarget;
+use sodam_core::models::SceneItem;
+
+const COLLAPSED_COUNT: usize = 12;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Filter {
+    All,
+    Mood,
+    Activity,
+    Genre,
+    Language,
+}
+
+impl Filter {
+    fn includes(self, id: &str) -> bool {
+        let kind = match id.strip_prefix("scene_mode_").unwrap_or(id) {
+            "emo" | "happy" | "breakup" | "drunk" | "sweet_girl" | "calm" | "lucky" | "chill"
+            | "lying_flat" | "heal" | "nostalgic" | "love_song" => Self::Mood,
+            "car_mode" | "commute" | "bath" | "bedtime" | "beach" | "clean_up" | "fish"
+            | "focus" | "game" | "get_up" | "library" | "night_time" | "rain" | "sport"
+            | "travel" | "child" | "ktv" => Self::Activity,
+            "rap" | "rnb" | "folk" | "dj" | "rock" | "electronic" | "classic" | "chinese_style"
+            | "country" | "slow_motion" | "non_vocal" => Self::Genre,
+            "english" | "jpop" | "kpop" | "cantonese" => Self::Language,
+            _ => Self::All,
+        };
+        self == Self::All || self == kind
+    }
+}
+
+pub(crate) fn can_expand(root: &Root) -> bool {
+    root.scene_filter == Filter::All && root.scenes.len() > COLLAPSED_COUNT
+}
+
+pub(crate) fn visible_modes(root: &Root) -> impl Iterator<Item = &SceneItem> {
+    let limit = if can_expand(root) && !root.scene_modes_expanded {
+        COLLAPSED_COUNT
+    } else {
+        root.scenes.len()
+    };
+    root.scenes
+        .iter()
+        .filter(|s| root.scene_filter.includes(&s.sub_queue_type))
+        .take(limit)
+}
+
+fn filters(root: &Root, cx: &mut Context<Root>) -> AnyElement {
+    let choices = [
+        (Filter::All, root.tr("全部")),
+        (Filter::Mood, root.tr("心情")),
+        (Filter::Activity, root.tr("场景")),
+        (Filter::Genre, root.tr("曲风")),
+        (Filter::Language, root.tr("语言")),
+    ];
+    div()
+        .flex()
+        .flex_none()
+        .flex_wrap()
+        .gap(px(theme::space::SM))
+        .children(
+            choices
+                .into_iter()
+                .enumerate()
+                .filter(|(_, (filter, _))| {
+                    *filter == Filter::All
+                        || root
+                            .scenes
+                            .iter()
+                            .any(|s| filter.includes(&s.sub_queue_type))
+                })
+                .map(|(idx, (filter, label))| {
+                    let active = root.scene_filter == filter;
+                    div()
+                        .id(("scene-filter", idx))
+                        .flex()
+                        .items_center()
+                        .h(px(theme::size::CONTROL_SM))
+                        .px(px(theme::space::MD))
+                        .rounded_full()
+                        .cursor_pointer()
+                        .text_size(theme::Text::Small.size())
+                        .text_color(if active {
+                            theme::accent()
+                        } else {
+                            theme::text_muted()
+                        })
+                        .bg(if active {
+                            theme::accent_soft()
+                        } else {
+                            theme::surface()
+                        })
+                        .hover(|s| s.text_color(theme::accent()))
+                        .on_click(cx.listener(move |root, _, _, cx| {
+                            root.scene_filter = filter;
+                            root.scene_modes_expanded = false;
+                            root.finish_middle_drag_for(DragTarget::Scenes);
+                            root.scenes_list.scroll_to_reveal_item(0);
+                            cx.notify();
+                        }))
+                        .child(label)
+                }),
+        )
+        .into_any_element()
+}
 
 /// 探索卡封面边长，初版就定的尺寸，没有设计依据；歌单 / 收藏卡片走 theme::size::CARD_COVER，别顺手改成一致。
 const EXPLORE_COVER: f32 = 148.0;
@@ -16,7 +120,10 @@ const CARD_ROW_H: f32 = EXPLORE_COVER + theme::space::SM * 4.0 + CARD_TEXT_H;
 
 /// 听歌模式页：常用模式 + 探索歌单，使用变高虚拟列表只渲染可视行。
 pub(crate) fn scenes_view(root: &Root, cx: &mut Context<Root>) -> AnyElement {
-    let scenes = root.scenes.clone();
+    let scenes: Vec<_> = visible_modes(root).cloned().collect();
+    let expand = can_expand(root);
+    let expanded = root.scene_modes_expanded;
+    let total = root.scenes.len();
     let language = root.language;
     let scene_texts: std::sync::Arc<Vec<String>> = std::sync::Arc::new(
         scenes
@@ -32,6 +139,11 @@ pub(crate) fn scenes_view(root: &Root, cx: &mut Context<Root>) -> AnyElement {
         .as_ref()
         .and_then(|source| source.scene.as_ref())
         .map(|scene| scene.sub_queue_type.clone());
+    let selected_label = root
+        .recommendation
+        .as_ref()
+        .and_then(|source| source.scene.as_ref())
+        .map(|scene| root.scene_display_text(&scene.sub_queue_type, &scene.text));
     let refresh_failed = root.scene_modes_refresh_failed;
     let loading_cards = root.loading_scene_cards;
     let cards_failed = root.scene_cards_failed;
@@ -39,7 +151,7 @@ pub(crate) fn scenes_view(root: &Root, cx: &mut Context<Root>) -> AnyElement {
     let entity = cx.entity();
     let common_columns = root.scenes_common_columns.max(1);
     let card_columns = root.scenes_card_columns.max(1);
-    let common_rows = scenes.len().div_ceil(common_columns).max(1);
+    let common_rows = scenes.len().div_ceil(common_columns);
     let card_rows = cards.len().div_ceil(card_columns).max(1);
     let width_slot = root.scenes_width.clone();
 
@@ -47,45 +159,75 @@ pub(crate) fn scenes_view(root: &Root, cx: &mut Context<Root>) -> AnyElement {
     let list = gpui::list(root.scenes_list.clone(), move |index, _window, _cx| {
         // Header: 常用模式
         if index == 0 {
+            let status_text = match selected_label.clone() {
+                Some(label) => language.textf("当前 · {}", &[label]),
+                None => language.text("选择模式，切换推荐队列").to_string(),
+            };
             let mut header = div()
                 .w_full()
-                .h(px(44.0))
+                .h(px(theme::size::CONTROL_SM + theme::space::MD))
                 .flex()
                 .flex_row()
-                .items_end()
+                .items_center()
                 .justify_between()
+                .gap(px(theme::space::SM))
                 .pb(px(theme::space::MD))
                 .child(section_title(language.text("常用模式")));
+            let mut side = div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_end()
+                .gap(px(theme::space::SM))
+                .min_w(px(0.0))
+                .child(
+                    div()
+                        .min_w(px(0.0))
+                        .truncate()
+                        .text_size(theme::Text::Small.size())
+                        .text_color(theme::text_muted())
+                        .child(status_text),
+                );
             if refresh_failed {
-                header = header.child(scene_modes_retry_pill(
+                side = side.child(scene_modes_retry_pill(
                     "retry-scene-modes-stale",
                     language,
                     entity.clone(),
                 ));
             }
+            header = header.child(side);
             header.into_any_element()
         }
         // 常用模式虚拟网格行
         else if index <= common_rows {
             let row = index - 1;
-            // 页面级没有加载态，也没有空态：进页就装了种子或快照，列表不会是空的。
+            // 显式等宽列让末行和完整行共享列宽，不依赖空占位的内边距。
             let mut row_element = div()
                 .id(("scene-mode-row", row))
                 .w_full()
-                .flex()
-                .flex_row()
+                .grid()
+                .grid_cols(common_columns as u16)
                 .gap(px(theme::space::MD))
-                .h(px(theme::size::CONTROL + 20.0));
+                .h(px(theme::size::MODE_ROW + theme::space::SM))
+                .pb(px(theme::space::SM));
 
             for column in 0..common_columns {
                 let Some(scene) = scenes.get(row * common_columns + column) else {
-                    row_element = row_element.child(div().flex_1().min_w(px(0.0)));
-                    continue;
+                    break;
                 };
                 let selected = selected_scene
                     .as_ref()
                     .is_some_and(|selected| selected == &scene.sub_queue_type);
                 let click_scene = scene.clone();
+                let label = scene_texts
+                    .get(row * common_columns + column)
+                    .cloned()
+                    .unwrap_or_else(|| scene.text.clone());
+                let hover_bg = if selected {
+                    theme::accent_soft()
+                } else {
+                    theme::surface_hover()
+                };
                 row_element = row_element.child(
                     div()
                         .id(gpui::ElementId::Name(
@@ -94,13 +236,17 @@ pub(crate) fn scenes_view(root: &Root, cx: &mut Context<Root>) -> AnyElement {
                         .flex()
                         .flex_row()
                         .items_center()
-                        .gap(px(theme::space::SM))
-                        .flex_1()
+                        .gap(px(theme::space::MD))
+                        .w_full()
                         .min_w(px(0.0))
-                        .h(px(theme::size::CONTROL + 12.0))
+                        .h(px(theme::size::MODE_ROW))
                         .px(px(theme::space::MD))
                         .rounded(px(theme::radius::CARD))
-                        .bg(theme::surface_elevated())
+                        .bg(if selected {
+                            theme::accent_soft()
+                        } else {
+                            theme::surface_elevated()
+                        })
                         .border_1()
                         .border_color(if selected {
                             theme::accent()
@@ -108,7 +254,7 @@ pub(crate) fn scenes_view(root: &Root, cx: &mut Context<Root>) -> AnyElement {
                             theme::border()
                         })
                         .cursor_pointer()
-                        .hover(|style| style.bg(theme::surface_hover()))
+                        .hover(move |style| style.bg(hover_bg))
                         .on_click({
                             let entity = entity.clone();
                             move |_event: &ClickEvent, _window, cx: &mut gpui::App| {
@@ -117,35 +263,87 @@ pub(crate) fn scenes_view(root: &Root, cx: &mut Context<Root>) -> AnyElement {
                                 });
                             }
                         })
-                        .child(scene_image(&scene.sub_queue_type, 24.0))
+                        .child(scene_image(&scene.sub_queue_type, theme::ICON_XL))
                         .child(
                             div()
                                 .min_w(px(0.0))
+                                .flex_1()
                                 .truncate()
                                 .text_size(theme::Text::Body.size())
-                                .text_color(theme::text())
-                                .child(
-                                    scene_texts
-                                        .get(row * common_columns + column)
-                                        .cloned()
-                                        .unwrap_or_else(|| scene.text.clone()),
-                                ),
-                        ),
+                                .font_weight(if selected {
+                                    gpui::FontWeight::SEMIBOLD
+                                } else {
+                                    gpui::FontWeight::NORMAL
+                                })
+                                .text_color(if selected {
+                                    theme::accent()
+                                } else {
+                                    theme::text()
+                                })
+                                .child(label),
+                        )
+                        .when(selected, |this| {
+                            this.child(
+                                div()
+                                    .flex_none()
+                                    .size(px(6.0))
+                                    .rounded_full()
+                                    .bg(theme::accent()),
+                            )
+                        }),
                 );
             }
             row_element.into_any_element()
         } else {
             let mut index = index - common_rows - 1;
+            if expand {
+                if index == 0 {
+                    let label = if expanded {
+                        language.text("收起模式").to_owned()
+                    } else {
+                        language.textf("展开全部 {} 个模式", &[total.to_string()])
+                    };
+                    let entity = entity.clone();
+                    return div()
+                        .w_full()
+                        .flex()
+                        .justify_center()
+                        .pb(px(theme::space::MD))
+                        .child(compact_retry_pill("expand-scene-modes", label).on_click(
+                            move |_, _, cx| {
+                                entity.update(cx, |root, cx| {
+                                    root.scene_modes_expanded = !expanded;
+                                    root.finish_middle_drag_for(DragTarget::Scenes);
+                                    if expanded {
+                                        root.scenes_list.scroll_to_reveal_item(0);
+                                    }
+                                    cx.notify();
+                                });
+                            },
+                        ))
+                        .into_any_element();
+                }
+                index -= 1;
+            }
 
             // Header: 探索更多新模式
             if index == 0 {
                 return div()
                     .w_full()
-                    .h(px(44.0))
+                    .h(px(theme::size::CONTROL_SM + theme::space::MD))
                     .flex()
-                    .items_end()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(theme::space::SM))
                     .pb(px(theme::space::MD))
                     .child(section_title(language.text("探索更多新模式")))
+                    .child(
+                        div()
+                            .text_size(theme::Text::Small.size())
+                            .text_color(theme::text_muted())
+                            .child(language.text("精选歌单")),
+                    )
                     .into_any_element();
             }
             index -= 1;
@@ -181,16 +379,15 @@ pub(crate) fn scenes_view(root: &Root, cx: &mut Context<Root>) -> AnyElement {
                 let mut row_element = div()
                     .id(("scene-card-row", row))
                     .w_full()
-                    .flex()
-                    .flex_row()
+                    .grid()
+                    .grid_cols(card_columns as u16)
                     .items_start()
                     .gap(px(theme::space::LG))
                     .h(px(CARD_ROW_H));
 
                 for column in 0..card_columns {
                     let Some(card) = cards.get(row * card_columns + column) else {
-                        row_element = row_element.child(div().flex_1().min_w(px(0.0)));
-                        continue;
+                        break;
                     };
                     let url = &card.playlist.cover;
                     let lookup = covers.lookup(url);
@@ -212,13 +409,10 @@ pub(crate) fn scenes_view(root: &Root, cx: &mut Context<Root>) -> AnyElement {
                             .flex_col()
                             .items_center()
                             .gap(px(theme::space::SM))
-                            .flex_1()
+                            .w_full()
                             .min_w(px(0.0))
                             .p(px(theme::space::SM))
                             .rounded(px(theme::radius::CARD))
-                            .bg(theme::surface_elevated())
-                            .border_1()
-                            .border_color(theme::border())
                             .cursor_pointer()
                             .hover(|style| style.bg(theme::surface_hover()))
                             .on_click({
@@ -230,17 +424,33 @@ pub(crate) fn scenes_view(root: &Root, cx: &mut Context<Root>) -> AnyElement {
                                     });
                                 }
                             })
-                            .child(cover(lookup.path, EXPLORE_COVER, theme::radius::CARD))
                             .child(
                                 div()
                                     .w_full()
+                                    .max_w(px(EXPLORE_COVER))
+                                    .h(px(EXPLORE_COVER))
+                                    .flex_none()
+                                    .flex()
+                                    .justify_center()
+                                    .overflow_hidden()
+                                    .rounded(px(theme::radius::CARD))
+                                    .child(cover(lookup.path, EXPLORE_COVER, theme::radius::CARD)),
+                            )
+                            .child(
+                                div()
+                                    .w_full()
+                                    .max_w(px(EXPLORE_COVER))
                                     .truncate()
                                     .text_size(theme::Text::Body.size())
+                                    .font_weight(gpui::FontWeight::MEDIUM)
                                     .text_color(theme::text())
                                     .child(card.playlist.title.clone()),
                             )
                             .child(
                                 div()
+                                    .w_full()
+                                    .max_w(px(EXPLORE_COVER))
+                                    .truncate()
                                     .text_size(theme::Text::Small.size())
                                     .text_color(theme::text_muted())
                                     .child(subtitle),
@@ -314,9 +524,13 @@ pub(crate) fn scenes_view(root: &Root, cx: &mut Context<Root>) -> AnyElement {
         )
         .child(
             canvas(
-                move |bounds: gpui::Bounds<gpui::Pixels>, _window, _cx| {
+                move |bounds: gpui::Bounds<gpui::Pixels>, window, _cx| {
                     if let Ok(mut width) = width_slot.lock() {
-                        *width = f32::from(bounds.size.width);
+                        let measured = f32::from(bounds.size.width);
+                        if (*width - measured).abs() > 0.5 {
+                            *width = measured;
+                            window.refresh();
+                        }
                     }
                 },
                 |_bounds, _state, _window, _cx| {},
@@ -324,6 +538,9 @@ pub(crate) fn scenes_view(root: &Root, cx: &mut Context<Root>) -> AnyElement {
             .absolute()
             .size_full(),
         )
+        .when(root.scenes.len() > 2, |this| {
+            this.child(filters(root, cx)).gap(px(theme::space::MD))
+        })
         .child(list)
         .into_any_element()
 }

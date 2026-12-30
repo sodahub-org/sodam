@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>让 AI 帮我装 · SodaM</title>
 <meta name="description" content="把这段说明复制给你的 AI 助手，让它判断系统并带你完成 SodaM 安装。">
-<meta name="theme-color" content="#0d0f10">
+<meta name="theme-color" content="#0e1616">
 <meta name="format-detection" content="telephone=no">
 <link rel="icon" href="assets/logo.svg">
 <link rel="stylesheet" href="assets/style.css">
@@ -14,19 +14,26 @@
 </head>
 <body>
 
-<header>
-  <div class="wrap nav">
+<header class="site-header">
+  <div class="shell nav">
     <a class="brand" href="index.html">
-      <img src="assets/logo.svg" alt="SodaM">
-      <span>SodaM <small>汽水音乐第三方客户端</small></span>
+      <img src="assets/logo.svg" alt="">
+      <span>SodaM</span>
     </a>
-    <nav>
+    <nav aria-label="主导航">
       <a href="install.html">安装</a>
       <a href="changelog.html">更新日志</a>
       <a href="llm.html" aria-current="page">让 AI 帮我装</a>
       <a href="developers.html">开发者</a>
-      <a href="https://github.com/sodahub-org/sodam">GitHub</a>
+      <a href="https://github.com/sodahub-org/sodam" target="_blank" rel="noopener noreferrer">GitHub ↗</a>
     </nav>
+    <div class="nav-tools">
+      <span data-theme-slot></span>
+      <a class="cta" href="index.html#download">
+        <svg fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3v13M6 10l6 6 6-6M3 16v5h18v-5"/></svg>
+        <span>下载 SodaM</span>
+      </a>
+    </div>
   </div>
 </header>
 
@@ -37,8 +44,8 @@
       不想读文档？把下面整段说明复制给任意支持终端操作的 AI 助手（Claude Code、Cursor、
       Codex、Kimi 等），它会先识别你的系统，再给出并执行对应的安装步骤。
     </p>
-    <div class="cta">
-      <button class="btn primary" data-copy="#llm-prompt">复制完整说明</button>
+    <div class="hero-actions">
+      <button type="button" class="btn primary" data-copy="#llm-prompt">复制完整说明</button>
       <a class="btn ghost" href="install.html">我自己装</a>
     </div>
     <p class="meta">说明里已经包含版本号、各平台命令和排错方法，粘贴后不需要再补充背景。</p>
@@ -132,12 +139,28 @@
   </section>
 </main>
 
-<footer>
-  <div class="wrap row">
-    <span>© SodaM · AGPL-3.0-or-later</span>
-    <a href="https://github.com/sodahub-org/sodam">源码</a>
+<footer class="site-footer">
+  <div class="shell footer-row">
+    <a class="brand" href="index.html">
+      <img src="assets/logo.svg" alt="">
+      <span>SodaM</span>
+    </a>
+    <div class="footer-statement">
+      第三方开源客户端，与汽水音乐官方无关。<br>
+      账号与曲库来自汽水音乐官方服务；应用以 AGPL-3.0-or-later 开源。
+    </div>
     <a href="install.html">安装说明</a>
-    <a href="developers.html">开发者文档</a>
+    <a href="changelog.html">更新日志</a>
+    <a href="llm.html">让 AI 帮我装</a>
+    <a href="developers.html">开发者</a>
+    <a href="https://github.com/sodahub-org/sodam/blob/main/PRIVACY.md" target="_blank" rel="noopener noreferrer">隐私说明</a>
+    <a href="https://github.com/sodahub-org/sodam" target="_blank" rel="noopener noreferrer">GitHub ↗</a>
+  </div>
+  <div class="shell footer-extra">
+    <span>© SodaM · AGPL-3.0-or-later · 非官方第三方客户端</span>
+    <a href="https://github.com/sodahub-org/libresoda" target="_blank" rel="noopener noreferrer">libresoda</a>
+    <a href="https://github.com/sodahub-org/gpui" target="_blank" rel="noopener noreferrer">gpui fork</a>
+    <a href="https://github.com/sodahub-org/sodam/releases" target="_blank" rel="noopener noreferrer">Releases</a>
   </div>
 </footer>
 

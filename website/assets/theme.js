@@ -17,11 +17,13 @@
     dark: "主题：深色",
   };
   // 与 style.css 里的 --bg 保持一致：浏览器地址栏 / PWA 标题栏取这个值
-  var COLORS = { light: "#f6f7f7", dark: "#0d0f10" };
+  var COLORS = { light: "#f8fbfb", dark: "#0e1616" };
 
   var root = document.documentElement;
   var media = window.matchMedia ? window.matchMedia("(prefers-color-scheme: light)") : null;
   var listeners = [];
+
+  var currentMode = readMode();
 
   function readMode() {
     try {
@@ -46,6 +48,7 @@
   }
 
   function apply(mode, persist) {
+    currentMode = mode;
     var theme = resolve(mode);
     root.setAttribute("data-theme", theme);
     root.setAttribute("data-theme-mode", mode);
@@ -61,18 +64,21 @@
   }
 
   function cycle() {
-    var next = MODES[(MODES.indexOf(readMode()) + 1) % MODES.length];
+    var next = MODES[(MODES.indexOf(currentMode) + 1) % MODES.length];
     apply(next, true);
     return next;
   }
 
-  apply(readMode(), false);
+  apply(currentMode, false);
+  window.addEventListener("storage", function (event) {
+    if (event.key === KEY || event.key === null) apply(readMode(), false);
+  });
 
   // 「跟随系统」时系统外观一变就立刻跟上：CSS 变量由 data-theme 决定，
   // 这里只把 meta theme-color 和按钮文案同步过去。
   if (media) {
     var onSchemeChange = function () {
-      if (readMode() === "auto") apply("auto", false);
+      if (currentMode === "auto") apply("auto", false);
     };
     if (media.addEventListener) media.addEventListener("change", onSchemeChange);
     else if (media.addListener) media.addListener(onSchemeChange);
@@ -82,9 +88,9 @@
     MODES: MODES,
     LABELS: LABELS,
     TITLES: TITLES,
-    current: readMode,
+    current: function () { return currentMode; },
     effective: function () {
-      return resolve(readMode());
+      return root.getAttribute("data-theme");
     },
     apply: function (mode) {
       if (MODES.indexOf(mode) >= 0) apply(mode, true);

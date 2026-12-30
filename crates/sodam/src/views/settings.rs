@@ -178,16 +178,12 @@ fn account_section(root: &Root, cx: &mut Context<Root>) -> AnyElement {
         .flex_row()
         .items_center()
         .gap(px(theme::space::LG))
-        .p(px(theme::space::LG))
-        .rounded(px(theme::radius::CARD))
-        .bg(theme::surface_elevated())
-        .border_1()
-        .border_color(theme::border())
-        .child(if logged_in {
-            cover(avatar_path, 64.0, 999.0)
-        } else {
-            cover(None, 64.0, 999.0)
-        })
+        .p(px(theme::space::SM))
+        .child(cover(
+            avatar_path,
+            theme::size::PLAYER_THUMB,
+            theme::radius::PILL,
+        ))
         .child(
             div()
                 .flex()
@@ -308,20 +304,45 @@ const SETTINGS_ROW_H: f32 = theme::size::CONTROL + theme::space::SM;
 pub(crate) fn section_caption(title: impl Into<String>) -> impl IntoElement {
     div()
         .pt(px(theme::space::SM))
-        .pb(px(theme::space::XS))
+        .pb(px(theme::space::SM))
         .text_size(theme::Text::Body.size())
         .font_weight(gpui::FontWeight::SEMIBOLD)
-        .text_color(theme::text())
+        .text_color(theme::text_muted())
         .child(title.into())
 }
 
-/// 一个完整的设置分区：标题 + 子项，子项之间不加间距（行内自带分隔线）。
+pub(crate) fn section_surface() -> Div {
+    div()
+        .flex()
+        .flex_col()
+        .flex_none()
+        .w_full()
+        .min_w(px(0.))
+        .px(px(theme::space::SM))
+        .py(px(theme::space::XS))
+        .rounded(px(theme::radius::CARD))
+        .bg(theme::surface())
+        .border_1()
+        .border_color(theme::border())
+}
+
+/// 同组共用一层表面，分隔线只画在子项之间。
 pub(crate) fn settings_section(title: impl Into<String>, children: Vec<AnyElement>) -> AnyElement {
     div()
         .flex()
         .flex_col()
+        .flex_none()
         .child(section_caption(title))
-        .children(children)
+        .child(
+            section_surface().children(children.into_iter().enumerate().map(|(i, child)| {
+                div()
+                    .flex()
+                    .flex_col()
+                    .flex_none()
+                    .when(i > 0, |row| row.border_t_1().border_color(theme::border()))
+                    .child(child)
+            })),
+        )
         .into_any_element()
 }
 
@@ -334,7 +355,7 @@ fn inset_hint(text: impl IntoElement) -> AnyElement {
         .into_any_element()
 }
 
-/// 扁平列表的一行：左侧标签、右侧控件；底部细分隔线。
+/// 扁平列表的一行：左侧标签、右侧控件；分隔线统一由外层 `settings_section` 绘制。
 fn flat_row(id: &'static str, label: impl IntoElement, control: impl IntoElement) -> AnyElement {
     div()
         .id(id)
@@ -345,8 +366,6 @@ fn flat_row(id: &'static str, label: impl IntoElement, control: impl IntoElement
         .gap(px(theme::space::LG))
         .min_h(px(SETTINGS_ROW_H))
         .px(px(theme::space::SM))
-        .border_b_1()
-        .border_color(theme::border())
         .child(div().flex_1().min_w(px(0.0)).child(label))
         .child(
             div()
@@ -1140,7 +1159,27 @@ fn general_tab(root: &Root, cx: &mut Context<Root>) -> Vec<AnyElement> {
         settings_section(root.tr("账号"), vec![account_section(root, cx)]),
         settings_section(
             root.tr("外观与语言"),
-            vec![theme_setting(root, cx), language_setting(root, cx)],
+            vec![
+                theme_setting(root, cx),
+                flat_row(
+                    "settings-cover-tint",
+                    div()
+                        .text_size(theme::Text::Body.size())
+                        .text_color(theme::text())
+                        .child(root.tr("跟随封面取色")),
+                    crate::ui::switch::render(
+                        "cover-tint",
+                        root.settings.cover_tint,
+                        |root, _, cx| {
+                            root.settings.cover_tint = !root.settings.cover_tint;
+                            root.save_settings();
+                            cx.notify();
+                        },
+                        cx,
+                    ),
+                ),
+                language_setting(root, cx),
+            ],
         ),
         settings_section(root.tr("窗口与搜索"), window_rows),
     ]
@@ -1913,11 +1952,7 @@ fn about_tab(root: &mut Root, cx: &mut Context<Root>) -> Vec<AnyElement> {
         .flex()
         .flex_col()
         .gap(px(theme::space::MD))
-        .p(px(theme::space::MD))
-        .rounded(px(theme::radius::CARD))
-        .bg(theme::surface_elevated())
-        .border_1()
-        .border_color(theme::border())
+        .p(px(theme::space::SM))
         .child(
             div()
                 .flex()
@@ -2222,7 +2257,14 @@ pub(crate) fn settings_view(
                         .text_color(theme::text())
                         .child(root.tr("设置")),
                 )
-                .child(more_button),
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(theme::space::SM))
+                        .child(super::theme_toggle(root, cx))
+                        .child(more_button),
+                ),
         )
         .child(
             div()

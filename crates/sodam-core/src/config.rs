@@ -206,8 +206,12 @@ pub struct Settings {
     pub search_history_enabled: bool,
     /// 最近搜索词（最近在前，最多 10 条，仅保存在本机）。
     pub search_history: Vec<String>,
+    /// 仅保存在本机，用稳定的模式标识统计主动点击，不进入会话输入。
+    pub mode_clicks: std::collections::BTreeMap<String, u64>,
     /// 界面主题：`dark` / `light`；空 = 第一次启动跟随系统偏好。
     pub theme: String,
+    /// 深浅主题都可跟随当前封面的色相。
+    pub cover_tint: bool,
     /// 界面语言：`zh` / `en`；空或 `auto` = 跟随系统语言。
     pub language: String,
     /// Linux 下是否自绘窗口控制按钮：`auto`（默认，按桌面装饰能力）/ `always` / `never`。
@@ -702,6 +706,7 @@ fn sanitize_config_value(value: &mut serde_json::Value) -> Vec<String> {
     // 整份配置退默认值、连 Cookie 一起丢——类型不对就丢这个字段。
     for key in [
         "search_history_enabled",
+        "cover_tint",
         "detailed_logs",
         "signer_env_selected",
         "signer_env_destination_unknown",
@@ -709,6 +714,10 @@ fn sanitize_config_value(value: &mut serde_json::Value) -> Vec<String> {
         drop_unless(key, &is_bool);
     }
     drop_unless("search_history", &is_string_array);
+    drop_unless("mode_clicks", &|v| {
+        v.as_object()
+            .is_some_and(|m| m.values().all(serde_json::Value::is_u64))
+    });
     // 均衡器设置：只接受 JSON 对象；非对象整段丢掉，对象内的坏字段
     // 由 `EqSettings` 自己的宽松反序列化修复，好自定义预设保留。
     let is_eq = |value: &serde_json::Value| {
@@ -1028,7 +1037,9 @@ impl Default for Settings {
             audio_cache_limit_mb: crate::cache::DEFAULT_AUDIO_LIMIT_MB,
             search_history_enabled: true,
             search_history: Vec::new(),
+            mode_clicks: Default::default(),
             theme: String::new(),
+            cover_tint: true,
             language: String::new(),
             titlebar: String::new(),
             close_action: String::new(),
@@ -2310,7 +2321,9 @@ impl Settings {
             audio_cache_limit_mb: _,
             search_history_enabled: _,
             search_history: _,
+            mode_clicks: _,
             theme: _,
+            cover_tint: _,
             language: _,
             titlebar: _,
             close_action: _,
@@ -2521,6 +2534,25 @@ mod tests {
         let loaded = Settings::load_from(&path);
         assert_eq!(loaded.login_device_id, DEVICE_ID);
         assert_eq!(loaded.login_install_id, INSTALL_ID);
+    }
+
+    #[test]
+    fn mode_clicks_round_trip_and_invalid_counts_do_not_break_settings() {
+        let mut settings: Settings = serde_json::from_str("{}").unwrap();
+        assert!(settings.mode_clicks.is_empty());
+        settings.mode_clicks.insert("fresh".into(), 7);
+        let saved = serde_json::to_value(settings.persisted_snapshot()).unwrap();
+        assert_eq!(
+            serde_json::from_value::<Settings>(saved)
+                .unwrap()
+                .mode_clicks["fresh"],
+            7
+        );
+        let mut bad = serde_json::json!({"mode_clicks":{"fresh":-2},"language":"en"});
+        super::sanitize_config_value(&mut bad);
+        let recovered: Settings = serde_json::from_value(bad).unwrap();
+        assert!(recovered.mode_clicks.is_empty());
+        assert_eq!(recovered.language, "en");
     }
 
     #[test]
@@ -4126,6 +4158,14 @@ mod tests {
 
     /// 详细日志：新配置默认关闭，旧配置缺字段也能读。
     #[test]
+    fn cover_tint_is_on_for_existing_configs_and_can_be_disabled() {
+        let old: Settings = serde_json::from_str("{}").unwrap();
+        assert!(old.cover_tint);
+        let off: Settings = serde_json::from_str(r#"{"cover_tint":false}"#).unwrap();
+        assert!(!off.cover_tint);
+    }
+
+    #[test]
     fn detailed_logs_defaults_off_and_reads_old_configs() {
         assert!(!Settings::default().detailed_logs);
         let parsed: Settings = serde_json::from_str(r#"{"cookie":"x"}"#).expect("老配置应能解析");
@@ -4624,7 +4664,9 @@ mod tests {
             audio_cache_limit_mb,
             search_history_enabled,
             search_history,
+            mode_clicks,
             theme,
+            cover_tint,
             language,
             titlebar,
             close_action,
@@ -4701,7 +4743,12 @@ mod tests {
             changed("search_history", |s| {
                 s.search_history = vec![format!("{}x", search_history.len())]
             }),
+            changed("mode_clicks", |s| {
+                s.mode_clicks
+                    .insert("fresh".into(), mode_clicks.len() as u64 + 1);
+            }),
             changed("theme", |s| s.theme = format!("{theme}light")),
+            changed("cover_tint", |s| s.cover_tint = !cover_tint),
             changed("language", |s| s.language = format!("{language}en")),
             changed("titlebar", |s| s.titlebar = format!("{titlebar}always")),
             changed("close_action", |s| {

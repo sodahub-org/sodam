@@ -213,12 +213,7 @@ pub(crate) fn section(root: &mut Root, cx: &mut Context<Root>) -> AnyElement {
     let preset_label = eq_preset_label(root);
     let header = eq_header(root, cx, preset_label, expanded);
     if !expanded {
-        return div()
-            .flex()
-            .flex_col()
-            .child(section_caption(root.tr("音效")))
-            .child(header)
-            .into_any_element();
+        return super::settings::settings_section(root.tr("音效"), vec![header]);
     }
 
     let bands = root.settings.eq.bands;
@@ -321,145 +316,116 @@ pub(crate) fn section(root: &mut Root, cx: &mut Context<Root>) -> AnyElement {
             }))
     });
 
-    div()
-        .flex()
-        .flex_col()
-        .gap(px(theme::space::SM))
-        .child(section_caption(root.tr("音效")))
-        .child(header)
-        .child(
-            div()
-                .flex()
-                .flex_col()
-                .gap(px(theme::space::XS))
-                .px(px(theme::space::SM))
-                .child(hint_line(root.tr("调整播放时的声音风格，不改变音质档位")))
-                .child(
-                    div()
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .justify_between()
-                        .gap(px(theme::space::LG))
-                        .child(
-                            div()
-                                .flex()
-                                .flex_col()
-                                .gap(px(theme::space::XS))
-                                .child(
-                                    div()
-                                        .text_size(theme::Text::Body.size())
-                                        .text_color(theme::text())
-                                        .child(root.tr("开启均衡器")),
-                                )
-                                .child(
-                                    div()
-                                        .text_size(theme::Text::Small.size())
-                                        .text_color(theme::text_muted())
-                                        .child(root.tr("关闭或平直时 EQ 不改变样本")),
-                                ),
-                        )
-                        .child(reset_button),
-                )
-                .child(hint_line(
-                    root.tr("只把当前 10 段归零，保留开关状态和自定义预设"),
-                )),
-        )
-        .child(
-            div()
-                .flex()
-                .flex_wrap()
-                .gap(px(theme::space::SM))
-                .children(chips)
-                .when(shows_unsaved_custom_pill(eq), |this| {
-                    this.child(chip_base(true).child(root.tr("自定义（未保存）")))
-                }),
-        )
-        .child(
-            div()
-                .flex()
-                .flex_col()
-                .gap(px(theme::space::XS))
-                .child(
-                    div()
-                        .flex()
-                        .flex_row()
-                        .justify_end()
-                        .text_size(theme::Text::Small.size())
-                        .text_color(theme::text_muted())
-                        .child(preamp_line),
-                )
-                .child(
-                    div()
-                        .opacity(if dragging_eq { 0.0 } else { 1.0 })
-                        .child(preamp_hint),
-                ),
-        )
-        .child(
-            div()
-                .flex()
-                .flex_col()
-                .gap(px(theme::space::XS))
-                .child(canvas_box(
-                    bands,
-                    curve,
-                    enabled,
-                    bypassed,
-                    root.eq_bounds.clone(),
-                    cx,
-                ))
-                .child(div().flex().flex_row().w_full().children(labels))
-                .children(disabled_hint.map(hint_line))
-                .children(bypass_hint.map(hint_line))
-                .children(reference_hint.map(hint_line))
-                .children(clipped_hint.map(hint_line))
-                .child(hint_line(
-                    root.tr("竖条是各段增益，曲线是合成频响；拖动竖条调节"),
-                )),
-        )
-        .child(
-            div()
-                .flex()
-                .flex_col()
-                .gap(px(theme::space::XS))
-                .child(div().flex().flex_row().child(save_button))
-                .child(
-                    div()
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .justify_between()
-                        .child(
-                            div()
-                                .text_size(theme::Text::Body.size())
-                                .font_weight(gpui::FontWeight::MEDIUM)
-                                .text_color(theme::text())
-                                .child(root.tr("自定义预设")),
-                        )
-                        .child(
-                            div()
-                                .text_size(theme::Text::Tiny.size())
-                                .text_color(theme::text_muted())
-                                .child(count_text),
-                        ),
-                )
-                .children(custom_presets.into_iter().map(|preset| {
-                    let is_current = eq.preset_custom_id() == Some(preset.id);
-                    custom_preset_row(root, preset, is_current, cx)
-                }))
-                .children(toggle_label.map(|label| {
-                    div()
-                        .flex()
-                        .flex_row()
-                        .child(
+    let editor =
+        super::settings::section_surface()
+            .gap(px(theme::space::SM))
+            .child(header)
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .gap(px(theme::space::SM))
+                    .children(chips)
+                    .when(shows_unsaved_custom_pill(eq), |this| {
+                        this.child(chip_base(true).child(root.tr("自定义（未保存）")))
+                    }),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(theme::space::XS))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .justify_end()
+                            .text_size(theme::Text::Small.size())
+                            .text_color(theme::text_muted())
+                            .child(preamp_line),
+                    )
+                    .child(
+                        div()
+                            .opacity(if dragging_eq { 0.0 } else { 1.0 })
+                            .child(preamp_hint),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(theme::space::XS))
+                    .child(canvas_box(
+                        bands,
+                        curve,
+                        enabled,
+                        bypassed,
+                        root.eq_bounds.clone(),
+                        cx,
+                    ))
+                    .child(div().flex().flex_row().w_full().children(labels))
+                    .children(disabled_hint.map(hint_line))
+                    .children(bypass_hint.map(hint_line))
+                    .children(reference_hint.map(hint_line))
+                    .children(clipped_hint.map(hint_line))
+                    .child(hint_line(
+                        root.tr("竖条是各段增益，曲线是合成频响；拖动竖条调节"),
+                    )),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(theme::space::XS))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .flex_wrap()
+                            .gap(px(theme::space::SM))
+                            .child(reset_button)
+                            .child(save_button),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .text_size(theme::Text::Body.size())
+                                    .font_weight(gpui::FontWeight::MEDIUM)
+                                    .text_color(theme::text())
+                                    .child(root.tr("自定义预设")),
+                            )
+                            .child(
+                                div()
+                                    .text_size(theme::Text::Tiny.size())
+                                    .text_color(theme::text_muted())
+                                    .child(count_text),
+                            ),
+                    )
+                    .children(custom_presets.into_iter().map(|preset| {
+                        let is_current = eq.preset_custom_id() == Some(preset.id);
+                        custom_preset_row(root, preset, is_current, cx)
+                    }))
+                    .children(toggle_label.map(|label| {
+                        div().flex().flex_row().child(
                             small_button("eq-custom-toggle", label).on_click(cx.listener(
                                 |root, _event: &ClickEvent, _window, cx| {
                                     root.toggle_eq_custom_list(cx);
                                 },
                             )),
                         )
-                }))
-                .children(empty_hint.map(hint_line)),
-        )
+                    }))
+                    .children(empty_hint.map(hint_line)),
+            );
+    div()
+        .flex()
+        .flex_col()
+        .flex_none()
+        .child(section_caption(root.tr("音效")))
+        .child(editor)
         .into_any_element()
 }

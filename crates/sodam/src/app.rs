@@ -2,6 +2,7 @@
 
 #[path = "app_actions.rs"]
 mod actions;
+pub(crate) use actions::discover::{Carousel, Feature};
 #[path = "app_search.rs"]
 mod search_actions;
 
@@ -128,10 +129,6 @@ impl CoverMailbox {
     }
 }
 
-/// 列表一次渲染的行数上限：GPUI 没有虚拟滚动，一次性布局几百行 + 解码封面
-/// 会把主线程顶住；分批渲染 + 「显示更多」是这里最稳的做法。
-pub const ROW_BATCH: usize = 40;
-
 /// 逐字高亮最多往前外推多久（秒）。
 ///
 /// 音频线程 100ms 一拍，正常外推不超过 100ms；250ms 是给「快照刚好停住」留的余量——
@@ -223,7 +220,7 @@ impl Root {
     /// 侧栏/页面标题用的导航名；听歌模式跟随当前队列来源动态变化。
     pub fn nav_display_label(&self, nav: Nav) -> String {
         let label = match nav {
-            Nav::Home => self.tr("推荐"),
+            Nav::Home => self.tr("发现"),
             Nav::Scenes => self.tr("听歌模式"),
             Nav::Search => self.tr("搜索"),
             Nav::Liked => self.tr("我喜欢的音乐"),
@@ -462,6 +459,15 @@ pub enum ShortcutNote {
     },
 }
 
+/// 仅用于切歌时淡出上一帧的歌词；不再接受滚动、点击或引擎进度更新。
+pub(crate) struct OutgoingLyrics {
+    pub lines: Arc<Vec<LyricLine>>,
+    pub position: f64,
+    pub offset: gpui::Pixels,
+    pub opacity: f32,
+    pub started: std::time::Instant,
+}
+
 /// 根视图状态。
 pub struct Root {
     pub nav: Nav,
@@ -512,6 +518,16 @@ pub struct Root {
     /// 官方推荐队列分页状态。
     pub recommendation: Option<RecommendationSource>,
     pub loading_recommendation: bool,
+    /// 发现页独立浏览用的推荐缓存；浏览发现不替换当前播放队列。
+    pub discover_tracks: Arc<Vec<TrackItem>>,
+    pub(crate) carousel: Carousel,
+    pub discover_source: Option<RecommendationSource>,
+    pub loading_discover: bool,
+    pub loading_more_discover: bool,
+    /// 预览分页期间点播后，接收这页的推荐请求代数。再次换队后只更新预览缓存。
+    pub(crate) discover_page_feed_seq: Option<u64>,
+    pub discover_error: Option<String>,
+    pub(crate) discover_request_seq: u64,
     /// 推荐队列**首次装载**失败的原因（用户可见的那一句，`None` = 没有失败）。
     ///
     /// 只描述队列本身，不是播放错误：播放错误有自己的 `playback_error`。有值时推荐页
@@ -538,7 +554,12 @@ pub struct Root {
     pub(crate) recommendation_request_seq: u64,
     /// 推荐队列「装载」请求序号；与分页序号分开，两者可以同时在途。
     pub(crate) recommendation_load_seq: u64,
-    /// 搜索框内容与焦点。
+    pub(crate) outgoing_lyrics: Option<OutgoingLyrics>,
+    /// 以真正展示加载态/歌词的第一帧为起点，切歌取上一帧透明度，不把中间曲突然点亮。
+    pub(crate) lyrics_fade_start: Option<std::time::Instant>,
+    pub(crate) lyrics_opacity: f32,
+    /// 歌词可点击时记录该帧对应的引擎装载序号，同曲重播也会换序号。
+    pub(crate) lyrics_seek_load: Option<u64>,
     pub lyrics: Arc<Vec<LyricLine>>,
     /// 当前歌词的分类：正常歌词 / 纯音乐（无需歌词）/ 空。
     pub lyrics_kind: LyricsKind,
@@ -581,6 +602,8 @@ pub struct Root {
     pub lyrics_user_scroll_until: Option<std::time::Instant>,
     /// 等待下一帧补做的歌词对齐（布局未就绪时记下目标句）。
     pub(crate) pending_lyrics_scroll: Option<usize>,
+    /// 上一帧歌词排版所用的布局输入（队列抽屉、窗口逻辑尺寸）。
+    pub(crate) lyrics_layout_key: Option<(bool, u32, u32)>,
     /// 歌词滚动的过渡动画：`(起点偏移, 终点偏移, 开始时刻)`。
     ///
     /// 直接 `set_offset` 会让整块歌词在换句瞬间瞬移，即便只是挪一行的高度，
@@ -664,6 +687,9 @@ pub struct Root {
     pub scene_cards_failed: bool,
     /// 听歌模式页的变高虚拟列表状态；只渲染可视行，避免几十张封面同时布局。
     pub scenes_list: gpui::ListState,
+    pub(crate) scene_filter: crate::views::scenes::Filter,
+    pub(crate) scene_modes_expanded: bool,
+    pub discover_list: gpui::ListState,
     /// 详情页使用独立列表状态，避免页面切换时共享状态导致内容/滚动错乱。
     pub liked_detail_list: gpui::ListState,
     pub library_detail_list: gpui::ListState,
@@ -684,6 +710,7 @@ pub struct Root {
     /// 收藏 ids 拉取失败（网络等）：置位后等网络就绪信号自动重试。
     pub liked_ids_failed: bool,
     pub loading_library: bool,
+    pub library_load_failed: bool,
     pub loading_liked: bool,
     pub liked_loaded: bool,
     /// 列表滚动句柄：交给 `uniform_list` 之后，UI 滚动位置由 GPUI 维护，
@@ -860,6 +887,8 @@ pub struct Root {
     pub(crate) pending_engine_load: Option<u64>,
     /// 正在加载（下载/解密）的曲目：非空时播放栏显示 loading，且进度条不可拖。
     pub pending_track: Option<TrackItem>,
+    /// 冷启动仅预载的轮次，以及用户在预载期间追加的播放意图。
+    pending_preload: Option<(u64, bool)>,
     /// 已处理过的完成事件（曲目结束序号 + 跳转序号）。
     pub(crate) last_finished_seq: u64,
     pub(crate) last_seek_seq: u64,
@@ -867,10 +896,11 @@ pub struct Root {
     pub(crate) last_error_seq: u64,
     /// 拖动进度条时的预览位置（0.0~1.0）：拖动中只改它，松手才真跳。
     pub progress_preview: Option<f32>,
-    /// 歌词页大封面：切曲后的 `(track_id, 开始时刻)`；管「至少 200ms 加载态」的门。
-    pub lyrics_cover_gate: Option<(String, std::time::Instant)>,
+    /// 播放页的封面过渡只保留当前和淡出中的一张已解码图片。
+    pub(crate) playback_cover: ui::artwork::PlaybackCover,
     /// 上一次记进日志的主题快照键：渲染路径上的 DEBUG 只在值变化时记一行。
     pub(crate) theme_snapshot_key: Option<String>,
+    ambient_transition: theme::AmbientTransition,
     /// 队列快照（含版本号）：避免抽屉每帧深拷贝整条队列。
     pub queue_cache: (u64, Arc<Vec<TrackItem>>),
     /// 封面状态：一条 URL 一份账，缩略图和原图各一格。
@@ -1085,11 +1115,7 @@ impl Root {
         let mut root = Self {
             titlebar_anchor: std::rc::Rc::new(std::cell::Cell::new(None)),
             // 未登录只能待在设置页（登录入口在设置 → 账户）
-            nav: if logged_in {
-                Nav::Lyrics
-            } else {
-                Nav::Settings
-            },
+            nav: if logged_in { Nav::Home } else { Nav::Settings },
             nav_history: Vec::new(),
             nav_seq: 0,
             lyrics_return_nav: if logged_in { Some(Nav::Home) } else { None },
@@ -1126,6 +1152,14 @@ impl Root {
             playing: false,
             recommendation: None,
             loading_recommendation: false,
+            discover_tracks: Arc::new(Vec::new()),
+            carousel: Carousel::default(),
+            discover_source: None,
+            loading_discover: false,
+            loading_more_discover: false,
+            discover_page_feed_seq: None,
+            discover_error: None,
+            discover_request_seq: 0,
             recommendation_error: None,
             switching_queue: None,
             queue_switch_seq: 0,
@@ -1136,6 +1170,10 @@ impl Root {
             messages: Vec::new(),
             next_message_id: 0,
             message_timers: HashSet::new(),
+            outgoing_lyrics: None,
+            lyrics_fade_start: None,
+            lyrics_opacity: 0.0,
+            lyrics_seek_load: None,
             lyrics: Arc::new(Vec::new()),
             lyrics_kind: LyricsKind::Empty,
             lyrics_track_id: String::new(),
@@ -1165,6 +1203,7 @@ impl Root {
             lyrics_scroll: gpui::ScrollHandle::new(),
             lyrics_user_scroll_until: None,
             pending_lyrics_scroll: None,
+            lyrics_layout_key: None,
             lyrics_scroll_tween: None,
             lyrics_scroll_tween_index: None,
             lyrics_request_seq: 0,
@@ -1199,6 +1238,8 @@ impl Root {
             loading_scene_cards: false,
             scene_cards_failed: false,
             scenes_list: gpui::ListState::new(0, gpui::ListAlignment::Top, px(theme::space::XL)),
+            scene_filter: crate::views::scenes::Filter::All,
+            scene_modes_expanded: false,
             liked_detail_list: gpui::ListState::new(
                 1,
                 gpui::ListAlignment::Top,
@@ -1209,6 +1250,7 @@ impl Root {
                 gpui::ListAlignment::Top,
                 px(theme::space::XXL),
             ),
+            discover_list: gpui::ListState::new(0, gpui::ListAlignment::Top, px(theme::space::XXL)),
             search_playlist_detail_list: gpui::ListState::new(
                 1,
                 gpui::ListAlignment::Top,
@@ -1234,6 +1276,7 @@ impl Root {
             liked_loading: false,
             liked_ids_failed: false,
             loading_library: false,
+            library_load_failed: false,
             loading_liked: false,
             liked_loaded: false,
             liked_scroll: gpui::UniformListScrollHandle::new(),
@@ -1278,12 +1321,14 @@ impl Root {
             log_clearing: false,
             pending_engine_load: None,
             pending_track: None,
+            pending_preload: None,
             last_finished_seq: engine_progress.finished_seq,
             last_seek_seq: engine_progress.seek_seq,
             last_error_seq: engine_progress.error_seq,
             progress_preview: None,
-            lyrics_cover_gate: None,
+            playback_cover: Default::default(),
             theme_snapshot_key: None,
+            ambient_transition: theme::AmbientTransition::default(),
             queue_cache: (0, Arc::new(Vec::new())),
             cover_store: CoverStore::default(),
             cover_mailbox,
@@ -2510,6 +2555,14 @@ impl Render for Root {
                 matches!(window.window_decorations(), Decorations::Client { .. }),
             )
         };
+        let content_top = if own_titlebar {
+            ui::titlebar::STRIP_HEIGHT
+        } else if cfg!(target_os = "macos") {
+            theme::sidebar::MAC_TITLEBAR_H
+        } else {
+            0.0
+        };
+        let sidebar_width = theme::sidebar::WIDTH;
         let titlebar_anchor = self.titlebar_anchor.clone();
         // 弹窗是模态：开着就把焦点收进弹窗，让 Esc/Enter 先落到它身上，全局快捷键也被
         // `modal` 上下文挡掉。只在打开时收一次（`modal_focus_pending`），收过就不再抢，
@@ -2581,9 +2634,33 @@ impl Render for Root {
                 );
             }
         }
-        theme::set_ambient_rgb(ambient_color);
-        // 上一帧布局未就绪时记下的歌词对齐，在这里补做一次。
-        self.flush_pending_lyrics_scroll();
+        let tint = ambient_color.filter(|_| self.settings.cover_tint);
+        if self.ambient_transition.update(tint, frame_started) {
+            window.request_animation_frame();
+        }
+        // 滚动位置依赖排版。尺寸变化时必须等这一帧完成布局，不能用旧的行高启动补间。
+        let layout = (self.nav == Nav::Lyrics).then(|| {
+            let size = window.viewport_size();
+            (
+                self.queue_open,
+                f32::from(size.width).to_bits(),
+                f32::from(size.height).to_bits(),
+            )
+        });
+        let layout_changed = self.lyrics_layout_key != layout;
+        self.lyrics_layout_key = layout;
+        if layout_changed {
+            self.cancel_lyrics_scroll_tween();
+            self.pending_lyrics_scroll = None;
+        } else {
+            self.flush_pending_lyrics_scroll();
+        }
+        if layout.is_none() {
+            self.playback_cover = Default::default();
+            self.outgoing_lyrics = None;
+            self.lyrics_opacity = 0.0;
+            self.lyrics_fade_start = None;
+        }
         // 中键距离驱动自动滚动（#182）：指针只决定速度，位置由这里的帧循环
         // 每帧按 `速度 × dt` 积分。指针停住不动时没有鼠标事件，滚动全靠帧回调；
         // 松手、切页、失焦后 `middle_drag` 被清掉，`is_scrolling` 变 false，
@@ -2608,6 +2685,7 @@ impl Render for Root {
             // 续帧只看「在播」；外推位置还要求时长已知（`duration > 0`）。
             // 两个判定分开：接口没给时长的曲目也要让逐字亮光按帧推进，只是位置不外推。
             let mut playing = false;
+            self.lyrics_seek_load = None;
             let position = if let Some(demo) = self.lyrics_demo_position {
                 demo
             } else {
@@ -2619,10 +2697,18 @@ impl Render for Root {
                 // “不回退”由 `extrapolate_position` 保证：`Instant` 单调，
                 // 且快照值变化时会重新锚定，不会把旧外推叠加上去。
                 let snapshot = self.engine.snapshot();
+                // 下载和歌词请求并行。新歌词先到时，不能拿旧曲的播放位置去滚动它。
+                let now = frame_started;
                 let raw = snapshot.position_seconds;
-                let now = std::time::Instant::now();
-                playing = snapshot.playing;
-                if snapshot.playing && snapshot.duration_seconds > 0.0 {
+                let matches = self.lyrics_match_snapshot(&snapshot);
+                self.lyrics_seek_load =
+                    (matches && self.pending_track.is_none() && snapshot.duration_seconds > 0.0)
+                        .then_some(snapshot.load_seq);
+                if !matches {
+                    self.lyrics_position_anchor = None;
+                    0.0
+                } else if snapshot.playing && snapshot.duration_seconds > 0.0 {
+                    playing = true;
                     let anchor = self.lyrics_position_anchor.unwrap_or((now, raw));
                     let (position, anchor) = sodam_core::models::extrapolate_position(
                         anchor,
@@ -2634,6 +2720,7 @@ impl Render for Root {
                     self.lyrics_position_anchor = Some(anchor);
                     position
                 } else {
+                    playing = snapshot.playing;
                     self.lyrics_position_anchor = Some((now, raw));
                     raw
                 }
@@ -2646,6 +2733,7 @@ impl Render for Root {
             // 提前量会让上一句在还差几百毫秒时就被标成"已唱过"，于是它最后几个字
             // 还没走完就被整行点亮（#80 实测："最后一个字一下亮了，然后立刻换下一句"）。
             let active = sodam_core::models::active_line_index(&self.lyrics, position);
+            let changed_line = self.lyrics_active != active;
             self.lyrics_active = active;
             // 用户刚手动滚过就让位，别把视图拽回去（官方同样是滚轮后 5 秒内不跟随）。
             let user_scrolling = self
@@ -2658,7 +2746,15 @@ impl Render for Root {
             // 上一句交出高亮的同时，才开始把它滑上去。
             if let Some(index) = active {
                 if !user_scrolling {
-                    self.scroll_lyrics_to(index);
+                    if changed_line || layout_changed {
+                        // 新句放大、旧句缩小都可能改变折行数。此时 ScrollHandle 仍是
+                        // 上帧的行高，等本帧排完再按新几何启动滚动，避免二次修正。
+                        self.cancel_lyrics_scroll_tween();
+                        self.pending_lyrics_scroll = Some(index);
+                        window.request_animation_frame();
+                    } else {
+                        self.scroll_lyrics_to(index);
+                    }
                     // 刚刚创建的补间必须当场请求下一帧。
                     //
                     // 上面那段 `if self.lyrics_scroll_animating()` 在本函数**更早**的位置，
@@ -2681,24 +2777,6 @@ impl Render for Root {
                     .is_some_and(|line| actions::line_undergoing_reveal(line, position))
             {
                 window.request_animation_frame();
-            }
-            // 切曲后强制大封面显示至少 200ms 的加载态（即便图已在缓存里）。
-            if let Some(track) = self.queue.current() {
-                let fresh = self
-                    .lyrics_cover_gate
-                    .as_ref()
-                    .map(|(id, _)| id != &track.id)
-                    .unwrap_or(true);
-                if fresh {
-                    self.lyrics_cover_gate = Some((track.id.clone(), std::time::Instant::now()));
-                    cx.spawn(async move |this, cx| {
-                        cx.background_executor()
-                            .timer(std::time::Duration::from_millis(220))
-                            .await;
-                        let _ = this.update(cx, |_, cx| cx.notify());
-                    })
-                    .detach();
-                }
             }
         }
         // 倒计时文案是渲染时按钟表现算的，没人重绘它就停住；等待扫码时补一秒一拍（#353）。
@@ -2757,7 +2835,8 @@ impl Render for Root {
             )
             // 焦点在窗口内的任何地方都能命中：根元素是全部聚焦节点的共同祖先。
             .on_action(cx.listener(Root::focus_search))
-            .bg(theme::ambient_background())
+            .bg(theme::stage_base())
+            .child(theme::ambient_glows())
             .text_color(ui::theme::text())
             .child(
                 div()
@@ -2765,27 +2844,26 @@ impl Render for Root {
                     .flex_row()
                     .flex_1()
                     .min_h(px(0.0))
-                    .child(ui::sidebar::render(self, cx, own_titlebar))
+                    .child(ui::sidebar::render(self, cx, content_top, sidebar_width))
                     .child(
                         div()
                             .flex_1()
                             .min_w(px(0.0))
-                            // macOS：让红绿灯悬浮在内容之上，内容整体下移 28px。
-                            .when(cfg!(target_os = "macos"), |this| this.pt(px(28.0)))
-                            // 自绘标题栏：只下移内容，根背景和侧栏仍铺到标题栏顶部。
-                            .when(own_titlebar, |this| this.pt(px(ui::titlebar::STRIP_HEIGHT)))
-                            .child(views::render(self, window, cx)),
+                            // 窗口控件只下移内容，背景仍铺到窗口顶部。
+                            .pt(px(content_top))
+                            .child(views::render(self, window, content_top, sidebar_width, cx)),
                     )
-                    .when(self.queue_open && self.nav != Nav::Lyrics, |this| {
+                    .when(self.queue_open, |this| {
                         this.child(ui::player_bar::queue_drawer(self, cx, own_titlebar))
                     }),
             )
             .child(ui::player_bar::render(self, cx))
             // 普通操作反馈的固定出口：播放栏上方的一行状态。绝对定位，出现与消失
             // 都不推挤页面；层级在弹层之下，所以菜单、遮罩、message 都压得住它。
-            .when_some(ui::status_line::render(self, cx), |this, status| {
-                this.child(status)
-            })
+            .when_some(
+                ui::status_line::render(self, sidebar_width, cx),
+                |this, status| this.child(status),
+            )
             // 标题栏覆盖在各面板背景之上；不再单独占一行而截断侧栏底色。
             // 放在普通内容之后、弹层之前，控制按钮可点击，弹层仍能覆盖标题栏。
             .when(own_titlebar, |this| {

@@ -34,6 +34,7 @@ pub enum DragTarget {
     Lyrics,
     /// 听歌模式页（用 `scenes_list`，变高虚拟列表）。
     Scenes,
+    Discover,
     /// 我喜欢的音乐详情（用 `liked_detail_list`，变高虚拟列表）。
     LikedDetail,
     /// 我的歌单详情（用 `library_detail_list`，变高虚拟列表）。

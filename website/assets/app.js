@@ -1,4 +1,5 @@
-// 站点公用脚本：注入最新版本、复制按钮、平台推荐、更新日志渲染。
+// 站点公用脚本：注入最新版本、下载链接、平台选择、复制按钮、更新日志渲染、
+// 主题切换、首屏截图轮播与交互预览联动。
 // 不依赖任何 CDN —— 包体积小、离线/CDN 被墙时也能正常用。
 
 const REPO = "https://github.com/sodahub-org/sodam";
@@ -12,6 +13,8 @@ const $$ = (sel, root = document) => [...root.querySelectorAll(sel)];
 function detectPlatform() {
   const ua = navigator.userAgent.toLowerCase();
   const platform = (navigator.userAgentData?.platform || navigator.platform || "").toLowerCase();
+  // 手机 UA 里 Android 带 Linux、iOS 带 like Mac OS X：桌面安装包不适配，按未知处理。
+  if (/android|iphone|ipad|ipod/.test(ua)) return "";
   if (ua.includes("windows") || platform.includes("win")) return "windows";
   if (ua.includes("mac") || platform.includes("mac")) return "macos";
   if (ua.includes("linux") || platform.includes("linux")) return "linux";
@@ -61,6 +64,7 @@ function fillVersion() {
   $$("[data-version]").forEach((el) => {
     el.textContent = el.dataset.version === "tag" ? latestTag() : version;
   });
+  $$("[data-release]").forEach((el) => { el.hidden = false; });
 }
 
 /** 生成带版本的下载地址 */
@@ -115,10 +119,17 @@ function wireCopyButtons() {
   $$("[data-copy]").forEach((btn) => {
     btn.addEventListener("click", async () => {
       const target = btn.dataset.copy;
-      const text = target === "self" ? btn.closest(".code")?.innerText : $(target)?.innerText;
+      let text = "";
+      if (target === "self") {
+        const code = btn.closest(".code");
+        text = code?.querySelector("pre")?.innerText ?? code?.innerText ?? "";
+      } else {
+        text = $(target)?.innerText ?? "";
+      }
       if (!text) return;
       const ok = await copyText(text.trim());
-      const label = btn.textContent;
+      const label = btn.dataset.label || btn.textContent;
+      btn.dataset.label = label;
       btn.textContent = ok ? "已复制 ✓" : "复制失败";
       btn.classList.toggle("done", ok);
       setTimeout(() => {
@@ -129,19 +140,265 @@ function wireCopyButtons() {
   });
 }
 
-/* ---------------- 平台推荐 ---------------- */
+/* ---------------- 首屏实机截图轮播 ---------------- */
 
-function highlightPlatform() {
-  const platform = detectPlatform();
-  if (!platform) return;
-  const card = document.querySelector(`[data-platform="${platform}"]`);
-  if (card) {
-    card.classList.add("recommended");
-    const badge = document.createElement("span");
-    badge.className = "tag";
-    badge.textContent = "适合当前设备";
-    card.prepend(badge);
+function initHeroShots() {
+  const root = $("[data-shots]");
+  if (!root) return;
+  const slides = $$("[data-shot]", root);
+  const dots = $$("[data-shot-dot]", root);
+  if (slides.length < 2) return;
+
+  const reduced = window.matchMedia
+    ? window.matchMedia("(prefers-reduced-motion: reduce)")
+    : null;
+  let index = 0;
+  let timer = 0;
+  let hovering = false;
+  let focused = false;
+  let visible = true;
+
+  const schedule = () => {
+    clearInterval(timer);
+    if (hovering || focused || !visible || document.hidden || (reduced && reduced.matches)) return;
+    timer = setInterval(() => show(index + 1), 5000);
+  };
+
+  const show = (next) => {
+    index = (next + slides.length) % slides.length;
+    slides.forEach((slide, i) => {
+      const active = i === index;
+      slide.classList.toggle("is-active", active);
+      slide.setAttribute("aria-hidden", active ? "false" : "true");
+    });
+    dots.forEach((dot, i) => {
+      const active = i === index;
+      dot.classList.toggle("is-active", active);
+      dot.setAttribute("aria-pressed", active ? "true" : "false");
+    });
+  };
+
+  dots.forEach((dot, i) => {
+    dot.addEventListener("click", () => {
+      show(i);
+      schedule();
+    });
+  });
+  root.addEventListener("mouseenter", () => {
+    hovering = true;
+    schedule();
+  });
+  root.addEventListener("mouseleave", () => {
+    hovering = false;
+    schedule();
+  });
+  root.addEventListener("focusin", () => {
+    focused = true;
+    schedule();
+  });
+  root.addEventListener("focusout", (event) => {
+    focused = root.contains(event.relatedTarget);
+    schedule();
+  });
+  if ("IntersectionObserver" in window) {
+    new IntersectionObserver(([entry]) => {
+      visible = entry.isIntersecting;
+      schedule();
+    }).observe(root);
   }
+  document.addEventListener("visibilitychange", schedule);
+  if (reduced && reduced.addEventListener) reduced.addEventListener("change", schedule);
+
+  show(0);
+  schedule();
+}
+
+/* ---------------- 交互预览 ---------------- */
+
+const PREVIEW_VIEW_BUTTONS = {
+  lyrics: "0",
+  discover: "1",
+  modes: "2",
+  liked: "3",
+  settings: "5",
+};
+const PREVIEW_OS = ["Windows", "macOS", "Linux", "Hyprland"];
+
+function defaultPreviewOS() {
+  const platform = detectPlatform();
+  if (platform === "macos") return "macOS";
+  if (platform === "linux") return "Linux";
+  if (platform === "windows") return "Windows";
+  return "Windows";
+}
+
+function initPreview() {
+  const frame = $("#demo");
+  const viewButtons = $$("[data-preview-view]");
+  const osButtons = $$("[data-preview-os]");
+  if (!frame || !viewButtons.length) return;
+
+  let ready = false;
+  let syncedOs = false;
+  let queued = [];
+  let targetOs = defaultPreviewOS();
+
+  const setOsButtons = (os) => {
+    osButtons.forEach((btn) => {
+      const on = btn.dataset.previewOs === os;
+      btn.classList.toggle("on", on);
+      btn.setAttribute("aria-pressed", on ? "true" : "false");
+    });
+  };
+
+  const post = (message) => {
+    try {
+      frame.contentWindow?.postMessage(message, location.protocol === "file:" ? "*" : location.origin);
+    } catch (_) {
+      /* iframe 尚未就绪：等 load 后再同步 */
+    }
+  };
+
+  const send = (message) => {
+    if (ready) post(message);
+    else queued.push(message);
+  };
+
+  const markReady = () => {
+    if (ready) return;
+    ready = true;
+    const pending = queued;
+    queued = [];
+    pending.forEach(post);
+  };
+
+  const syncOs = () => {
+    if (syncedOs) return;
+    syncedOs = true;
+    post(targetOs);
+  };
+
+  const syncTheme = () => post({ theme: document.documentElement.dataset.theme });
+  window.SodamTheme?.onChange(syncTheme);
+  setOsButtons(targetOs);
+
+  frame.addEventListener("load", () => {
+    syncTheme();
+    markReady();
+    syncOs();
+  });
+
+  // 兜底：缓存命中时 iframe 可能早于脚本加载完成，窗口 load 时一定就绪
+  window.addEventListener("load", () => {
+    syncTheme();
+    markReady();
+    syncOs();
+  });
+
+  window.addEventListener("message", (event) => {
+    if (event.source !== frame.contentWindow) return;
+    const data = event.data;
+    if (!data || typeof data !== "object" || typeof data.viewURL !== "string") return;
+
+    markReady();
+    syncOs();
+
+    try {
+      const url = new URL(data.viewURL);
+      const expectedPath = new URL("player.html", location.href).pathname;
+      if (url.origin !== location.origin || url.pathname !== expectedPath) return;
+
+      $$("a[data-player]").forEach((a) => {
+        a.href = url.href;
+      });
+
+      const args = new URLSearchParams(url.hash.slice(1));
+      const mapped = PREVIEW_VIEW_BUTTONS[args.get("view")];
+      viewButtons.forEach((btn) => {
+        const on = btn.dataset.previewView === mapped;
+        btn.classList.toggle("current", on);
+        btn.setAttribute("aria-pressed", on ? "true" : "false");
+      });
+
+      const os = args.get("os");
+      if (PREVIEW_OS.includes(os)) {
+        targetOs = os;
+        setOsButtons(os);
+      }
+    } catch (_) {
+      /* 忽略无法解析的 viewURL */
+    }
+  });
+
+  viewButtons.forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const value = Number(btn.dataset.previewView);
+      if (!Number.isInteger(value)) return;
+      send(value);
+      viewButtons.forEach((b) => {
+        const on = b === btn;
+        b.classList.toggle("current", on);
+        b.setAttribute("aria-pressed", on ? "true" : "false");
+      });
+    });
+  });
+
+  osButtons.forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const os = btn.dataset.previewOs;
+      if (!PREVIEW_OS.includes(os)) return;
+      targetOs = os;
+      setOsButtons(os);
+      send(os);
+    });
+  });
+
+  if (document.readyState === "complete") {
+    syncTheme();
+    markReady();
+    syncOs();
+  }
+}
+
+/* ---------------- 平台下载选择 ---------------- */
+
+const DOWNLOAD_PLATFORMS = ["windows", "macos", "linux"];
+
+function selectDownloadPlatform(platform) {
+  if (!DOWNLOAD_PLATFORMS.includes(platform)) return;
+  $$("[data-platform-pick]").forEach((btn) => {
+    const on = btn.dataset.platformPick === platform;
+    btn.classList.toggle("on", on);
+    btn.setAttribute("aria-pressed", on ? "true" : "false");
+  });
+  $$("[data-platform-panel]").forEach((panel) => {
+    panel.hidden = panel.dataset.platformPanel !== platform;
+  });
+  const section = $("#download");
+  if (section) section.dataset.platform = platform;
+}
+
+function initDownloadPlatform() {
+  const buttons = $$("[data-platform-pick]");
+  if (!buttons.length) return;
+  const detected = detectPlatform();
+  if (DOWNLOAD_PLATFORMS.includes(detected)) {
+    selectDownloadPlatform(detected);
+    const btn = buttons.find((b) => b.dataset.platformPick === detected);
+    if (btn && !$(".device-tag", btn)) {
+      const tag = document.createElement("span");
+      tag.className = "device-tag";
+      tag.textContent = "当前设备";
+      btn.appendChild(tag);
+    }
+  } else {
+    // 移动端或无桌面 UA：不替用户挑桌面平台，三张卡都保留可见。
+    $$("[data-platform-panel]").forEach((panel) => { panel.hidden = false; });
+  }
+  buttons.forEach((btn) => {
+    btn.addEventListener("click", () => selectDownloadPlatform(btn.dataset.platformPick));
+  });
+  buttons[0].closest(".platforms").hidden = false;
 }
 
 /* ---------------- 更新日志渲染 ---------------- */
@@ -250,7 +507,7 @@ const THEME_ICONS = {
 
 /** 把主题按钮挂到导航栏（样式见 style.css 的 .theme-toggle） */
 function mountThemeToggle() {
-  const bar = $("header .nav");
+  const bar = $("[data-theme-slot]") || $("header .nav") || $("header .sitebar");
   const theme = window.SodamTheme;
   if (!bar || !theme) return;
 
@@ -282,11 +539,13 @@ function mountThemeToggle() {
 /* ---------------- 启动 ---------------- */
 
 (async function boot() {
+  mountThemeToggle();
+  wireCopyButtons();
+  initHeroShots();
+  initPreview();
+  initDownloadPlatform();
   await loadReleases();
   fillVersion();
   await fillDownloadLinks();
-  highlightPlatform();
   renderChangelog();
-  mountThemeToggle();
-  wireCopyButtons();
 })();

@@ -232,6 +232,7 @@ enum Command {
     Seek {
         seconds: f64,
         track_id: String,
+        load_seq: u64,
     },
 }
 
@@ -447,25 +448,47 @@ impl PlaybackEngine {
 
     /// 跳转到指定秒数（越界会被引擎裁剪到 [0, 时长]）。
     pub fn seek(&self, seconds: f64) {
+        self.request_seek(seconds, None);
+    }
+
+    /// 仅在指定曲目仍是同一次装载时定位，过期的歌词点击不改动快照。
+    pub fn seek_for_track(&self, track_id: &str, load_seq: u64, seconds: f64) -> bool {
+        self.request_seek(seconds, Some((track_id, load_seq)))
+    }
+
+    fn request_seek(&self, seconds: f64, expected: Option<(&str, u64)>) -> bool {
         if !seconds.is_finite() {
-            return;
+            return false;
         }
-        // 在发命令前同步失效完成事件。音频线程最多要等 100ms 才取到命令，
-        // UI 心跳可能先看到旧曲目的 finished=true，因此不能只在音频线程里清。
-        let track_id = match self.snapshot.lock() {
-            Ok(mut snap) if !snap.track_id.is_empty() => {
-                snap.seek_seq = snap.seek_seq.wrapping_add(1);
-                snap.seek_pending = true;
-                snap.finished = false;
-                snap.position_seconds = seconds.max(0.0);
-                snap.track_id.clone()
-            }
-            _ => return,
+        let Ok(mut snap) = self.snapshot.lock() else {
+            return false;
         };
-        self.send(Command::Seek {
-            seconds: seconds.max(0.0),
-            track_id,
-        });
+        if !snap.has_track() {
+            return false;
+        }
+        let mut seconds = seconds.max(0.0);
+        if let Some((track_id, load_seq)) = expected {
+            if snap.track_id != track_id
+                || snap.load_seq != load_seq
+                || snap.duration_seconds <= 0.0
+            {
+                return false;
+            }
+            seconds = seconds.min(snap.duration_seconds);
+        }
+        // 身份校验与失效完成事件共用一次加锁，不能让切歌插在两者之间。
+        snap.seek_seq = snap.seek_seq.wrapping_add(1);
+        snap.seek_pending = true;
+        snap.finished = false;
+        snap.position_seconds = seconds;
+        let command = Command::Seek {
+            seconds,
+            track_id: snap.track_id.clone(),
+            load_seq: snap.load_seq,
+        };
+        drop(snap);
+        self.send(command);
+        true
     }
 }
 
@@ -1610,13 +1633,16 @@ fn audio_thread(
                     }
                 }
             }
-            Command::Seek { seconds, track_id } => {
-                let current_track = state
+            Command::Seek {
+                seconds,
+                track_id,
+                load_seq,
+            } => {
+                // 命令排队期间即使同曲重新装载，也不能跳到上次播放的位置。
+                if !state
                     .lock()
-                    .map(|snap| snap.track_id.clone())
-                    .unwrap_or_default();
-                // 排队期间已切到别的曲目：这次 seek 已经过期。
-                if current_track != track_id {
+                    .is_ok_and(|snap| snap.track_id == track_id && snap.load_seq == load_seq)
+                {
                     continue;
                 }
 
@@ -2502,22 +2528,51 @@ mod tests {
         assert_eq!(state.lock().unwrap().finished_seq, 0);
     }
 
-    #[test]
-    fn seek_immediately_invalidates_finished_before_audio_thread_runs() {
+    fn seek_fixture() -> (PlaybackEngine, std::sync::mpsc::Receiver<Command>) {
         let (tx, rx) = channel();
         let engine = PlaybackEngine {
             tx,
             snapshot: Arc::new(Mutex::new(PlaybackSnapshot {
                 track_id: "track".into(),
+                load_seq: 2,
                 finished: true,
                 finished_seq: 4,
                 position_seconds: 120.0,
+                duration_seconds: 120.0,
                 ..Default::default()
             })),
-            next_load: AtomicU64::new(1),
+            next_load: AtomicU64::new(3),
             eq: Arc::new(EqControl::new()),
         };
+        (engine, rx)
+    }
 
+    #[test]
+    fn stale_lyric_seek_does_not_change_progress_or_send_a_command() {
+        let (engine, rx) = seek_fixture();
+        assert!(!engine.seek_for_track("other", 2, 30.0));
+        assert!(!engine.seek_for_track("track", 1, 30.0));
+        assert!(!engine.seek_for_track("track", 2, f64::NAN));
+        let snap = engine.snapshot();
+        assert_eq!(snap.position_seconds, 120.0);
+        assert!(snap.finished && !snap.seek_pending);
+        assert_eq!(snap.seek_seq, 0);
+        assert!(rx.try_recv().is_err());
+        assert!(engine.seek_for_track("track", 2, 12.345));
+        assert_eq!(engine.snapshot().position_seconds, 12.345);
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(Command::Seek {
+                load_seq: 2,
+                seconds: 12.345,
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn seek_immediately_invalidates_finished_before_audio_thread_runs() {
+        let (engine, rx) = seek_fixture();
         engine.seek(10.0);
 
         let snap = engine.snapshot();
@@ -2530,6 +2585,7 @@ mod tests {
             Ok(Command::Seek {
                 seconds: 10.0,
                 ref track_id,
+                load_seq: 2,
             }) if track_id == "track"
         ));
     }

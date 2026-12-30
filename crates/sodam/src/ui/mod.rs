@@ -19,6 +19,35 @@ pub mod text_field;
 pub mod theme;
 pub mod titlebar;
 
+pub(crate) const LIST_ROW_GROUP: &str = "media-row";
+
+/// 整行接收点击和右键，只有背景上下各缩进 2px，虚拟列表始终按 56px 测量。
+pub(crate) fn list_row(id: impl Into<gpui::ElementId>, current: bool) -> gpui::Stateful<gpui::Div> {
+    let inset = px(theme::space::XS / 2.0);
+    div()
+        .id(id)
+        .group(LIST_ROW_GROUP)
+        .relative()
+        .w_full()
+        .h(px(theme::size::LIST_ROW))
+        .flex_none()
+        .flex()
+        .flex_row()
+        .items_center()
+        .cursor_pointer()
+        .child(
+            div()
+                .absolute()
+                .left_0()
+                .right_0()
+                .top(inset)
+                .bottom(inset)
+                .rounded(px(theme::radius::ROW))
+                .when(current, |bg| bg.bg(theme::surface_hover()))
+                .group_hover(LIST_ROW_GROUP, |style| style.bg(theme::surface_hover())),
+        )
+}
+
 /// 不可播标记：禁播图标 + 既有二级文本色。
 ///
 /// 不新增第三级灰阶——浅色主题下 `text_muted` 与 `text_faint` 已经撞值，

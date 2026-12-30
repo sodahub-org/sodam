@@ -62,6 +62,15 @@ impl<'de> Deserialize<'de> for PlayMode {
     }
 }
 
+/// 推荐队列和发现页共用的分页合并规则。保留旧曲目和新页中首次出现的版本。
+pub fn append_unique_tracks(tracks: &mut Vec<TrackItem>, mut page: Vec<TrackItem>) -> usize {
+    let mut known: HashSet<_> = tracks.iter().map(|track| track.id.clone()).collect();
+    page.retain(|track| known.insert(track.id.clone()));
+    let added = page.len();
+    tracks.extend(page);
+    added
+}
+
 /// 播放队列：维护曲目列表与当前下标。
 #[derive(Debug, Clone, Default)]
 pub struct Queue {
@@ -188,14 +197,7 @@ impl Queue {
 
     /// 追加曲目；按曲目 id 去重，返回实际新增数量。
     pub fn append(&mut self, tracks: Vec<TrackItem>) -> usize {
-        let known: HashSet<String> = self.tracks.iter().map(|track| track.id.clone()).collect();
-        let before = self.tracks.len();
-        for track in tracks {
-            if !known.contains(&track.id) {
-                self.tracks.push(track);
-            }
-        }
-        let added = self.tracks.len() - before;
+        let added = append_unique_tracks(&mut self.tracks, tracks);
         if added > 0 {
             self.bump();
         }
@@ -456,13 +458,9 @@ impl Queue {
         }
         match self.mode {
             PlayMode::RepeatOne => Vec::new(),
-            PlayMode::ListLoop => {
-                // 不回绕到当前项之前：那部分由抽屉的「已播放」段渲染，
-                // 环绕会让同一首歌出现两行。列表循环真正的回绕发生在
-                // 播到末尾之后，届时「已播放」会重新变空。
-                let len = self.tracks.len();
-                (self.index + 1..len).collect()
-            }
+            PlayMode::ListLoop => (self.index + 1..self.tracks.len())
+                .chain(0..self.index)
+                .collect(),
             PlayMode::Shuffle => self
                 .shuffle_round
                 .iter()
@@ -531,8 +529,7 @@ impl Queue {
             let insert_at = self.index + 1;
             let inserted = tracks.len();
             self.tracks.splice(insert_at..insert_at, tracks);
-            // 插入点之后的曲目整体右移，轮次、历史和 redo 里的下标要跟着 +1，
-            // 否则它们会指向错位的歌（「下一首播放」在随机模式下会失效）。
+            // 插入点之后的曲目整体右移，轮次和历史里的下标要同步调整。
             let shift = |value: &mut usize| {
                 if *value >= insert_at {
                     *value += inserted;
@@ -540,17 +537,11 @@ impl Queue {
             };
             self.shuffle_round.iter_mut().for_each(shift);
             self.history.iter_mut().for_each(shift);
-            if let Some(redo) = self.redo {
-                if redo >= insert_at {
-                    self.redo = Some(redo + inserted);
-                }
-            }
-            // 「下一首播放」的语义：紧接着播新插入的这批，所以插到轮次最前。
+            // rewind 已把回退目标放回轮次，取消它的额外优先级即可保留原曲。
+            self.redo = None;
             if self.mode == PlayMode::Shuffle {
-                let front: Vec<usize> = (insert_at..insert_at + inserted).collect();
-                let mut combined = front;
-                combined.append(&mut self.shuffle_round);
-                self.shuffle_round = combined;
+                self.shuffle_round
+                    .splice(0..0, insert_at..insert_at + inserted);
             }
         }
         self.bump();
@@ -622,25 +613,24 @@ impl Queue {
         if self.tracks.is_empty() {
             return None;
         }
+        let fallback = self.index.checked_sub(1).unwrap_or(self.tracks.len() - 1);
         if self.mode == PlayMode::Shuffle {
-            if let Some(previous) = self.history.pop() {
-                if previous < self.tracks.len() {
-                    // 记下被放弃的那首，下一次「下一首」原路返回它。
-                    self.redo = Some(self.index);
-                    // 它重新回到待播轮次的最前面，面板与「下一首」保持一致。
-                    if !self.shuffle_round.contains(&self.index) && self.index != previous {
-                        self.shuffle_round.insert(0, self.index);
-                    }
-                    self.index = previous;
-                    return self.current();
-                }
+            // 初次按上一首还没有历史，回退目标也可能在已排好的随机轮次里。
+            let previous = self
+                .history
+                .pop()
+                .filter(|&i| i < self.tracks.len())
+                .unwrap_or(fallback);
+            self.shuffle_round
+                .retain(|&i| i != previous && i != self.index);
+            self.redo = (self.index != previous).then_some(self.index);
+            if let Some(redo) = self.redo {
+                self.shuffle_round.insert(0, redo);
             }
-        }
-        self.index = if self.index == 0 {
-            self.tracks.len() - 1
+            self.index = previous;
         } else {
-            self.index - 1
-        };
+            self.index = fallback;
+        }
         self.current()
     }
 
@@ -652,9 +642,18 @@ impl Queue {
         if index < self.tracks.len() {
             if self.mode == PlayMode::Shuffle && index != self.index {
                 self.history.push(self.index);
+                if self.redo == Some(index) {
+                    self.redo = None;
+                }
                 // 用户点了「接下来」里的某一首：它已经播了，必须从待播轮次里去掉，
                 // 否则 `advance` 会把它再播一次。
+                let had_round = !self.shuffle_round.is_empty();
                 self.shuffle_round.retain(|value| *value != index);
+                if had_round && self.shuffle_round.is_empty() {
+                    // 点播最后一项也要补齐下一轮。保留历史，上一首仍能回到点播前的曲目。
+                    self.index = index;
+                    self.prepare_shuffle_round();
+                }
             }
             self.index = index;
         }
@@ -746,14 +745,37 @@ mod tests {
     }
 
     #[test]
-    fn insert_next_shifts_redo_after_insertion_point() {
-        let mut queue = Queue::new(tracks(3));
+    fn insert_next_after_rewind_takes_priority_and_keeps_the_return_track() {
+        let mut queue = Queue::new(tracks(4));
         queue.mode = PlayMode::Shuffle;
-        queue.redo = Some(2);
+        queue.prepare_shuffle_round();
+        queue.jump(2);
+        queue.rewind();
+        assert_eq!(queue.redo, Some(2));
+        queue.insert_next(tracks(6).split_off(4));
 
-        queue.insert_next(tracks(1));
+        // 两首插到 0 后，原来的 2 右移到 4，仍应排在两首新歌后面。
+        assert_eq!(&queue.upcoming()[..3], &[1, 2, 4]);
+        assert_eq!(queue.next_playable(|_| false), Some(1));
+        let mut automatic = queue.clone();
+        for id in ["4", "5", "2"] {
+            assert_eq!(queue.advance().unwrap().id, id);
+            assert_eq!(automatic.advance_playable(|_| false).unwrap().id, id);
+        }
+    }
 
-        assert_eq!(queue.redo, Some(3));
+    #[test]
+    fn explicit_jump_to_redo_does_not_repeat_the_current_song() {
+        let mut queue = Queue::new(tracks(4));
+        queue.mode = PlayMode::Shuffle;
+        queue.prepare_shuffle_round();
+        queue.rewind();
+        queue.jump(0);
+        let expected = queue.upcoming()[0];
+        assert_ne!(expected, queue.index());
+        assert_eq!(queue.next_playable(|_| false), Some(expected));
+        queue.advance();
+        assert_eq!(queue.index(), expected);
     }
 
     #[test]
@@ -803,8 +825,18 @@ mod tests {
                 ..Default::default()
             },
         ];
-        assert_eq!(queue.append(appended), 1);
+        let mut page = appended;
+        page.push(TrackItem {
+            id: "new".into(),
+            title: "duplicate".into(),
+            ..Default::default()
+        });
+        assert_eq!(queue.append(page.clone()), 1);
         assert_eq!(queue.len(), 3);
+        assert_eq!(queue.tracks()[2].title, "new");
+        let revision = queue.revision();
+        assert_eq!(queue.append(page), 0);
+        assert_eq!(queue.revision(), revision);
     }
 
     #[test]
@@ -1055,6 +1087,16 @@ mod tests {
     }
 
     #[test]
+    fn jumping_to_last_shuffle_entry_prepares_the_next_round() {
+        let mut queue = Queue::new(tracks(2));
+        queue.mode = PlayMode::Shuffle;
+        queue.prepare_shuffle_round();
+        queue.jump(1);
+        assert_eq!(queue.upcoming(), vec![0]);
+        assert_eq!(queue.advance().unwrap().id, "0");
+    }
+
+    #[test]
     fn jumping_to_upcoming_track_removes_it_from_round() {
         let mut queue = Queue::new(tracks(6));
         queue.mode = PlayMode::Shuffle;
@@ -1065,6 +1107,20 @@ mod tests {
             !queue.upcoming().contains(&target),
             "点了「接下来」里的歌之后，它不应再留在待播轮次里（否则会重播）"
         );
+    }
+
+    #[test]
+    fn shuffle_rewind_before_first_advance_keeps_current_out_of_upcoming() {
+        let mut queue = Queue::new(tracks(4));
+        queue.mode = PlayMode::Shuffle;
+        queue.prepare_shuffle_round();
+        queue.rewind();
+        assert_eq!(queue.index(), 3);
+        assert_eq!(queue.upcoming().len(), 3);
+        assert!(!queue.upcoming().contains(&3));
+        assert_eq!(queue.upcoming()[0], 0);
+        queue.advance();
+        assert_eq!(queue.index(), 0);
     }
 
     #[test]
@@ -1125,8 +1181,15 @@ mod tests {
         let mut queue = Queue::new(tracks(3));
         queue.mode = PlayMode::ListLoop;
         queue.jump(1);
-        // 不回绕到当前项之前：那部分由抽屉的「已播放」段渲染，重复会出两行。
-        assert_eq!(queue.upcoming(), vec![2]);
+        assert_eq!(queue.upcoming(), vec![2, 0]);
+        queue.jump(2);
+        assert_eq!(queue.upcoming(), vec![0, 1]);
+        for index in queue.upcoming() {
+            queue.advance();
+            assert_eq!(index, queue.index());
+        }
+        assert!(Queue::new(tracks(1)).upcoming().is_empty());
+        assert!(Queue::default().upcoming().is_empty());
     }
 
     #[test]
