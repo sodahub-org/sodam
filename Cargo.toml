@@ -3,7 +3,7 @@ resolver = "2"
 members = ["crates/sodam", "crates/sodam-core"]
 
 [workspace.package]
-version = "0.4.4"
+version = "0.5.0"
 edition = "2021"
 rust-version = "1.100"
 license = "AGPL-3.0-or-later"
