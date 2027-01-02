@@ -61,7 +61,20 @@ scripts/run.sh     # 启动 GUI（带 MemoryMax 护栏）
 | `website/` | 官网静态页面（CI 部署到 GitHub Pages） |
 | `docs/` | 安装、配置、均衡器、架构、路线图与界面规范 |
 
-各平台的本地打包步骤见[打包指南](packaging/README.md)。联调 `libresoda` 时，可将它克隆到与 `sodam` 同级的目录，通过 Cargo 的 `[patch."https://github.com/sodahub-org/libresoda.git"]` 指向 `../libresoda`。
+各平台的本地打包步骤见[打包指南](packaging/README.md)。
+
+### 本地联调 libresoda（可选）
+
+将 `libresoda` 克隆到与 `sodam` 同级的目录，在 `sodam` 根目录的 `Cargo.toml` 末尾临时添加：
+
+```toml
+[patch."https://github.com/sodahub-org/libresoda.git"]
+libresoda = { path = "../libresoda" }
+```
+
+切换依赖来源后，先在 `sodam` 根目录运行一次 `cargo fetch`（不加 `--locked`）更新本地 `Cargo.lock`，再运行 `scripts/check.sh` 或 `scripts/build.sh`。这两个脚本使用 `--locked`，无法自行更新锁文件。
+
+联调结束后，移除临时 `[patch]` 并还原本次联调产生的 `Cargo.lock` 变更。请勿提交这两处临时改动。
 
 ## 开发约定
 
