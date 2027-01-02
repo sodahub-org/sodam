@@ -5,9 +5,12 @@
 
 ## 构建
 
+先准备[构建依赖](../../CONTRIBUTING.md#环境要求)，在仓库根目录运行以下命令。构建脚本使用离线模式，首次构建或锁文件更新后需要执行第一步。
+
 ```bash
-cargo build --release --locked --workspace
-packaging/deb/make-deb.sh <x86_64|aarch64> [version] [release]
+cargo fetch --locked
+scripts/build.sh --release
+packaging/deb/make-deb.sh "$(uname -m)"
 ```
 
 - 版本默认取 `Cargo.toml` 的 `[workspace.package] version`，发布号默认 `1`；
@@ -51,7 +54,7 @@ desktop 入口与图标和 pacman 包共用 `packaging/arch/sodam.desktop` 与
 
 包版本是 `<upstream>-<release>`（例如 `0.3.9-1`），文件名按发布约定只带 upstream 版本。
 Debian 与 Ubuntu 上都没有 GPG 签名的 apt 源，所以只提供单包下载 + `SHA256SUMS` 校验，
-安装/升级/卸载都用 `apt install ./…deb` 与 `apt remove sodam`（见 README「Debian / Ubuntu 下载安装」）。
+安装、升级与卸载步骤见[安装指南](../../docs/INSTALL.md#debian--ubuntu)。
 
 ## 本机验收
 

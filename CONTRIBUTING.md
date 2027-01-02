@@ -12,11 +12,22 @@ SodaM 是**汽水音乐的第三方桌面客户端**（与官方无关），基�
 | 项目 | 要求 |
 | --- | --- |
 | Rust | 1.100+（workspace `rust-version`） |
-| Linux 依赖 | `alsa-lib` `pipewire` `dbus` `fontconfig` `freetype2` `hicolor-icon-theme` `libxkbcommon` `libxcb` |
-| Linux 可选运行依赖 | `wireplumber` / `pipewire-media-session`（提供 `pipewire-session-manager`；原生 PipeWire 路由，ALSA-only 可不装） |
-| Linux 构建依赖 | `clang` `pkg-config` `libpipewire-0.3-dev`（应用显式启用 `sodam-core/pipewire` 后端，bindgen 生成绑定；库 crate 默认不启用） |
-| macOS | Apple Silicon，完整版 Xcode（Metal shader 编译需要，仅 CLT 不够） |
-| Windows | x64，MSVC 工具链 |
+| Arch Linux | 构建和运行依赖见 [PKGBUILD](packaging/arch/PKGBUILD) 的 `makedepends` 和 `depends` |
+| Debian / Ubuntu | 安装下方开发包。运行依赖见 [Debian 打包说明](packaging/deb/README.md#依赖对照) |
+| Linux 可选运行依赖 | PipeWire 路由需要 `wireplumber` 或 `pipewire-media-session`，纯 ALSA 环境可不装 |
+| macOS | macOS 12 及以上，Apple Silicon，完整版 Xcode（编译 Metal shader 需要） |
+| Windows | Windows 10/11 x64，VS 2022 Build Tools 的 C++ 工作负载，Git Bash |
+
+在 Debian / Ubuntu 上安装与 [Linux CI](.github/workflows/ci.yml) 一致的构建依赖：
+
+```bash
+sudo apt-get update
+sudo apt-get install -y --no-install-recommends \
+  build-essential pkg-config git clang \
+  libasound2-dev libdbus-1-dev libfontconfig1-dev \
+  libfreetype-dev libxkbcommon-dev libxkbcommon-x11-dev \
+  libxcb1-dev libpipewire-0.3-dev
+```
 
 ## 构建与运行
 
@@ -48,7 +59,22 @@ scripts/run.sh     # 启动 GUI（带 MemoryMax 护栏）
 | `packaging/deb/` | `make-deb.sh`（从 release 二进制打 `.deb`） |
 | `packaging/homebrew/` | Homebrew Cask |
 | `website/` | 官网静态页面（CI 部署到 GitHub Pages） |
-| `docs/` | ARCHITECTURE / ROADMAP / UI-SPEC |
+| `docs/` | 安装、配置、均衡器、架构、路线图与界面规范 |
+
+各平台的本地打包步骤见[打包指南](packaging/README.md)。
+
+### 本地联调 libresoda（可选）
+
+将 `libresoda` 克隆到与 `sodam` 同级的目录，在 `sodam` 根目录的 `Cargo.toml` 末尾临时添加：
+
+```toml
+[patch."https://github.com/sodahub-org/libresoda.git"]
+libresoda = { path = "../libresoda" }
+```
+
+切换依赖来源后，先在 `sodam` 根目录运行一次 `cargo fetch`（不加 `--locked`）更新本地 `Cargo.lock`，再运行 `scripts/check.sh` 或 `scripts/build.sh`。这两个脚本使用 `--locked`，无法自行更新锁文件。
+
+联调结束后，移除临时 `[patch]` 并还原本次联调产生的 `Cargo.lock` 变更。请勿提交这两处临时改动。
 
 ## 开发约定
 
@@ -85,8 +111,7 @@ scripts/run.sh     # 启动 GUI（带 MemoryMax 护栏）
 
 ## 发布流程（维护者）
 
-1. 改版本号：`Cargo.toml` 的 `[workspace.package] version`（`Cargo.lock` 同步）、
-   `packaging/arch/PKGBUILD`、README 里的版本示例。
+1. 更新 `Cargo.toml` 的 `[workspace.package] version`、`Cargo.lock` 中的工作区包版本和 `packaging/arch/PKGBUILD` 的 `pkgver`。
 2. 先把发布说明写进 `changelog.txt`，直接打**附注 tag**（tag message 就是发布说明），
    随 `main` 一起推：
    ```bash
@@ -98,12 +123,9 @@ scripts/run.sh     # 启动 GUI（带 MemoryMax 护栏）
    **cask 的 sha256 一律以 Release 里 `SHA256SUMS` 的值为准**，不要用本地或预构建的值。
 4. Release 建好后，从 Release 的 `SHA256SUMS` 取 macOS zip 的真实 sha256，更新
    `packaging/homebrew/sodam.rb`（`version` + `sha256`）后提交推送 `main`。
-5. 用 `packaging/homebrew/sync-tap.sh` 把同一 cask 同步到
-   [homebrew-tap](https://github.com/sodahub-org/homebrew-tap)（它会从 Release 的
-   `SHA256SUMS` 再核对一遍 sha）。
+5. 在 macOS 上运行 `packaging/homebrew/sync-tap.sh`，脚本会使用 BSD `sed`，从 Release 的 `SHA256SUMS` 再次核对校验值并推送到 [homebrew-tap](https://github.com/sodahub-org/homebrew-tap)。
 
-   > 想提前确认能编过时，可以单独跑一次 `workflow_dispatch`，但它只是预构建验证，
-   > 产物 sha 不能写进 cask（和正式 tag 构建不是同一份字节）。
+> 手动触发 `release.yml` 也会发布 GitHub Release 和 Pages，可能覆盖已有版本的安装包。仅验证构建时请使用 `scripts/build.sh --release`。
 
 ## 行为准则
 
