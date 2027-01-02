@@ -221,10 +221,10 @@ jobs:
             - `arm64` deb package (aarch64)
 
             macOS (Apple Silicon, unsigned / ad-hoc signed):
-            - `aarch64` `.app` zip，首次打开见 README「macOS 下载安装」
+            - `aarch64` `.app` zip，见 [macOS 安装指南](https://github.com/${{ github.repository }}/blob/main/docs/INSTALL.md#macos)
 
             Windows (x64 installer, per-user):
-            - `windows-x64` 安装包，双击安装，见 README「Windows 下载安装」
+            - `windows-x64` 安装包，见 [Windows 安装指南](https://github.com/${{ github.repository }}/blob/main/docs/INSTALL.md#windows)
 
             - `SHA256SUMS`
           files: |
